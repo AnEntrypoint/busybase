@@ -214,6 +214,13 @@ const BB = (url: string, key: string) => {
     getUser: () => req("auth/v1/user"),
     getSession: () => Promise.resolve({ data: { session }, error: null }),
 
+    refreshSession: (refreshToken?: string) => {
+      const rt = refreshToken ?? session?.refresh_token;
+      if (!rt) return Promise.resolve({ data: null, error: { message: "No refresh token available" } });
+      return req("auth/v1/token", { method: "POST", body: JSON.stringify({ refresh_token: rt }) })
+        .then((r: any) => { if (r.data?.session) { setSession_(r.data.session); emit("TOKEN_REFRESHED", session); } return r; });
+    },
+
     updateUser: (attrs: { email?: string; password?: string; data?: any }) =>
       req("auth/v1/update", { method: "PATCH", body: JSON.stringify(attrs) })
         .then((r: any) => { if (r.data?.user) emit("USER_UPDATED", session); return r; }),

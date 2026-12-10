@@ -4,8 +4,8 @@ const BASE = '/rest/v1';
 
 async function fetchTables() {
   const r = await fetch('/studio/api/tables');
-  if (!r.ok) return [];
-  const j = await r.json();
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
   return (j.data || []).filter(t => !t.startsWith('_'));
 }
 
@@ -60,7 +60,7 @@ export async function render(container) {
           ${tables.map(t => `<div data-table="${esc(t)}" style="cursor:pointer;padding:4px 8px;border-radius:6px;background:${t===selected?'#6366f1':'transparent'};color:${t===selected?'#fff':'inherit'}">${esc(t)}</div>`).join('')}
         </div>
         <div style="flex:1;overflow:auto">
-          ${!selected ? '<div style="color:#6b7280">Select a table</div>' : `
+          ${!selected ? '<div style="color:#6b7280">Select a table</div>' + (message ? `<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">${esc(message)}</div>` : '') : `
             <div style="font-weight:600;margin-bottom:8px">${esc(selected)} <span style="font-size:12px;color:#6b7280">(${rows.length} rows)</span></div>
             ${message ? `<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">${esc(message)}</div>` : ''}
             ${rows.length === 0 ? '<div style="color:#6b7280">No rows</div>' : `
@@ -115,6 +115,9 @@ export async function render(container) {
     });
   };
 
-  tables = await fetchTables();
+  try {
+    tables = await fetchTables();
+    if (tables.length && !selected) { selected = tables[0]; await refresh(); }
+  } catch (e) { message = `Failed to load tables: ${e.message}`; }
   draw();
 }

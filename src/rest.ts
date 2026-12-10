@@ -1,7 +1,7 @@
 import type { Client } from "@libsql/client";
 import { fireHook, pipeHook, hooks } from "./hooks.ts";
 import { broadcastChange } from "./realtime.ts";
-import { validId, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getRowsIn, getAllRowsIn, clean, toFilter, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
+import { validId, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getAllRowsIn, clean, toFilterArgs, type FilterArgs, selectRowsIn, dbUpdateArgsIn, dbDeleteArgsIn, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
 
 const isPlainRow = (r: unknown): r is Record<string, any> => !!r && typeof r === "object" && !Array.isArray(r);
 const invalidFilter = (e: unknown): Response => err(e instanceof Error ? e.message : "Invalid filter", 400);
@@ -32,9 +32,9 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
 
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
-    let filter: string;
-    try { filter = toFilter(paramsHooked); } catch (e) { return invalidFilter(e); }
-    let rows = filter ? await getRowsIn(client, table, filter) : await getAllRowsIn(client, table);
+    let filterArgs: FilterArgs;
+    try { filterArgs = toFilterArgs(paramsHooked); } catch (e) { return invalidFilter(e); }
+    let rows = filterArgs.sql ? await selectRowsIn(client, table, filterArgs.sql, filterArgs.args) : await getAllRowsIn(client, table);
     rows = await pipeHook("afterSelect", rows, table);
 
     let isVecSearch = false;
@@ -117,9 +117,9 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
   }
 
   if (req.method === "PUT" || req.method === "PATCH") {
-    let filter: string;
-    try { filter = toFilter(P); } catch (e) { return invalidFilter(e); }
-    if (!filter) return err("No filter provided");
+    let filterArgs: FilterArgs;
+    try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
+    if (!filterArgs.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
     if (Array.isArray(B) || !isPlainRow(B)) return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
@@ -127,7 +127,7 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     const knownCols = await getTableColumnsIn(client, table);
     const unknownCols = Object.keys(data).filter(k => k !== "id" && !knownCols.has(k));
     if (unknownCols.length) return err(`Unknown column in update: ${unknownCols.join(", ")}`);
-    let existing = await getRowsIn(client, table, filter);
+    let existing = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     if (!existing.length) return ok([]);
     const preErr = await fireHook("beforeUpdate", table, existing, data);
     if (preErr) return err(preErr, 400);
@@ -139,7 +139,7 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (existing.every((r: any) => r.id != null)) {
       for (let i = 0; i < updated.length; i++) await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
     } else {
-      await dbUpdateIn(client, table, data, filter);
+      await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
     for (let i = 0; i < updated.length; i++) broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
@@ -147,14 +147,14 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
   }
 
   if (req.method === "DELETE") {
-    let filter: string;
-    try { filter = toFilter(P); } catch (e) { return invalidFilter(e); }
-    if (!filter) return err("No filter provided");
+    let filterArgs: FilterArgs;
+    try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
+    if (!filterArgs.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
-    const toDelete = await getRowsIn(client, table, filter);
+    const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     const preErr = await fireHook("beforeDelete", table, toDelete);
     if (preErr) return err(preErr, 400);
-    await dbDeleteIn(client, table, filter);
+    await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
     await fireHook("afterDelete", table, toDelete);
     for (const row of clean(toDelete)) broadcast(table, "DELETE", null, row);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });

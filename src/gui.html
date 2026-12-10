@@ -87,7 +87,7 @@ const saveSession = (s) => {
 const unionKeys = (rows) => [...new Set(rows.flatMap(r => Object.keys(r)))];
 
 const load = async (table, append = false) => {
-  S.activeTable = table; S.loading = true; S.loadError = ""; render();
+  S.activeTable = table; S.loading = true; S.loadError = ""; if (!append) { S.newRow = {}; S.editCell = null; } render();
   const offset = append ? S.rows.length : 0;
   const r = await api(`/rest/v1/${encodeURIComponent(table)}?count=exact&limit=1000&offset=${offset}`);
   S.loading = false;
@@ -142,6 +142,7 @@ const tryLogin = async () => {
 const tryKeypairLogin = async () => {
   if (localStorage.getItem("_bb_privkey") && localStorage.getItem("_bb_pubkey")) {
     if (await tryRestoreKeypair()) return;
+    S.loginError = "Saved keypair sign-in failed — your existing keys were not overwritten"; render(); return;
   }
   const kpRaw = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
   const [pub, priv] = await Promise.all([

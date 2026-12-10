@@ -6,12 +6,12 @@
   "main": "./src/sdk.js",
   "module": "./src/sdk.js",
   "exports": {
-    ".": "./src/sdk.js",
-    "./embedded": "./src/embedded.js",
-    "./server": "./src/server.js",
-    "./embed": "./src/embed.js",
-    "./hooks": "./src/hooks.js",
-    "./realtime": "./src/realtime.js"
+    ".": { "types": "./src/sdk.d.ts", "default": "./src/sdk.js" },
+    "./embedded": { "types": "./src/embedded.d.ts", "default": "./src/embedded.js" },
+    "./server": { "types": "./src/server.d.ts", "default": "./src/server.js" },
+    "./embed": { "types": "./src/embed.d.ts", "default": "./src/embed.js" },
+    "./hooks": { "types": "./src/hooks.d.ts", "default": "./src/hooks.js" },
+    "./realtime": { "types": "./src/realtime.d.ts", "default": "./src/realtime.js" }
   },
   "bin": {
     "busybase": "./src/cli.js"
@@ -30,6 +30,12 @@
     "src/hooks.js",
     "src/realtime.js",
     "src/embed.js",
+    "src/sdk.d.ts",
+    "src/embedded.d.ts",
+    "src/server.d.ts",
+    "src/embed.d.ts",
+    "src/hooks.d.ts",
+    "src/realtime.d.ts",
     "src/gui.html",
     "studio/",
     "docs/"

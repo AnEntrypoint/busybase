@@ -17,6 +17,8 @@ export function render(container) {
           <button id="rt-toggle" style="padding:4px 12px;background:${connected?'#fee2e2':'#d1fae5'};border:1px solid ${connected?'#fca5a5':'#6ee7b7'};border-radius:6px;cursor:pointer;font-size:13px">
             ${connected ? 'Disconnect' : 'Connect'}
           </button>
+          <input id="rt-table" placeholder="table name" aria-label="Table name to subscribe" style="padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px" />
+          <button id="rt-subscribe" style="padding:4px 12px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px">Subscribe</button>
         </div>
         <div id="rt-events" style="flex:1;overflow:auto;background:#0f172a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px">
           ${events.length === 0 ? '<div style="color:#475569">Waiting for events...</div>' :
@@ -34,6 +36,13 @@ export function render(container) {
     container.querySelector('#rt-clear').addEventListener('click', () => { events = []; draw(); });
     container.querySelector('#rt-toggle').addEventListener('click', () => {
       if (connected) disconnect(); else connect();
+    });
+    container.querySelector('#rt-subscribe')?.addEventListener('click', () => {
+      const input = container.querySelector('#rt-table');
+      const t = input?.value.trim();
+      if (!t || !ws) return;
+      ws.send(JSON.stringify({ type: 'subscribe', table: t }));
+      input.value = '';
     });
   };
 

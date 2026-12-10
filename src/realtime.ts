@@ -1,9 +1,9 @@
 import type { ServerWebSocket } from "bun";
-import { validId } from "./db.ts";
+import { validId, db as defaultDb, getUserFromRequestIn } from "./db.ts";
 import { fireHook, hooks } from "./hooks.ts";
 
 type WSUser = { id: string; email: string | null; role: string } | null;
-type WSData = { tables: Set<string>; user?: WSUser };
+type WSData = { tables: Set<string>; user?: WSUser; token?: string | null };
 
 const registry = new Map<string, Set<ServerWebSocket<WSData>>>();
 
@@ -39,6 +39,11 @@ export const wsHandlers = {
         const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString());
         if (msg.type === "subscribe" && typeof msg.table === "string" && msg.table) {
           if (!validId(msg.table)) return;
+          if (ws.data.token) {
+            const freshUser = await getUserFromRequestIn(defaultDb, new Request("http://busybase.local/", { headers: { Authorization: `Bearer ${ws.data.token}` } })).catch(() => null);
+            if (!freshUser) return;
+            ws.data.user = freshUser;
+          }
           if (hooks.canAccess) {
             const denied = await fireHook("canAccess", { user: ws.data.user ?? null, table: msg.table, method: "GET" });
             if (denied) return;

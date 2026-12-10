@@ -2,14 +2,84 @@
 // src/db.ts
 import { createClient } from "@libsql/client";
 import { mkdirSync } from "fs";
+import { join } from "path";
+import { pathToFileURL } from "url";
 var DIR = process.env.BUSYBASE_DIR || "busybase_data";
 var CORS_ORIGIN = process.env.BUSYBASE_CORS_ORIGIN || "*";
 var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
+var validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
+var assertIdent = (s, label) => {
+  if (!validIdent(s))
+    throw new TypeError(`Invalid ${label}: ${s}`);
+};
 var openClient = (dir) => {
   mkdirSync(dir, { recursive: true });
-  return createClient({ url: `file:${dir}/db.sqlite` });
+  return createClient({ url: pathToFileURL(join(dir, "db.sqlite")).href });
+};
+var tableExistsIn = async (client, name) => {
+  const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
+  return r.rows.length > 0;
 };
 var tableLocksByClient = new WeakMap;
+var MAX_ROWS_FETCHED = 50000;
+var selectRowsIn = async (client, table, whereSql, args) => {
+  assertIdent(table, "table name");
+  if (!await tableExistsIn(client, table))
+    return [];
+  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args });
+  return r.rows.map((row) => ({ ...row }));
+};
+var parseJsonObj = (s) => {
+  try {
+    const v = JSON.parse(typeof s === "string" && s ? s : "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+};
+var makeUser = (u) => ({
+  id: u.id,
+  email: u.email || null,
+  role: u.role || "authenticated",
+  user_metadata: parseJsonObj(u.meta),
+  app_metadata: parseJsonObj(u.app_meta),
+  identities: [],
+  aud: "authenticated",
+  created_at: u.created,
+  updated_at: u.updated || u.created,
+  last_sign_in_at: u.last_sign_in || u.created,
+  email_confirmed_at: u.email ? u.created : null
+});
+var hashToken = async (token) => {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Buffer.from(digest).toString("hex");
+};
+var timingSafeEqual = (a, b) => {
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0;i < a.length; i++)
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+};
+var findSessionByTokenIn = async (client, token) => {
+  const tokenHash = await hashToken(token);
+  const sessions = await client.execute({ sql: "SELECT * FROM _sessions WHERE token=? AND exp>?", args: [tokenHash, Date.now()] });
+  const s = sessions.rows[0];
+  if (!s || !timingSafeEqual(String(s.token), tokenHash))
+    return null;
+  return s;
+};
+var getUserFromRequestIn = async (client, r) => {
+  const token = r.headers.get("Authorization")?.split(" ")[1];
+  if (!token)
+    return null;
+  const s = await findSessionByTokenIn(client, token);
+  if (!s)
+    return null;
+  const users = await selectRowsIn(client, "_users", "id = ?", [s.uid]);
+  return users[0] ? makeUser(users[0]) : null;
+};
 var db = openClient(DIR);
 
 // src/hooks.ts
@@ -90,6 +160,12 @@ var wsHandlers = {
         if (msg.type === "subscribe" && typeof msg.table === "string" && msg.table) {
           if (!validId(msg.table))
             return;
+          if (ws.data.token) {
+            const freshUser = await getUserFromRequestIn(db, new Request("http://busybase.local/", { headers: { Authorization: `Bearer ${ws.data.token}` } })).catch(() => null);
+            if (!freshUser)
+              return;
+            ws.data.user = freshUser;
+          }
           if (hooks.canAccess) {
             const denied = await fireHook("canAccess", { user: ws.data.user ?? null, table: msg.table, method: "GET" });
             if (denied)

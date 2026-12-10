@@ -1,5 +1,7 @@
 import { createClient, type Client } from "@libsql/client";
 import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const DIR = process.env.BUSYBASE_DIR || "busybase_data";
 export const CORS_ORIGIN = process.env.BUSYBASE_CORS_ORIGIN || "*";
@@ -26,7 +28,7 @@ export const assertIdent = (s: string, label: string): void => {
 
 export const openClient = (dir: string): Client => {
   mkdirSync(dir, { recursive: true });
-  return createClient({ url: `file:${dir}/db.sqlite` });
+  return createClient({ url: pathToFileURL(join(dir, "db.sqlite")).href });
 };
 
 export const initAuthTablesFor = async (client: Client) => {
@@ -35,6 +37,8 @@ export const initAuthTablesFor = async (client: Client) => {
     meta TEXT, app_meta TEXT, created TEXT, updated TEXT, last_sign_in TEXT
   )`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _sessions (token TEXT, refresh TEXT, uid TEXT, exp INTEGER)`);
+  await client.execute(`CREATE TABLE IF NOT EXISTS _nonces (nonce TEXT, exp INTEGER)`);
+  await client.execute(`CREATE TABLE IF NOT EXISTS _reset_tokens (token TEXT, uid TEXT, exp INTEGER)`);
 };
 
 export const tableExistsIn = async (client: Client, name: string): Promise<boolean> => {
@@ -132,8 +136,24 @@ export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, 
 
 export const selectRowsIn = async (client: Client, table: string, whereSql: string, args: unknown[]): Promise<any[]> => {
   assertIdent(table, "table name");
-  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql}`, args: args as any[] });
+  if (!(await tableExistsIn(client, table))) return [];
+  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args: args as any[] });
   return r.rows.map((row: any) => ({ ...row }));
+};
+
+export const dbUpdateArgsIn = async (client: Client, name: string, data: Record<string, any>, whereSql: string, args: unknown[]): Promise<void> => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(data).filter(k => k !== "id");
+  for (const k of keys) assertIdent(k, "column name");
+  if (!keys.length) return;
+  const sets = keys.map(k => `${k}=?`).join(", ");
+  const vals = keys.map(k => toCell(data[k]));
+  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${whereSql}`, args: [...vals, ...args] as any[] });
+};
+
+export const dbDeleteArgsIn = async (client: Client, name: string, whereSql: string, args: unknown[]): Promise<void> => {
+  assertIdent(name, "table name");
+  await client.execute({ sql: `DELETE FROM ${name} WHERE ${whereSql}`, args: args as any[] });
 };
 
 export const dbDeleteIn = async (client: Client, name: string, where: string): Promise<void> => {
@@ -259,6 +279,14 @@ export const findSessionByTokenIn = async (client: Client, token: string) => {
   return s;
 };
 
+export const findSessionByRefreshIn = async (client: Client, refresh: string) => {
+  const refreshHash = await hashToken(refresh);
+  const sessions = await client.execute({ sql: "SELECT * FROM _sessions WHERE refresh=? AND exp>?", args: [refreshHash, Date.now()] });
+  const s = sessions.rows[0] as any;
+  if (!s || !timingSafeEqual(String(s.refresh), refreshHash)) return null;
+  return s;
+};
+
 export const deleteSessionByTokenIn = async (client: Client, token: string) => {
   const tokenHash = await hashToken(token);
   await client.execute({ sql: "DELETE FROM _sessions WHERE token=?", args: [tokenHash] });
@@ -274,37 +302,46 @@ export const getUserFromRequestIn = async (client: Client, r: Request) => {
 };
 
 export const sweepExpiredIn = async (client: Client) => {
-  await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [Date.now()] }).catch(() => {});
+  const now = Date.now();
+  await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [now] }).catch(() => {});
+  await client.execute({ sql: "DELETE FROM _nonces WHERE exp < ?", args: [now] }).catch(() => {});
+  await client.execute({ sql: "DELETE FROM _reset_tokens WHERE exp < ?", args: [now] }).catch(() => {});
 };
 
-const cmpExpr = (col: string, s: string, v: string): string => {
+const cmpExprArgs = (col: string, s: string, v: string, args: unknown[]): string => {
   if ((s === ">" || s === ">=" || s === "<" || s === "<=") && v !== "" && Number.isFinite(Number(v))) {
-    return `CAST(${col} AS REAL) ${s} ${Number(v)}`;
+    args.push(Number(v));
+    return `CAST(${col} AS REAL) ${s} ?`;
   }
-  return `${col} ${s} '${v}'`;
+  args.push(v);
+  return `${col} ${s} ?`;
 };
 
-export const toFilter = (p: Record<string, string>): string => {
+export interface FilterArgs { sql: string; args: unknown[]; }
+
+export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
   const skip = new Set(["select", "order", "limit", "offset", "vec", "count"]);
   const parts: string[] = [];
+  const args: unknown[] = [];
   for (const [k, val] of Object.entries(p)) {
     if (skip.has(k)) continue;
     if (k.includes("\0") || val.includes("\0")) throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
       const col = k.slice(3);
       if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
-      const list = val.split(",").map(v => `'${esc(v)}'`).join(",");
-      parts.push(`${col} IN (${list})`); continue;
+      const vals = val.split(",");
+      for (const v of vals) args.push(v);
+      parts.push(`${col} IN (${vals.map(() => "?").join(",")})`); continue;
     }
     if (k === "or") {
       const clauses = decodeURIComponent(val).split(",");
       const orParts = clauses.map(clause => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0) return null;
-        const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = esc(clause.slice(d2 + 1));
+        const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = clause.slice(d2 + 1);
         if (!validId(col)) return null;
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
-        return s ? cmpExpr(col, s, v) : null;
+        return s ? cmpExprArgs(col, s, v, args) : null;
       }).filter(Boolean);
       if (orParts.length !== clauses.length || !orParts.length) throw new Error("Invalid or filter");
       parts.push(`(${orParts.join(" OR ")})`); continue;
@@ -315,25 +352,33 @@ export const toFilter = (p: Record<string, string>): string => {
       if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
       if (!s) throw new Error(`Invalid operator in filter: ${op}`);
-      parts.push(`NOT (${cmpExpr(col, s, esc(val))})`); continue;
+      parts.push(`NOT (${cmpExprArgs(col, s, val, args)})`); continue;
     }
     const op = k.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is)\./)?.[1];
     if (!op) throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
     if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
-    const safe = esc(val);
-    if (op === "like") parts.push(`${col} LIKE '${safe}'`);
-    else if (op === "ilike") parts.push(`LOWER(${col}) LIKE LOWER('${safe}')`);
+    if (op === "like") { args.push(val); parts.push(`${col} LIKE ?`); }
+    else if (op === "ilike") { args.push(val); parts.push(`LOWER(${col}) LIKE LOWER(?)`); }
     else if (op === "is") {
       const upper = val.trim().toUpperCase();
       if (!["NULL", "TRUE", "FALSE"].includes(upper)) throw new Error(`Invalid is filter value: ${val}`);
       parts.push(`${col} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
-      parts.push(cmpExpr(col, s, safe));
+      parts.push(cmpExprArgs(col, s, val, args));
     }
   }
-  return parts.join(" AND ");
+  return { sql: parts.join(" AND "), args };
+};
+
+export const toFilter = (p: Record<string, string>): string => {
+  const { sql, args } = toFilterArgs(p);
+  let i = 0;
+  return sql.replace(/\?/g, () => {
+    const a = args[i++];
+    return typeof a === "number" ? String(a) : `'${esc(String(a))}'`;
+  });
 };
 
 export const db: Client = openClient(DIR);
@@ -348,6 +393,9 @@ export const getRows = (name: string, where: string) => getRowsIn(db, name, wher
 export const getAllRows = (name: string) => getAllRowsIn(db, name);
 export const dbUpdate = (name: string, data: Record<string, any>, where: string) => dbUpdateIn(db, name, data, where);
 export const dbUpdateById = (name: string, id: unknown, data: Record<string, any>) => dbUpdateByIdIn(db, name, id, data);
+export const dbUpdateArgs = (name: string, data: Record<string, any>, whereSql: string, args: unknown[]) => dbUpdateArgsIn(db, name, data, whereSql, args);
+export const dbDeleteArgs = (name: string, whereSql: string, args: unknown[]) => dbDeleteArgsIn(db, name, whereSql, args);
+export const findSessionByRefresh = (refresh: string) => findSessionByRefreshIn(db, refresh);
 export const selectRows = (table: string, whereSql: string, args: unknown[]) => selectRowsIn(db, table, whereSql, args);
 export const dbDelete = (name: string, where: string) => dbDeleteIn(db, name, where);
 export const tableNames = () => tableNamesIn(db);

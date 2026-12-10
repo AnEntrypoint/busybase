@@ -60,7 +60,7 @@ const server = Bun.serve({
             new Request(req.url, { headers: { Authorization: `Bearer ${wsToken}` } }),
           ).catch(() => null)
         : null;
-      const upgraded = server.upgrade(req, { data: { tables: new Set(), user: wsUser } });
+      const upgraded = server.upgrade(req, { data: { tables: new Set(), user: wsUser, token: wsToken || null } });
       return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
     }
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });

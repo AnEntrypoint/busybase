@@ -4,10 +4,12 @@ export async function render(container) {
   let users = [], email = '', password = '', message = '';
 
   const loadUsers = async () => {
-    const r = await fetch('/studio/api/users');
-    if (!r.ok) { users = []; return; }
-    const j = await r.json();
-    users = j.data || [];
+    try {
+      const r = await fetch('/studio/api/users');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
+      users = j.data || [];
+    } catch (e) { users = []; message = `Failed to load users: ${e.message}`; }
   };
 
   const draw = () => {

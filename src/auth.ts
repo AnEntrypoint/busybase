@@ -1,9 +1,6 @@
 import type { Client } from "@libsql/client";
 import { fireHook, sendEmail, hooks } from "./hooks.ts";
-import { db as defaultDb, selectRowsIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, makeUser, makeSession, issueSessionIn, deleteSessionByTokenIn, ok, err, getUserFromRequestIn, initAuthTablesFor, sweepExpiredIn, makeRateLimiter } from "./db.ts";
-
-const nonces = new Map<string, number>();
-const resetTokens = new Map<string, { uid: string; exp: number }>();
+import { db as defaultDb, selectRowsIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, makeUser, makeSession, issueSessionIn, deleteSessionByTokenIn, ok, err, getUserFromRequestIn, initAuthTablesFor, sweepExpiredIn, makeRateLimiter, findSessionByRefreshIn } from "./db.ts";
 
 const authAttemptsLimiter = makeRateLimiter(60_000, 30);
 const authFailureLimiter = makeRateLimiter(60_000, 10);
@@ -14,9 +11,6 @@ const importPubKey = (b64: string) =>
 export const initAuthTables = (client: Client = defaultDb) => initAuthTablesFor(client);
 
 export const sweepExpired = async (client: Client = defaultDb) => {
-  const now = Date.now();
-  for (const [k, exp] of nonces) if (exp < now) nonces.delete(k);
-  for (const [k, v] of resetTokens) if (v.exp < now) resetTokens.delete(k);
   authAttemptsLimiter.sweep();
   authFailureLimiter.sweep();
   await sweepExpiredIn(client);
@@ -59,16 +53,17 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
 
   if (action === "keypair" && req.method === "GET") {
     const nonce = crypto.randomUUID();
-    nonces.set(nonce, Date.now() + 60_000);
+    await dbInsertIn(client, "_nonces", { nonce, exp: Date.now() + 60_000 });
     return ok({ nonce });
   }
 
   if (action === "keypair" && req.method === "POST") {
     const { pubkey, nonce, signature } = B;
     if (!pubkey || !nonce || !signature) return err("pubkey, nonce and signature required");
-    const exp = nonces.get(nonce);
+    const nonceRows = await selectRowsIn(client, "_nonces", "nonce = ?", [nonce]);
+    const exp = nonceRows[0]?.exp;
     if (!exp || exp < Date.now()) return err("Invalid or expired nonce", 401);
-    nonces.delete(nonce);
+    await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
     let valid = false;
     try {
       const key = await importPubKey(pubkey);
@@ -107,6 +102,19 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
   }
 
   if (action === "token") {
+    if (B.refresh_token) {
+      const s = await findSessionByRefreshIn(client, String(B.refresh_token)).catch(() => null);
+      const users = s ? await selectRowsIn(client, "_users", "id = ?", [s.uid]) : [];
+      const u = users[0];
+      if (!s || !u) {
+        if (ip !== null) authFailureLimiter.record(`${ip}:token`);
+        return err("Invalid refresh token", 400);
+      }
+      await client.execute({ sql: "DELETE FROM _sessions WHERE token=?", args: [s.token] });
+      const user = makeUser(u);
+      const session = await issueSessionWithHook(client, u.id, user);
+      return ok({ user, session });
+    }
     const emailLower = (B.email || "").toLowerCase();
     const users = await selectRowsIn(client, "_users", "email = ?", [emailLower]);
     const u = users[0];
@@ -164,7 +172,7 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
-      resetTokens.set(resetToken, { uid: users[0].id, exp: Date.now() + 60 * 60_000 });
+      await dbInsertIn(client, "_reset_tokens", { token: resetToken, uid: users[0].id, exp: Date.now() + 60 * 60_000 });
       await fireHook("onPasswordReset", email, resetToken);
       if (!hooks.onPasswordReset) {
         const siteUrl = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
@@ -181,10 +189,11 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const type = B.type ?? new URL(req.url).searchParams.get("type");
     const password = B.password;
     if (type === "recovery" && token) {
-      const entry = resetTokens.get(token);
+      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [token]);
+      const entry = entries[0];
       if (!entry || entry.exp < Date.now()) return err("Invalid or expired token", 401);
       if (!password) return err("New password required");
-      resetTokens.delete(token);
+      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [token] });
       const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u) return err("User not found", 404);

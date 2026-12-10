@@ -1,8 +1,10 @@
 import type { Client } from "@libsql/client";
 import { EventEmitter } from "node:events";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Hooks } from "./hooks.ts";
 import { hooks as globalHooks } from "./hooks.ts";
-import { openClient, initAuthTablesFor, getRowsIn } from "./db.ts";
+import { openClient, initAuthTablesFor, selectRowsIn } from "./db.ts";
 import { handleAuth, sweepExpired } from "./auth.ts";
 import { handleRest, type BroadcastFn } from "./rest.ts";
 
@@ -12,7 +14,7 @@ const backendFactories = new Map<string, BackendFactory>();
 export const registerBackend = (name: string, factory: BackendFactory): void => { backendFactories.set(name, factory); };
 let plugkitFactory: BackendFactory | null = null;
 const openBackendClient = async (config: EmbeddedConfig & { dir: string }): Promise<Client> => {
-  const url = config.url || `file:${config.dir}/db.sqlite`;
+  const url = config.url || pathToFileURL(join(config.dir, "db.sqlite")).href;
   const name = config.backend || "libsql";
   const factory = backendFactories.get(name);
   if (factory) return factory({ url, dir: config.dir });
@@ -135,7 +137,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     upsert: async (data: any) => {
       const rows = (Array.isArray(data) ? data : [data]).map((r: any) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const results = await Promise.all(rows.map(async (r: any) => {
-        const existing = await getRowsIn(db, table, `id='${String(r.id).replace(/'/g, "''")}'`);
+        const existing = await selectRowsIn(db, table, "id = ?", [String(r.id)]);
         if (existing.length) {
           const req = authedRequest("PATCH", r);
           const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast, null);
@@ -233,6 +235,15 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       return unwrap(res!);
     },
     getSession: () => Promise.resolve({ data: { session: currentSession }, error: null }),
+    refreshSession: async (refreshToken?: string) => {
+      const rt = refreshToken ?? currentSession?.refresh_token;
+      if (!rt) return { data: null, error: { message: "No refresh token available" } };
+      const req = authedRequest("POST", { refresh_token: rt });
+      const res = await authCall("token", req, { refresh_token: rt });
+      const json = await unwrap(res!);
+      if (json.data?.session) { currentToken = json.data.session.access_token; currentSession = json.data.session; emitAuth("TOKEN_REFRESHED", currentSession); }
+      return json;
+    },
     updateUser: async (attrs: any) => {
       const req = authedRequest("PATCH", attrs);
       const res = await authCall("update", req, attrs);

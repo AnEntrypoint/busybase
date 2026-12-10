@@ -6,8 +6,8 @@ BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQ
 
 ### Source Files (src/)
 - `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, static files, WebSocket upgrade.
-- `db.ts` — libSQL connection, table helpers (`openTbl`, `mkTbl`, `ensureCols`, `getRows`, `getAllRows`, `dbInsert`, `dbUpdate`, `dbDelete`), shared utilities (`toFilter`, `clean`, `makeUser`, `makeSession`, `issueSession`, `getUser`), CORS headers, response helpers (`ok`, `err`).
-- `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin, user get/update, logout, password recovery, token verify. Own state: `nonces` and `resetTokens` Maps.
+- `db.ts` — libSQL connection, table helpers (`openTbl`, `mkTbl`, `ensureCols`, `getRows`, `getAllRows`, `dbInsert`, `dbUpdate`, `dbDelete`), shared utilities (`toFilter`/`toFilterArgs`, `clean`, `makeUser`, `makeSession`, `issueSession`, `getUser`), CORS headers, response helpers (`ok`, `err`).
+- `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin (plus refresh-token grant), user get/update, logout, password recovery, token verify. Keypair nonces and reset tokens are DB-backed (`_nonces`/`_reset_tokens`).
 - `rest.ts` — All `/rest/v1/*` CRUD handlers (GET/POST/PUT/PATCH/DELETE), hook integration.
 - `hooks.ts` — Hook interface, `fireHook`, `pipeHook`, `sendEmail`, built-in SMTP. Load via `BUSYBASE_HOOKS=./my-hooks.ts`.
 - `realtime.ts` — WebSocket subscriptions (Supabase realtime protocol), `broadcastChange`.
@@ -30,12 +30,12 @@ Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `
 
 ## Single-Process Assumptions
 
-- `auth.ts`'s `nonces` (keypair auth challenges) and `resetTokens` (password recovery) are in-process `Map`s, not persisted to the DB. A keypair nonce or reset token issued by one process is invisible to any other — running multiple BusyBase instances behind a load balancer against the same `db.sqlite` will intermittently fail keypair sign-in and password-reset verification whenever the two legs of the flow land on different instances. Single-instance deployment is the supported model; a multi-instance deployment needs these moved into the DB.
+- Keypair nonces and password-reset tokens are persisted in the `_nonces`/`_reset_tokens` tables, so either leg of those flows can land on any instance sharing the database. The auth rate-limiter buckets (`makeRateLimiter` in `db.ts`) are still per-process `Map`s, so rate limits apply per instance, not globally. Single-instance deployment remains the supported model overall.
 - `GET /rest/v1/:table` with no `.limit()` call defaults to 1000 rows (`rest.ts`), independent of the hard `MAX_ROWS_FETCHED=50000` SQL-level ceiling in `db.ts`. A table with more than 1000 rows and no explicit `.limit()`/`.range()` silently returns a truncated first page — pass `count=exact` (or `Prefer: count=exact`) to see the real total via the response's `count` field / `Content-Range` header.
 
 ## SQLite Schema
 
-Tables are created on-demand via `CREATE TABLE IF NOT EXISTS` with TEXT columns derived from the first inserted row's keys. New columns are added automatically via `ALTER TABLE ADD COLUMN`. Auth tables (`_users`, `_sessions`) are created at startup with fixed schemas.
+Tables are created on-demand via `CREATE TABLE IF NOT EXISTS` with TEXT columns derived from the first inserted row's keys. New columns are added automatically via `ALTER TABLE ADD COLUMN`. Auth tables (`_users`, `_sessions`, `_nonces`, `_reset_tokens`) are created at startup with fixed schemas.
 
 No sentinel rows needed — SQLite schema is defined by CREATE TABLE, not by data inference.
 
@@ -60,6 +60,8 @@ Because `bert` is one of gm's `STATELESS_SHARED_PLUGIN_NAMES`, registering gets 
 `import { createEmbedded } from 'busybase/embedded'` — returns a client with the same interface as the HTTP SDK but running in-process using libSQL in local file mode. Used by zellous for zero-config local deployment. The returned client also has `close()` (unsubscribes channels, stops the sweep timer, closes the DB client).
 
 An alternate storage backend can be selected with `createEmbedded({ backend: 'plugkit', url })`; register factories with `registerBackend(name, factory)` where `factory({ url, dir })` returns a libSQL-shaped client. The `plugkit` name lazily loads `libsql-plugkit-client` (a devDependency here; its postinstall downloads `plugkit.wasm` under Bun's `trustedDependencies`). Unknown backend names throw at creation.
+
+Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it POSTs `{ refresh_token }` to `/auth/v1/token`, which rotates both tokens and invalidates the old session row.
 
 ## Studio
 

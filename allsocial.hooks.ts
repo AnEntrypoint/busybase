@@ -17,6 +17,6 @@ export const onRequest = (request: Request) => {
   const authorization = request.headers.get('authorization') || '';
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
   if (!expectedToken)
-    return Response.json({ error: 'BusyBase internal token is not configured.' }, { status: 503 });
-  if (!tokenMatches(token)) return Response.json({ error: 'Unauthorized.' }, { status: 401 });
+    return Response.json({ data: null, error: { message: 'BusyBase internal token is not configured.', hint: '', code: 503 } }, { status: 503 });
+  if (!tokenMatches(token)) return Response.json({ data: null, error: { message: 'Unauthorized.', hint: '', code: 401 } }, { status: 401 });
 };

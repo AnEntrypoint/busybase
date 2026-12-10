@@ -1,6 +1,8 @@
 // @bun
 // src/embedded.ts
 import { EventEmitter } from "events";
+import { join as join2 } from "path";
+import { pathToFileURL as pathToFileURL2 } from "url";
 
 // src/hooks.ts
 var smtpHost = process.env.BUSYBASE_SMTP_HOST;
@@ -171,6 +173,8 @@ var sendEmail = (to, subject, html, text = "") => sendEmailOn(hooks, to, subject
 // src/db.ts
 import { createClient } from "@libsql/client";
 import { mkdirSync } from "fs";
+import { join } from "path";
+import { pathToFileURL } from "url";
 var DIR = process.env.BUSYBASE_DIR || "busybase_data";
 var CORS_ORIGIN = process.env.BUSYBASE_CORS_ORIGIN || "*";
 var cors = {
@@ -181,7 +185,6 @@ var cors = {
 var json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { ...cors, ...extra } });
 var ok = (data, status = 200, extra = {}) => json({ data, error: null }, status, extra);
 var err = (msg, code = 400, hint = "") => json({ data: null, error: { message: msg, hint, code } }, code);
-var esc = (s) => String(s).replace(/'/g, "''");
 var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
 var validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
 var assertIdent = (s, label) => {
@@ -190,7 +193,7 @@ var assertIdent = (s, label) => {
 };
 var openClient = (dir) => {
   mkdirSync(dir, { recursive: true });
-  return createClient({ url: `file:${dir}/db.sqlite` });
+  return createClient({ url: pathToFileURL(join(dir, "db.sqlite")).href });
 };
 var initAuthTablesFor = async (client) => {
   await client.execute(`CREATE TABLE IF NOT EXISTS _users (
@@ -198,6 +201,8 @@ var initAuthTablesFor = async (client) => {
     meta TEXT, app_meta TEXT, created TEXT, updated TEXT, last_sign_in TEXT
   )`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _sessions (token TEXT, refresh TEXT, uid TEXT, exp INTEGER)`);
+  await client.execute(`CREATE TABLE IF NOT EXISTS _nonces (nonce TEXT, exp INTEGER)`);
+  await client.execute(`CREATE TABLE IF NOT EXISTS _reset_tokens (token TEXT, uid TEXT, exp INTEGER)`);
 };
 var tableExistsIn = async (client, name) => {
   const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
@@ -256,28 +261,11 @@ var dbInsertIn = async (client, name, row, exec = client) => {
   await exec.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
 };
 var MAX_ROWS_FETCHED = 50000;
-var getRowsIn = async (client, name, where) => {
-  if (!await tableExistsIn(client, name))
-    return [];
-  const r = await client.execute(`SELECT * FROM ${name} WHERE ${where} LIMIT ${MAX_ROWS_FETCHED}`);
-  return r.rows.map((row) => ({ ...row }));
-};
 var getAllRowsIn = async (client, name) => {
   if (!await tableExistsIn(client, name))
     return [];
   const r = await client.execute(`SELECT * FROM ${name} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row) => ({ ...row }));
-};
-var dbUpdateIn = async (client, name, data, where) => {
-  assertIdent(name, "table name");
-  const keys = Object.keys(data).filter((k) => k !== "id");
-  for (const k of keys)
-    assertIdent(k, "column name");
-  if (!keys.length)
-    return;
-  const sets = keys.map((k) => `${k}=?`).join(", ");
-  const vals = keys.map((k) => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${where}`, args: vals });
 };
 var dbUpdateByIdIn = async (client, name, id, data) => {
   assertIdent(name, "table name");
@@ -292,12 +280,25 @@ var dbUpdateByIdIn = async (client, name, id, data) => {
 };
 var selectRowsIn = async (client, table, whereSql, args) => {
   assertIdent(table, "table name");
-  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql}`, args });
+  if (!await tableExistsIn(client, table))
+    return [];
+  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args });
   return r.rows.map((row) => ({ ...row }));
 };
-var dbDeleteIn = async (client, name, where) => {
+var dbUpdateArgsIn = async (client, name, data, whereSql, args) => {
   assertIdent(name, "table name");
-  await client.execute(`DELETE FROM ${name} WHERE ${where}`);
+  const keys = Object.keys(data).filter((k) => k !== "id");
+  for (const k of keys)
+    assertIdent(k, "column name");
+  if (!keys.length)
+    return;
+  const sets = keys.map((k) => `${k}=?`).join(", ");
+  const vals = keys.map((k) => toCell(data[k]));
+  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${whereSql}`, args: [...vals, ...args] });
+};
+var dbDeleteArgsIn = async (client, name, whereSql, args) => {
+  assertIdent(name, "table name");
+  await client.execute({ sql: `DELETE FROM ${name} WHERE ${whereSql}`, args });
 };
 var clean = (rows) => rows.map(({ pw, pubkey: _pk, ...r }) => r);
 var makeRateLimiter = (windowMs, max) => {
@@ -417,6 +418,14 @@ var findSessionByTokenIn = async (client, token) => {
     return null;
   return s;
 };
+var findSessionByRefreshIn = async (client, refresh) => {
+  const refreshHash = await hashToken(refresh);
+  const sessions = await client.execute({ sql: "SELECT * FROM _sessions WHERE refresh=? AND exp>?", args: [refreshHash, Date.now()] });
+  const s = sessions.rows[0];
+  if (!s || !timingSafeEqual(String(s.refresh), refreshHash))
+    return null;
+  return s;
+};
 var deleteSessionByTokenIn = async (client, token) => {
   const tokenHash = await hashToken(token);
   await client.execute({ sql: "DELETE FROM _sessions WHERE token=?", args: [tokenHash] });
@@ -432,17 +441,23 @@ var getUserFromRequestIn = async (client, r) => {
   return users[0] ? makeUser(users[0]) : null;
 };
 var sweepExpiredIn = async (client) => {
-  await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [Date.now()] }).catch(() => {});
+  const now = Date.now();
+  await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [now] }).catch(() => {});
+  await client.execute({ sql: "DELETE FROM _nonces WHERE exp < ?", args: [now] }).catch(() => {});
+  await client.execute({ sql: "DELETE FROM _reset_tokens WHERE exp < ?", args: [now] }).catch(() => {});
 };
-var cmpExpr = (col, s, v) => {
+var cmpExprArgs = (col, s, v, args) => {
   if ((s === ">" || s === ">=" || s === "<" || s === "<=") && v !== "" && Number.isFinite(Number(v))) {
-    return `CAST(${col} AS REAL) ${s} ${Number(v)}`;
+    args.push(Number(v));
+    return `CAST(${col} AS REAL) ${s} ?`;
   }
-  return `${col} ${s} '${v}'`;
+  args.push(v);
+  return `${col} ${s} ?`;
 };
-var toFilter = (p) => {
+var toFilterArgs = (p) => {
   const skip = new Set(["select", "order", "limit", "offset", "vec", "count"]);
   const parts = [];
+  const args = [];
   for (const [k, val] of Object.entries(p)) {
     if (skip.has(k))
       continue;
@@ -452,8 +467,10 @@ var toFilter = (p) => {
       const col = k.slice(3);
       if (!validId(col))
         throw new Error(`Invalid column in filter: ${col}`);
-      const list = val.split(",").map((v) => `'${esc(v)}'`).join(",");
-      parts.push(`${col} IN (${list})`);
+      const vals = val.split(",");
+      for (const v of vals)
+        args.push(v);
+      parts.push(`${col} IN (${vals.map(() => "?").join(",")})`);
       continue;
     }
     if (k === "or") {
@@ -462,11 +479,11 @@ var toFilter = (p) => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0)
           return null;
-        const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = esc(clause.slice(d2 + 1));
+        const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = clause.slice(d2 + 1);
         if (!validId(col))
           return null;
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
-        return s ? cmpExpr(col, s, v) : null;
+        return s ? cmpExprArgs(col, s, v, args) : null;
       }).filter(Boolean);
       if (orParts.length !== clauses.length || !orParts.length)
         throw new Error("Invalid or filter");
@@ -481,7 +498,7 @@ var toFilter = (p) => {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
       if (!s)
         throw new Error(`Invalid operator in filter: ${op}`);
-      parts.push(`NOT (${cmpExpr(col, s, esc(val))})`);
+      parts.push(`NOT (${cmpExprArgs(col, s, val, args)})`);
       continue;
     }
     const op = k.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is)\./)?.[1];
@@ -490,39 +507,31 @@ var toFilter = (p) => {
     const col = k.slice(op.length + 1);
     if (!validId(col))
       throw new Error(`Invalid column in filter: ${col}`);
-    const safe = esc(val);
-    if (op === "like")
-      parts.push(`${col} LIKE '${safe}'`);
-    else if (op === "ilike")
-      parts.push(`LOWER(${col}) LIKE LOWER('${safe}')`);
-    else if (op === "is") {
+    if (op === "like") {
+      args.push(val);
+      parts.push(`${col} LIKE ?`);
+    } else if (op === "ilike") {
+      args.push(val);
+      parts.push(`LOWER(${col}) LIKE LOWER(?)`);
+    } else if (op === "is") {
       const upper = val.trim().toUpperCase();
       if (!["NULL", "TRUE", "FALSE"].includes(upper))
         throw new Error(`Invalid is filter value: ${val}`);
       parts.push(`${col} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
-      parts.push(cmpExpr(col, s, safe));
+      parts.push(cmpExprArgs(col, s, val, args));
     }
   }
-  return parts.join(" AND ");
+  return { sql: parts.join(" AND "), args };
 };
 var db = openClient(DIR);
 
 // src/auth.ts
-var nonces = new Map;
-var resetTokens = new Map;
 var authAttemptsLimiter = makeRateLimiter(60000, 30);
 var authFailureLimiter = makeRateLimiter(60000, 10);
 var importPubKey = (b64) => crypto.subtle.importKey("raw", Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { name: "Ed25519" }, false, ["verify"]);
 var sweepExpired = async (client = db) => {
-  const now = Date.now();
-  for (const [k, exp] of nonces)
-    if (exp < now)
-      nonces.delete(k);
-  for (const [k, v] of resetTokens)
-    if (v.exp < now)
-      resetTokens.delete(k);
   authAttemptsLimiter.sweep();
   authFailureLimiter.sweep();
   await sweepExpiredIn(client);
@@ -561,17 +570,18 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
   }
   if (action === "keypair" && req.method === "GET") {
     const nonce = crypto.randomUUID();
-    nonces.set(nonce, Date.now() + 60000);
+    await dbInsertIn(client, "_nonces", { nonce, exp: Date.now() + 60000 });
     return ok({ nonce });
   }
   if (action === "keypair" && req.method === "POST") {
     const { pubkey, nonce, signature } = B;
     if (!pubkey || !nonce || !signature)
       return err("pubkey, nonce and signature required");
-    const exp = nonces.get(nonce);
+    const nonceRows = await selectRowsIn(client, "_nonces", "nonce = ?", [nonce]);
+    const exp = nonceRows[0]?.exp;
     if (!exp || exp < Date.now())
       return err("Invalid or expired nonce", 401);
-    nonces.delete(nonce);
+    await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
     let valid = false;
     try {
       const key = await importPubKey(pubkey);
@@ -615,6 +625,20 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     return ok({ user: makeUser(u), session: null });
   }
   if (action === "token") {
+    if (B.refresh_token) {
+      const s = await findSessionByRefreshIn(client, String(B.refresh_token)).catch(() => null);
+      const users = s ? await selectRowsIn(client, "_users", "id = ?", [s.uid]) : [];
+      const u = users[0];
+      if (!s || !u) {
+        if (ip !== null)
+          authFailureLimiter.record(`${ip}:token`);
+        return err("Invalid refresh token", 400);
+      }
+      await client.execute({ sql: "DELETE FROM _sessions WHERE token=?", args: [s.token] });
+      const user = makeUser(u);
+      const session = await issueSessionWithHook(client, u.id, user);
+      return ok({ user, session });
+    }
     const emailLower = (B.email || "").toLowerCase();
     const users = await selectRowsIn(client, "_users", "email = ?", [emailLower]);
     const u = users[0];
@@ -677,7 +701,7 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
-      resetTokens.set(resetToken, { uid: users[0].id, exp: Date.now() + 60 * 60000 });
+      await dbInsertIn(client, "_reset_tokens", { token: resetToken, uid: users[0].id, exp: Date.now() + 60 * 60000 });
       await fireHook("onPasswordReset", email, resetToken);
       if (!hooks.onPasswordReset) {
         const siteUrl = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
@@ -693,12 +717,13 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const type = B.type ?? new URL(req.url).searchParams.get("type");
     const password = B.password;
     if (type === "recovery" && token) {
-      const entry = resetTokens.get(token);
+      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [token]);
+      const entry = entries[0];
       if (!entry || entry.exp < Date.now())
         return err("Invalid or expired token", 401);
       if (!password)
         return err("New password required");
-      resetTokens.delete(token);
+      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [token] });
       const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u)
@@ -767,13 +792,13 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
   const returnMinimal = prefer.includes("return=minimal");
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
-    let filter;
+    let filterArgs;
     try {
-      filter = toFilter(paramsHooked);
+      filterArgs = toFilterArgs(paramsHooked);
     } catch (e) {
       return invalidFilter(e);
     }
-    let rows = filter ? await getRowsIn(client, table, filter) : await getAllRowsIn(client, table);
+    let rows = filterArgs.sql ? await selectRowsIn(client, table, filterArgs.sql, filterArgs.args) : await getAllRowsIn(client, table);
     rows = await pipeHook("afterSelect", rows, table);
     let isVecSearch = false;
     if (paramsHooked.vec) {
@@ -876,13 +901,13 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
     return ok(clean(rows), 201);
   }
   if (req.method === "PUT" || req.method === "PATCH") {
-    let filter;
+    let filterArgs;
     try {
-      filter = toFilter(P);
+      filterArgs = toFilterArgs(P);
     } catch (e) {
       return invalidFilter(e);
     }
-    if (!filter)
+    if (!filterArgs.sql)
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
@@ -895,7 +920,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
     const unknownCols = Object.keys(data).filter((k) => k !== "id" && !knownCols.has(k));
     if (unknownCols.length)
       return err(`Unknown column in update: ${unknownCols.join(", ")}`);
-    let existing = await getRowsIn(client, table, filter);
+    let existing = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     if (!existing.length)
       return ok([]);
     const preErr = await fireHook("beforeUpdate", table, existing, data);
@@ -913,7 +938,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       for (let i = 0;i < updated.length; i++)
         await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
     } else {
-      await dbUpdateIn(client, table, data, filter);
+      await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
     for (let i = 0;i < updated.length; i++)
       broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
@@ -922,21 +947,21 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
     return ok(clean(updated));
   }
   if (req.method === "DELETE") {
-    let filter;
+    let filterArgs;
     try {
-      filter = toFilter(P);
+      filterArgs = toFilterArgs(P);
     } catch (e) {
       return invalidFilter(e);
     }
-    if (!filter)
+    if (!filterArgs.sql)
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
-    const toDelete = await getRowsIn(client, table, filter);
+    const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     const preErr = await fireHook("beforeDelete", table, toDelete);
     if (preErr)
       return err(preErr, 400);
-    await dbDeleteIn(client, table, filter);
+    await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
     await fireHook("afterDelete", table, toDelete);
     for (const row of clean(toDelete))
       broadcast(table, "DELETE", null, row);
@@ -954,7 +979,7 @@ var registerBackend = (name, factory) => {
 };
 var plugkitFactory = null;
 var openBackendClient = async (config) => {
-  const url = config.url || `file:${config.dir}/db.sqlite`;
+  const url = config.url || pathToFileURL2(join2(config.dir, "db.sqlite")).href;
   const name = config.backend || "libsql";
   const factory = backendFactories.get(name);
   if (factory)
@@ -1086,7 +1111,7 @@ var createEmbedded = async (config = {}) => {
     upsert: async (data) => {
       const rows = (Array.isArray(data) ? data : [data]).map((r) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const results = await Promise.all(rows.map(async (r) => {
-        const existing = await getRowsIn(db, table, `id='${String(r.id).replace(/'/g, "''")}'`);
+        const existing = await selectRowsIn(db, table, "id = ?", [String(r.id)]);
         if (existing.length) {
           const req = authedRequest("PATCH", r);
           const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast, null);
@@ -1196,6 +1221,20 @@ var createEmbedded = async (config = {}) => {
       return unwrap(res);
     },
     getSession: () => Promise.resolve({ data: { session: currentSession }, error: null }),
+    refreshSession: async (refreshToken) => {
+      const rt = refreshToken ?? currentSession?.refresh_token;
+      if (!rt)
+        return { data: null, error: { message: "No refresh token available" } };
+      const req = authedRequest("POST", { refresh_token: rt });
+      const res = await authCall("token", req, { refresh_token: rt });
+      const json = await unwrap(res);
+      if (json.data?.session) {
+        currentToken = json.data.session.access_token;
+        currentSession = json.data.session;
+        emitAuth("TOKEN_REFRESHED", currentSession);
+      }
+      return json;
+    },
     updateUser: async (attrs) => {
       const req = authedRequest("PATCH", attrs);
       const res = await authCall("update", req, attrs);
