@@ -22,7 +22,7 @@ function assert(ok: boolean, name: string, detail?: string) {
 
 async function startServer() {
   const proc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, BUSYBASE_DIR: DIR, BUSYBASE_PORT: String(PORT) },
     stdout: "pipe",
     stderr: "pipe",
@@ -40,7 +40,7 @@ async function startServer() {
 
 async function runCli(...args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const proc = Bun.spawn(["bun", "run", "src/cli.ts", ...args], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: {
       ...process.env,
       BUSYBASE_URL: BASE,
@@ -146,12 +146,11 @@ async function run() {
     assert(r.stderr.includes("Usage"), "signup no args stderr contains Usage", r.stderr.slice(0, 200));
   }
 
-  // 12. nonexistent command — exits 0, shows help text
   console.log("\n[nonexistent command]");
   {
     const r = await runCli("nonexistent");
-    assert(r.exitCode === 0, "nonexistent command exits 0", `exitCode=${r.exitCode}`);
-    assert(r.stdout.includes("Commands:"), "nonexistent command shows help text", r.stdout.slice(0, 200));
+    assert(r.exitCode === 1, "nonexistent command exits 1", `exitCode=${r.exitCode}`);
+    assert(r.stderr.includes("Unknown command"), "nonexistent command reports unknown command", r.stderr.slice(0, 200));
   }
 
   // 13. no command — exits 0, shows help text

@@ -22,8 +22,11 @@ jobs:
       - name: Run test suite
         run: |
           BUSYBASE_PORT=54329 bun run src/cli.ts serve &
-          sleep 2
+          for i in $(seq 1 30); do curl -sf http://localhost:54329/healthz >/dev/null && break; sleep 1; done
           BUSYBASE_URL=http://localhost:54329 bun run src/cli.ts test
+          kill %1 2>/dev/null || true
+
+      - run: bun run test:all
 
   build:
     needs: test

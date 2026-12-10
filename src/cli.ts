@@ -1,44 +1,31 @@
 #!/usr/bin/env bun
-/**
- * BusyBase CLI — atomic commands using the SDK, serves as both tooling and test runner.
- * All commands share the same SDK client, proving the SDK works end-to-end.
- *
- * Usage:
- *   busybase serve                          Start the server
- *   busybase test                           Run full SDK test suite against live server
- *   busybase signup <email> <password>      Create a user
- *   busybase signin <email> <password>      Sign in, print token
- *   busybase insert <table> <json>          Insert row(s)
- *   busybase query <table> [filter...]      Query rows (filter: col=val)
- *   busybase update <table> <json> [filter] Update rows
- *   busybase delete <table> <col>=<val>     Delete rows
- *   busybase vec <table> <embedding-json> [limit]  Vector similarity search
- */
-
 import BB from "./sdk.ts";
 
-const URL = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
+const BASE_URL = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
 const KEY = process.env.BUSYBASE_KEY || "local";
 
 const [cmd, ...args] = process.argv.slice(2);
 
-const db = BB(URL, KEY);
+const db = BB(BASE_URL, KEY);
 
 const print = (x: any) => console.log(JSON.stringify(x, null, 2));
 const die = (msg: string): never => { console.error("Error:", msg); process.exit(1); };
 
 const parseFilter = (q: any, filters: string[]) => {
   for (const f of filters) {
-    const [col, val] = f.split("=");
-    q.eq(col, val);
+    const eq = f.indexOf("=");
+    if (eq < 1) die(`Invalid filter "${f}" (expected col=value)`);
+    q.eq(f.slice(0, eq), f.slice(eq + 1));
   }
   return q;
 };
 
+const parseJsonArg = (s: string, label: string): any => {
+  try { return JSON.parse(s); } catch (e) { die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`); }
+};
+
 if (cmd === "serve") {
-  // Start the server inline
   await import("./server.ts");
-  // Keep alive
 }
 
 else if (cmd === "signup") {
@@ -63,7 +50,7 @@ else if (cmd === "user") {
 else if (cmd === "insert") {
   const [table, jsonStr] = args;
   if (!table || !jsonStr) die("Usage: busybase insert <table> <json>");
-  const data = JSON.parse(jsonStr);
+  const data = parseJsonArg(jsonStr, "insert body");
   const r = await db.from(table).insert(data);
   print(r);
 }
@@ -80,7 +67,7 @@ else if (cmd === "query") {
 else if (cmd === "update") {
   const [table, jsonStr, ...filters] = args;
   if (!table || !jsonStr) die("Usage: busybase update <table> <json> [col=val ...]");
-  const data = JSON.parse(jsonStr);
+  const data = parseJsonArg(jsonStr, "update body");
   let q = db.from(table).update(data);
   q = parseFilter(q, filters);
   const r = await q;
@@ -99,23 +86,23 @@ else if (cmd === "delete") {
 else if (cmd === "vec") {
   const [table, jsonStr, limitStr] = args;
   if (!table || !jsonStr) die("Usage: busybase vec <table> <embedding-json> [limit]");
-  const embedding = (() => { try { return JSON.parse(jsonStr); } catch { return null; } })();
-  if (!Array.isArray(embedding)) die("Embedding must be a JSON array, e.g. '[1,0,0,0]'");
-  const r = await db.from(table).select("*").vec(embedding, limitStr ? parseInt(limitStr) : 10);
+  const embedding = parseJsonArg(jsonStr, "embedding");
+  if (!Array.isArray(embedding) || !embedding.every(n => typeof n === "number")) die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
+  const vecLimit = limitStr === undefined ? 10 : parseInt(limitStr, 10);
+  if (!Number.isFinite(vecLimit) || vecLimit < 0) die(`Invalid limit: ${limitStr}`);
+  const r = await db.from(table).select("*").vec(embedding, vecLimit);
   print(r);
 }
 
 else if (cmd === "test") {
-  // Full SDK test suite — this IS the e2e test, using the real SDK
   let pass = 0, fail = 0;
   const check = (name: string, ok: boolean, got?: any) => {
     if (ok) { console.log(`  ✓ ${name}`); pass++; }
     else { console.error(`  ✗ ${name}`, got !== undefined ? JSON.stringify(got).slice(0, 120) : ""); fail++; }
   };
 
-  console.log(`\nTesting against ${URL}\n`);
+  console.log(`\nTesting against ${BASE_URL}\n`);
 
-  // --- Keypair auth (anonymous-first) ---
   console.log("[auth.keypair — anonymous sign-in]");
   const kp1 = await db.auth.keypair.signIn();
   check("keypair signIn returns {data,error}", kp1.data !== undefined && "error" in kp1, kp1);
@@ -126,26 +113,24 @@ else if (cmd === "test") {
 
   console.log("\n[auth.keypair — same key = same user]");
   const exported = db.auth.keypair.export();
-  const db2 = BB(URL, "local");
+  const db2 = BB(BASE_URL, "local");
   const kp2 = await db2.auth.keypair.restore(exported.privkey!, exported.pubkey!);
   check("restore returns same user.id", kp2.data?.user?.id === kp1.data?.user?.id, { kp1: kp1.data?.user?.id, kp2: kp2.data?.user?.id });
 
   console.log("\n[auth.keypair — new keypair = new user]");
-  const db3 = BB(URL, "local");
+  const db3 = BB(BASE_URL, "local");
   const kp3 = await db3.auth.keypair.signIn();
   check("different keypair = different user", kp3.data?.user?.id !== kp1.data?.user?.id, { id1: kp1.data?.user?.id, id3: kp3.data?.user?.id });
 
   console.log("\n[keypair user — progressively add email]");
-  // Sign in as kp1 user (has token in db)
-  const dbKp = BB(URL, "local");
+  const dbKp = BB(BASE_URL, "local");
   await dbKp.auth.keypair.restore(exported.privkey!, exported.pubkey!);
   const upgr = await dbKp.auth.updateUser({ email: `keypair_${Date.now()}@test.com`, data: { name: "Anon" } });
   check("updateUser on keypair account works", !!upgr.data?.user?.email, upgr.data);
   check("metadata stored", upgr.data?.user?.user_metadata?.name === "Anon", upgr.data?.user);
 
-  // Auth
   console.log("\n[auth.signUp]");
-  const rawEmail = `Test_${Date.now()}@BB.com`; // test case normalization
+  const rawEmail = `Test_${Date.now()}@BB.com`;
   const su = await db.auth.signUp({ email: rawEmail, password: "pass123" });
   check("returns {data,error}", su.data !== undefined && "error" in su, su);
   check("data.user has id", !!su.data?.user?.id, su.data);
@@ -193,7 +178,6 @@ else if (cmd === "test") {
   check("INITIAL_SESSION fires", fired);
   subscription.unsubscribe();
 
-  // CRUD
   const tbl = `test_${Date.now()}`;
   console.log(`\n[from.insert — table: ${tbl}]`);
   const ins1 = await db.from(tbl).insert({ name: "Alice", score: "10" });
@@ -289,18 +273,16 @@ else if (cmd === "test") {
   const afterDel = await db.from(tbl).select("*");
   check("2 rows remain after delete", afterDel.data?.length === 2, afterDel.data);
 
-  // Prefer: return=minimal
   console.log("\n[Prefer: return=minimal]");
-  const minRes = await globalThis.fetch(`${URL}/rest/v1/${tbl}`, {
+  const minRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
     body: JSON.stringify({ name: "Dave", score: "5" }),
   });
   check("POST return=minimal → 204", minRes.status === 204, minRes.status);
 
-  // Content-Range header
   console.log("\n[Content-Range header]");
-  const crRes = await globalThis.fetch(`${URL}/rest/v1/${tbl}?count=exact`);
+  const crRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}?count=exact`);
   check("Content-Range header present", crRes.headers.has("content-range"), crRes.headers.get("content-range"));
 
   console.log("\n[auth.signOut]");
@@ -308,7 +290,6 @@ else if (cmd === "test") {
   const afterOut = await db.auth.getUser();
   check("getUser after signOut = error", !!afterOut.error, afterOut);
 
-  // setSession stub
   console.log("\n[auth.setSession]");
   const ss = await db.auth.setSession({ access_token: "fake", refresh_token: "fake" });
   check("setSession returns {data,error}", ss.data !== undefined && "error" in ss, ss);
@@ -316,18 +297,16 @@ else if (cmd === "test") {
   const rpf = await db.auth.resetPasswordForEmail("anyone@example.com");
   check("resetPasswordForEmail hits real /auth/v1/recover endpoint", !rpf.error, rpf);
 
-  // --- Realtime ---
   const rtTbl = `rt_${Date.now()}`;
   console.log(`\n[realtime — table: ${rtTbl}]`);
 
-  const wsUrl = URL.replace(/^http/, "ws") + "/realtime/v1/websocket";
+  const wsUrl = BASE_URL.replace(/^http/, "ws") + "/realtime/v1/websocket";
   const wsWait = (ws: any, eventName: string): Promise<any> =>
     new Promise((res, rej) => {
       const t = setTimeout(() => rej(new Error(`timeout waiting for ${eventName}`)), 3000);
       ws[`on${eventName}`] = (e: any) => { clearTimeout(t); res(e); };
     });
 
-  // Test 1: raw WebSocket INSERT event
   const ws1 = new (globalThis as any).WebSocket(wsUrl);
   await wsWait(ws1, "open");
   ws1.send(JSON.stringify({ type: "subscribe", table: rtTbl }));
@@ -343,7 +322,6 @@ else if (cmd === "test") {
   check("realtime INSERT event.new has name", rtMsg?.new?.name === "rt_alice", rtMsg);
   check("realtime INSERT event.old is null", rtMsg?.old === null, rtMsg);
 
-  // Test 2: UPDATE event with old/new
   const recv2: Promise<any> = new Promise((res, rej) => {
     const t = setTimeout(() => rej(new Error("timeout UPDATE event")), 3000);
     ws1.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
@@ -355,7 +333,6 @@ else if (cmd === "test") {
   check("realtime UPDATE new.score=99", rtUpd?.new?.score === "99", rtUpd);
   check("realtime UPDATE old.score=1", rtUpd?.old?.score === "1", rtUpd);
 
-  // Test 3: DELETE event
   const recv3: Promise<any> = new Promise((res, rej) => {
     const t = setTimeout(() => rej(new Error("timeout DELETE event")), 3000);
     ws1.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
@@ -384,7 +361,6 @@ else if (cmd === "test") {
   check("realtime subscribe with ?token= still receives events", rtAuthMsg?.eventType === "INSERT", rtAuthMsg);
   ws2.close();
 
-  // Test 4: SDK channel() subscribe
   const rtTbl2 = `rt2_${Date.now()}`;
   const chEvents: any[] = [];
   const ch = db.channel("test-ch")
@@ -401,7 +377,7 @@ else if (cmd === "test") {
   if (fail > 0) process.exit(1);
 }
 
-else {
+else if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
   console.log(`BusyBase CLI
 
 Commands:
@@ -422,4 +398,9 @@ Environment:
   BUSYBASE_DIR   Data dir for 'serve' (default: busybase_data)
   BUSYBASE_PORT  Port for 'serve' (default: 54321)
 `);
+}
+
+else {
+  console.error(`Unknown command: ${cmd}`);
+  process.exit(1);
 }

@@ -61,7 +61,7 @@ let serverProc: Subprocess | null = null;
 async function startServer() {
   await cleanDir();
   serverProc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: {
       ...process.env,
       BUSYBASE_DIR: DIR,

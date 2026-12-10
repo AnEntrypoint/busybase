@@ -19,11 +19,10 @@ export const err = (msg: string, code = 400, hint = "") =>
 
 export const esc = (s: string) => String(s).replace(/'/g, "''");
 export const validId = (s: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
-
-// --- Core, transport-agnostic data layer -----------------------------------
-// Every function below takes the libSQL Client explicitly so both the HTTP
-// server (server.ts, using the module-level `db` singleton) and embedded mode
-// (embedded.ts, one Client per createEmbedded() call) share one implementation.
+export const validIdent = (s: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
+export const assertIdent = (s: string, label: string): void => {
+  if (!validIdent(s)) throw new TypeError(`Invalid ${label}: ${s}`);
+};
 
 export const openClient = (dir: string): Client => {
   mkdirSync(dir, { recursive: true });
@@ -47,12 +46,15 @@ export const openTblIn = async (client: Client, name: string): Promise<string | 
   (await tableExistsIn(client, name)) ? name : null;
 
 export const mkTblIn = async (client: Client, name: string, row: Record<string, any>): Promise<string> => {
+  assertIdent(name, "table name");
+  for (const k of Object.keys(row)) assertIdent(k, "column name");
   const cols = Object.keys(row).map(k => `${k} TEXT`).join(", ");
   await client.execute(`CREATE TABLE IF NOT EXISTS ${name} (${cols})`);
   return name;
 };
 
 export const getTableColumnsIn = async (client: Client, name: string): Promise<Set<string>> => {
+  assertIdent(name, "table name");
   const info = await client.execute(`PRAGMA table_info(${name})`);
   return new Set(info.rows.map((r: any) => r.name as string));
 };
@@ -66,8 +68,6 @@ export const ensureColsIn = async (client: Client, name: string, row: Record<str
 
 const tableLocksByClient = new WeakMap<Client, Map<string, Promise<any>>>();
 
-// Serializes create-or-add-columns per (client, table name) so concurrent
-// first-inserts with differing row shapes can't race CREATE TABLE / ALTER TABLE ADD COLUMN.
 export const ensureTableIn = async (client: Client, name: string, row: Record<string, any>): Promise<void> => {
   let locks = tableLocksByClient.get(client);
   if (!locks) { locks = new Map(); tableLocksByClient.set(client, locks); }
@@ -75,6 +75,10 @@ export const ensureTableIn = async (client: Client, name: string, row: Record<st
   const next = prior.then(async () => {
     if (!(await tableExistsIn(client, name))) await mkTblIn(client, name, row);
     else await ensureColsIn(client, name, row);
+    const cols = await getTableColumnsIn(client, name).catch(() => new Set<string>());
+    if (cols.has("id")) {
+      await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_${name}_id ON ${name} (id)`).catch(() => {});
+    }
   });
   locks.set(name, next.catch(() => {}));
   await next;
@@ -83,15 +87,15 @@ export const ensureTableIn = async (client: Client, name: string, row: Record<st
 const toCell = (v: any): string | null =>
   v == null ? null : (typeof v === "object" ? JSON.stringify(v) : String(v));
 
-export const dbInsertIn = async (client: Client, name: string, row: Record<string, any>): Promise<void> => {
+export const dbInsertIn = async (client: Client, name: string, row: Record<string, any>, exec: Client = client): Promise<void> => {
+  assertIdent(name, "table name");
   const keys = Object.keys(row);
+  for (const k of keys) assertIdent(k, "column name");
   const ph = keys.map(() => "?").join(", ");
   const vals = keys.map(k => toCell(row[k]));
-  await client.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
+  await exec.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
 };
 
-// Hard safety ceiling independent of client-requested limit/offset -- prevents
-// a single unfiltered GET on a huge table from loading it entirely into memory.
 export const MAX_ROWS_FETCHED = 50_000;
 
 export const getRowsIn = async (client: Client, name: string, where: string): Promise<any[]> => {
@@ -107,14 +111,33 @@ export const getAllRowsIn = async (client: Client, name: string): Promise<any[]>
 };
 
 export const dbUpdateIn = async (client: Client, name: string, data: Record<string, any>, where: string): Promise<void> => {
+  assertIdent(name, "table name");
   const keys = Object.keys(data).filter(k => k !== "id");
+  for (const k of keys) assertIdent(k, "column name");
   if (!keys.length) return;
   const sets = keys.map(k => `${k}=?`).join(", ");
   const vals = keys.map(k => toCell(data[k]));
   await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${where}`, args: vals });
 };
 
+export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, data: Record<string, any>): Promise<void> => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(data).filter(k => k !== "id");
+  for (const k of keys) assertIdent(k, "column name");
+  if (!keys.length) return;
+  const sets = keys.map(k => `${k}=?`).join(", ");
+  const vals = keys.map(k => toCell(data[k]));
+  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE id=?`, args: [...vals, String(id)] });
+};
+
+export const selectRowsIn = async (client: Client, table: string, whereSql: string, args: unknown[]): Promise<any[]> => {
+  assertIdent(table, "table name");
+  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql}`, args: args as any[] });
+  return r.rows.map((row: any) => ({ ...row }));
+};
+
 export const dbDeleteIn = async (client: Client, name: string, where: string): Promise<void> => {
+  assertIdent(name, "table name");
   await client.execute(`DELETE FROM ${name} WHERE ${where}`);
 };
 
@@ -127,12 +150,21 @@ export const clean = (rows: any[]) => rows.map(({ pw, pubkey: _pk, ...r }) => r)
 
 export const makeRateLimiter = (windowMs: number, max: number) => {
   const buckets = new Map<string, number[]>();
-  const limited = (key: string): boolean => {
+  const fresh = (key: string): number[] => {
     const now = Date.now();
     const hits = (buckets.get(key) || []).filter(t => now - t < windowMs);
-    hits.push(now);
+    if (hits.length) buckets.set(key, hits); else buckets.delete(key);
+    return hits;
+  };
+  const check = (key: string): boolean => fresh(key).length >= max;
+  const record = (key: string): void => {
+    const hits = fresh(key);
+    hits.push(Date.now());
     buckets.set(key, hits);
-    return hits.length > max;
+  };
+  const limited = (key: string): boolean => {
+    record(key);
+    return (buckets.get(key) || []).length > max;
   };
   const sweep = () => {
     const now = Date.now();
@@ -141,7 +173,7 @@ export const makeRateLimiter = (windowMs: number, max: number) => {
       if (fresh.length) buckets.set(k, fresh); else buckets.delete(k);
     }
   };
-  return { limited, sweep };
+  return { limited, check, record, sweep };
 };
 
 export const cosineDistance = (a: number[], b: number[]): number | null => {
@@ -160,16 +192,12 @@ export const parseVector = (v: unknown): number[] | null => {
   } catch { return null; }
 };
 
-// Rows with no vector or a length-mismatched vector are excluded before
-// reaching SQL, never coerced or silently dropped by the database: libsql's
-// vector_distance_cos throws for the whole query on a single length
-// mismatch (verified live), so a stray bad row would abort every row's
-// score, not just its own.
 export const vecSearch = async (client: Client, rows: any[], embedding: number[], limit: number): Promise<any[]> => {
   const candidates: Array<{ row: any; vec: number[] }> = [];
   for (const row of rows) {
     const rowVec = parseVector(row.vector);
     if (!rowVec || rowVec.length !== embedding.length || !embedding.length) continue;
+    if (!embedding.every(Number.isFinite) || !rowVec.every(Number.isFinite)) continue;
     candidates.push({ row, vec: rowVec });
   }
   if (!candidates.length) return [];
@@ -180,10 +208,17 @@ export const vecSearch = async (client: Client, rows: any[], embedding: number[]
   return r.rows.map((row: any) => ({ ...candidates[row.key as number].row, _distance: row.dist as number }));
 };
 
+const parseJsonObj = (s: unknown): Record<string, any> => {
+  try {
+    const v = JSON.parse(typeof s === "string" && s ? s : "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+};
+
 export const makeUser = (u: any) => ({
   id: u.id, email: u.email || null, role: u.role || "authenticated",
-  user_metadata: JSON.parse(u.meta || "{}"),
-  app_metadata: JSON.parse(u.app_meta || "{}"),
+  user_metadata: parseJsonObj(u.meta),
+  app_metadata: parseJsonObj(u.app_meta),
   identities: [], aud: "authenticated",
   created_at: u.created, updated_at: u.updated || u.created,
   last_sign_in_at: u.last_sign_in || u.created,
@@ -234,7 +269,7 @@ export const getUserFromRequestIn = async (client: Client, r: Request) => {
   if (!token) return null;
   const s = await findSessionByTokenIn(client, token);
   if (!s) return null;
-  const users = await getRowsIn(client, "_users", `id = '${esc(s.uid)}'`);
+  const users = await selectRowsIn(client, "_users", "id = ?", [s.uid]);
   return users[0] ? makeUser(users[0]) : null;
 };
 
@@ -242,9 +277,6 @@ export const sweepExpiredIn = async (client: Client) => {
   await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [Date.now()] }).catch(() => {});
 };
 
-// TEXT-affinity columns compare lexically ('20' < '9'); when the operand is a
-// finite number and the op is order-sensitive, cast both sides numerically so
-// gt/gte/lt/lte behave as expected on numeric-looking data.
 const cmpExpr = (col: string, s: string, v: string): string => {
   if ((s === ">" || s === ">=" || s === "<" || s === "<=") && v !== "" && Number.isFinite(Number(v))) {
     return `CAST(${col} AS REAL) ${s} ${Number(v)}`;
@@ -257,14 +289,16 @@ export const toFilter = (p: Record<string, string>): string => {
   const parts: string[] = [];
   for (const [k, val] of Object.entries(p)) {
     if (skip.has(k)) continue;
+    if (k.includes("\0") || val.includes("\0")) throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
       const col = k.slice(3);
-      if (!validId(col)) continue;
+      if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
       const list = val.split(",").map(v => `'${esc(v)}'`).join(",");
       parts.push(`${col} IN (${list})`); continue;
     }
     if (k === "or") {
-      const orParts = decodeURIComponent(val).split(",").map(clause => {
+      const clauses = decodeURIComponent(val).split(",");
+      const orParts = clauses.map(clause => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0) return null;
         const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = esc(clause.slice(d2 + 1));
@@ -272,25 +306,27 @@ export const toFilter = (p: Record<string, string>): string => {
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
         return s ? cmpExpr(col, s, v) : null;
       }).filter(Boolean);
-      if (orParts.length) parts.push(`(${orParts.join(" OR ")})`); continue;
+      if (orParts.length !== clauses.length || !orParts.length) throw new Error("Invalid or filter");
+      parts.push(`(${orParts.join(" OR ")})`); continue;
     }
     if (k.startsWith("not.")) {
       const rest = k.slice(4), dot = rest.indexOf(".");
       const col = dot >= 0 ? rest.slice(0, dot) : rest, op = dot >= 0 ? rest.slice(dot + 1) : "eq";
-      if (!validId(col)) continue;
-      const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : "=";
+      if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
+      const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
+      if (!s) throw new Error(`Invalid operator in filter: ${op}`);
       parts.push(`NOT (${cmpExpr(col, s, esc(val))})`); continue;
     }
     const op = k.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is)\./)?.[1];
-    if (!op) continue;
+    if (!op) throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
-    if (!validId(col)) continue;
+    if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
     const safe = esc(val);
     if (op === "like") parts.push(`${col} LIKE '${safe}'`);
     else if (op === "ilike") parts.push(`LOWER(${col}) LIKE LOWER('${safe}')`);
     else if (op === "is") {
       const upper = val.trim().toUpperCase();
-      if (!["NULL", "TRUE", "FALSE"].includes(upper)) continue;
+      if (!["NULL", "TRUE", "FALSE"].includes(upper)) throw new Error(`Invalid is filter value: ${val}`);
       parts.push(`${col} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
@@ -299,8 +335,6 @@ export const toFilter = (p: Record<string, string>): string => {
   }
   return parts.join(" AND ");
 };
-
-// --- Module-level singleton client for the HTTP server (server.ts et al) ---
 
 export const db: Client = openClient(DIR);
 
@@ -313,6 +347,8 @@ export const dbInsert = (name: string, row: Record<string, any>) => dbInsertIn(d
 export const getRows = (name: string, where: string) => getRowsIn(db, name, where);
 export const getAllRows = (name: string) => getAllRowsIn(db, name);
 export const dbUpdate = (name: string, data: Record<string, any>, where: string) => dbUpdateIn(db, name, data, where);
+export const dbUpdateById = (name: string, id: unknown, data: Record<string, any>) => dbUpdateByIdIn(db, name, id, data);
+export const selectRows = (table: string, whereSql: string, args: unknown[]) => selectRowsIn(db, table, whereSql, args);
 export const dbDelete = (name: string, where: string) => dbDeleteIn(db, name, where);
 export const tableNames = () => tableNamesIn(db);
 export const issueSession = (uid: string) => issueSessionIn(db, uid);

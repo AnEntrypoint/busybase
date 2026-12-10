@@ -1,8 +1,6 @@
-const BASE = '/rest/v1';
+import { esc } from './util.js';
 
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+const BASE = '/rest/v1';
 
 async function fetchTables() {
   const r = await fetch('/studio/api/tables');
@@ -12,20 +10,20 @@ async function fetchTables() {
 }
 
 async function fetchRows(table) {
-  const r = await fetch(`${BASE}/${table}`);
-  if (!r.ok) return [];
-  const j = await r.json();
+  const r = await fetch(`${BASE}/${encodeURIComponent(table)}?count=exact&limit=1000`);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
   return j.data || [];
 }
 
 async function deleteRow(table, id) {
-  const r = await fetch(`${BASE}/${table}?eq.id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const r = await fetch(`${BASE}/${encodeURIComponent(table)}?eq.id=${encodeURIComponent(id)}`, { method: 'DELETE' });
   const j = await r.json().catch(() => ({}));
   return j.error ? j.error.message : null;
 }
 
 async function addRow(table, row) {
-  const r = await fetch(`${BASE}/${table}`, {
+  const r = await fetch(`${BASE}/${encodeURIComponent(table)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(row)
@@ -35,7 +33,7 @@ async function addRow(table, row) {
 }
 
 async function updateRow(table, id, key, value) {
-  const r = await fetch(`${BASE}/${table}?eq.id=${encodeURIComponent(id)}`, {
+  const r = await fetch(`${BASE}/${encodeURIComponent(table)}?eq.id=${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ [key]: value })
@@ -47,8 +45,14 @@ async function updateRow(table, id, key, value) {
 export async function render(container) {
   let tables = [], selected = null, rows = [], editCell = null, newRow = {}, message = '';
 
+  const refresh = async () => {
+    if (!selected) return;
+    try { rows = await fetchRows(selected); }
+    catch (e) { message = `Failed to load rows: ${e.message}`; rows = []; }
+  };
+
   const draw = () => {
-    const cols = rows.length > 0 ? Object.keys(rows[0]) : [];
+    const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
     container.innerHTML = `
       <div style="display:flex;gap:12px;height:100%">
         <div style="width:180px;border-right:1px solid #e5e7eb;padding-right:12px">
@@ -80,28 +84,34 @@ export async function render(container) {
       </div>`;
 
     container.querySelectorAll('[data-table]').forEach(el => el.addEventListener('click', async () => {
-      selected = el.dataset.table; rows = await fetchRows(selected); editCell = null; newRow = {}; message = ''; draw();
+      selected = el.dataset.table; editCell = null; newRow = {}; message = ''; await refresh(); draw();
     }));
     container.querySelectorAll('[data-del]').forEach(el => el.addEventListener('click', async () => {
       message = await deleteRow(selected, el.dataset.del) || '';
-      rows = await fetchRows(selected); draw();
+      await refresh(); draw();
     }));
     container.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', () => {
       editCell = { id: el.dataset.edit, col: el.dataset.editcol }; draw();
     }));
     container.querySelectorAll('[data-save]').forEach(inp => {
+      let saving = false;
       const save = async () => {
+        if (saving) return;
+        saving = true;
         message = await updateRow(selected, inp.dataset.save, inp.dataset.key, inp.value) || '';
-        rows = await fetchRows(selected); editCell = null; draw();
+        await refresh(); editCell = null; draw();
       };
       inp.addEventListener('blur', save);
-      inp.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Enter') save();
+        if (e.key === 'Escape') { saving = true; editCell = null; inp.blur(); draw(); }
+      });
     });
     container.querySelectorAll('[data-newkey]').forEach(inp => inp.addEventListener('input', () => { newRow[inp.dataset.newkey] = inp.value; }));
     container.querySelector('[data-addrow]')?.addEventListener('click', async () => {
       if (!selected) return;
       message = await addRow(selected, { id: crypto.randomUUID(), ...newRow }) || '';
-      rows = await fetchRows(selected); if (!message) newRow = {}; draw();
+      await refresh(); if (!message) newRow = {}; draw();
     });
   };
 

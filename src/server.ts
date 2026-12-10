@@ -1,15 +1,16 @@
 import { hooks } from './hooks.ts';
 import { wsHandlers } from './realtime.ts';
-import { cors, err, tableNames, getAllRows, clean, db, getUserFromRequestIn } from './db.ts';
+import { cors, err, tableNames, getAllRows, clean, db, getUserFromRequestIn, timingSafeEqual } from './db.ts';
 import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
 
-const PORT = process.env.BUSYBASE_PORT || 54321;
+const PORT = parseInt(process.env.BUSYBASE_PORT || '') || 54321;
 const HOST = process.env.BUSYBASE_HOST || '127.0.0.1';
 const UNIX_SOCKET = process.env.BUSYBASE_UNIX_SOCKET || null;
 const STUDIO_TOKEN = process.env.BUSYBASE_STUDIO_TOKEN;
+const parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || '');
 const MAX_REQUEST_BODY_SIZE =
-  parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || '') || 10 * 1024 * 1024;
+  Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
 
 if (!process.env.BUSYBASE_CORS_ORIGIN && process.env.NODE_ENV === 'production') {
   console.warn(
@@ -25,6 +26,11 @@ const mime: Record<string, string> = {
   '.js': 'text/javascript',
   '.html': 'text/html',
   '.css': 'text/css',
+  '.json': 'application/json',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
 };
 const ext = (p: string) => p.slice(p.lastIndexOf('.')) || '';
 
@@ -32,7 +38,7 @@ const studioAuthorized = (req: Request, searchParams: URLSearchParams): boolean 
   if (!STUDIO_TOKEN) return true;
   const bearer = req.headers.get('Authorization')?.split(' ')[1];
   const qtoken = searchParams.get('token');
-  return bearer === STUDIO_TOKEN || qtoken === STUDIO_TOKEN;
+  return (!!bearer && timingSafeEqual(bearer, STUDIO_TOKEN)) || (!!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN));
 };
 
 const server = Bun.serve({
@@ -40,6 +46,7 @@ const server = Bun.serve({
   maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
   websocket: wsHandlers,
   fetch: async (req) => {
+   try {
     const { pathname, searchParams } = new URL(req.url);
     if (req.headers.get('upgrade') === 'websocket' && pathname === '/realtime/v1/websocket') {
       if (hooks.onRequest) {
@@ -128,7 +135,7 @@ const server = Bun.serve({
 
     if (pathname.startsWith('/studio/')) {
       const name = pathname.slice(8);
-      if (name && !name.includes('..')) {
+      if (name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes('..')) {
         const file = Bun.file(new URL(`../studio/${name}`, import.meta.url));
         if (await file.exists())
           return new Response(file, {
@@ -152,19 +159,23 @@ const server = Bun.serve({
     }
 
     return err('Not found', 404);
+   } catch (e) {
+    console.error('[BusyBase] Unhandled request error:', e);
+    return err('Internal server error', 500);
+   }
   },
 });
 
 console.log(`BusyBase: http://localhost:${PORT}  |  Studio: http://localhost:${PORT}/studio`);
 
 let shuttingDown = false;
-const shutdown = (signal: string) => {
+const shutdown = async (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[BusyBase] Received ${signal}, shutting down gracefully...`);
-  server.stop();
-  db.close();
+  try { await server.stop(); } catch {}
+  try { db.close(); } catch {}
   process.exit(0);
 };
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });

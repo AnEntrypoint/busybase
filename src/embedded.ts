@@ -2,28 +2,40 @@ import type { Client } from "@libsql/client";
 import { EventEmitter } from "node:events";
 import type { Hooks } from "./hooks.ts";
 import { hooks as globalHooks } from "./hooks.ts";
-import { openClient, initAuthTablesFor, sweepExpiredIn, getRowsIn } from "./db.ts";
-import { handleAuth } from "./auth.ts";
+import { openClient, initAuthTablesFor, getRowsIn } from "./db.ts";
+import { handleAuth, sweepExpired } from "./auth.ts";
 import { handleRest, type BroadcastFn } from "./rest.ts";
 
-export interface EmbeddedConfig { dir?: string; hooks?: Hooks; }
+export interface EmbeddedConfig { dir?: string; hooks?: Hooks; backend?: string; url?: string; }
+export type BackendFactory = (cfg: { url: string; dir: string }) => Client | Promise<Client>;
+const backendFactories = new Map<string, BackendFactory>();
+export const registerBackend = (name: string, factory: BackendFactory): void => { backendFactories.set(name, factory); };
+let plugkitFactory: BackendFactory | null = null;
+const openBackendClient = async (config: EmbeddedConfig & { dir: string }): Promise<Client> => {
+  const url = config.url || `file:${config.dir}/db.sqlite`;
+  const name = config.backend || "libsql";
+  const factory = backendFactories.get(name);
+  if (factory) return factory({ url, dir: config.dir });
+  if (name === "plugkit") {
+    plugkitFactory ??= (async () => {
+      const mod: any = await import("libsql-plugkit-client" as string);
+      const createClient = mod.createClient ?? mod.default?.createClient ?? mod.default;
+      if (typeof createClient !== "function") throw new Error("libsql-plugkit-client does not export createClient");
+      return (cfg: { url: string }) => createClient({ url: cfg.url });
+    })();
+    const resolved = await plugkitFactory.catch((e) => { plugkitFactory = null; throw e; });
+    return resolved({ url, dir: config.dir });
+  }
+  if (name !== "libsql") throw new Error(`Unknown embedded backend: ${name}`);
+  return openClient(config.dir);
+};
 
-// Embedded mode reuses the exact same handleAuth/handleRest logic the HTTP
-// server uses (auth.ts / rest.ts), just called in-process against a
-// synthetic Request instead of over the network -- one implementation, two
-// transports, so security/correctness fixes only need to happen once.
-//
-// Hooks are process-global (auth.ts/rest.ts read the hooks.ts singleton),
-// matching the HTTP server's model of one hooks config per process. This
-// means multiple createEmbedded() calls in one process share one hooks
-// config -- the last config.hooks passed wins. This is a real, documented
-// constraint (not a hidden bug): the zero-config embedded use case this
-// mode targets (one app, one local db) never needs more than one.
 export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   const dir = config.dir || "busybase_data";
+  for (const k of Object.keys(globalHooks)) delete (globalHooks as any)[k];
   if (config.hooks) Object.assign(globalHooks, config.hooks);
 
-  const db: Client = openClient(dir);
+  const db: Client = await openBackendClient({ ...config, dir });
   await initAuthTablesFor(db);
 
   const bus = new EventEmitter();
@@ -35,7 +47,9 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     bus.emit("*", p);
   };
 
-  setInterval(() => sweepExpiredIn(db), 5 * 60_000).unref();
+  const sweepTimer = setInterval(() => { void sweepExpired(db); }, 5 * 60_000);
+  sweepTimer.unref();
+  const authCall = (action: string, req: Request, B: any) => handleAuth(db, action, req, B, null);
 
   let currentToken: string | null = null, currentSession: any = null;
   const authListeners: Array<(e: string, s: any) => void> = [];
@@ -52,7 +66,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   const unwrap = async (res: Response) => res.json();
 
   const Q = (table: string, method?: string, body?: any) => {
-    const q = { filters: [] as string[], order: "", limit: 0, offset: 0, select: "*", count: "", vec: "" };
+    const q = { filters: [] as string[], order: "", limit: -1, offset: -1, select: "*", count: "", vec: "" };
     let _single = false, _maybe = false;
 
     const resolve = async () => {
@@ -65,13 +79,13 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       }
       if (q.select) P.select = q.select;
       if (q.order) P.order = q.order;
-      if (q.limit) P.limit = String(q.limit);
-      if (q.offset) P.offset = String(q.offset);
+      if (q.limit >= 0) P.limit = String(q.limit);
+      if (q.offset >= 0) P.offset = String(q.offset);
       if (q.count) P.count = q.count;
       if (q.vec) P.vec = q.vec;
 
       const req = authedRequest(method || "GET", method === "PATCH" || method === "PUT" ? body : undefined);
-      const res = await handleRest(db, table, req, P, method === "PATCH" || method === "PUT" ? body : {}, broadcast);
+      const res = await handleRest(db, table, req, P, method === "PATCH" || method === "PUT" ? body : {}, broadcast, null);
       const json = await unwrap(res);
       if (json.error) return json;
       const data = json.data;
@@ -115,21 +129,22 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     select: (cols = "*") => Q(table).select(cols),
     insert: async (data: any) => {
       const req = authedRequest("POST", data);
-      const res = await handleRest(db, table, req, {}, data, broadcast);
+      const res = await handleRest(db, table, req, {}, data, broadcast, null);
       return unwrap(res);
     },
     upsert: async (data: any) => {
       const rows = (Array.isArray(data) ? data : [data]).map((r: any) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const results = await Promise.all(rows.map(async (r: any) => {
-        const existing = await getRowsIn(db, table, `id='${r.id.replace(/'/g, "''")}'`);
+        const existing = await getRowsIn(db, table, `id='${String(r.id).replace(/'/g, "''")}'`);
         if (existing.length) {
           const req = authedRequest("PATCH", r);
-          const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast);
+          const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast, null);
           return unwrap(res);
         }
         return from(table).insert(r);
       }));
-      return { data: results.flatMap((r: any) => r?.data ?? []), error: null };
+      const firstError = results.find((r: any) => r?.error)?.error ?? null;
+      return { data: results.flatMap((r: any) => r?.data ?? []), error: firstError };
     },
     update: (data: any) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null),
@@ -159,6 +174,9 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     signIn: async (privkeyB64?: string, pubkeyB64?: string): Promise<any> => {
       let privkey = privkeyB64 ?? heldPrivkey;
       let pubkey = pubkeyB64 ?? heldPubkey;
+      if (privkeyB64 && !pubkeyB64 && heldPrivkey && heldPrivkey !== privkeyB64) {
+        return { data: null, error: { message: "Pubkey missing for a different private key -- call keypair.restore(privkey, pubkey)" } };
+      }
       if (!privkey) {
         const kp = await genKeypair();
         privkey = kp.privkey; pubkey = kp.pubkey;
@@ -168,13 +186,15 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       heldPrivkey = privkey; heldPubkey = pubkey;
 
       const nonceReq = authedRequest("GET");
-      const nonceRes = await handleAuth(db, "keypair", nonceReq, {});
+      const nonceRes = await authCall("keypair", nonceReq, {});
       const { data: nonceData, error: nonceError } = await unwrap(nonceRes!);
       if (nonceError) return { data: null, error: nonceError };
-      const signature = await signNonce(privkey, nonceData.nonce);
+      let signature: string;
+      try { signature = await signNonce(privkey, nonceData.nonce); }
+      catch (e) { return { data: null, error: { message: e instanceof Error ? e.message : String(e) } }; }
 
       const req = authedRequest("POST", { pubkey, nonce: nonceData.nonce, signature });
-      const res = await handleAuth(db, "keypair", req, { pubkey, nonce: nonceData.nonce, signature });
+      const res = await authCall("keypair", req, { pubkey, nonce: nonceData.nonce, signature });
       const json = await unwrap(res!);
       if (json.data?.session) { currentToken = json.data.session.access_token; currentSession = json.data.session; emitAuth("SIGNED_IN", currentSession); }
       return json;
@@ -190,12 +210,12 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   const auth = {
     signUp: async ({ email, password, options }: any) => {
       const req = authedRequest("POST", { email, password, data: options?.data });
-      const res = await handleAuth(db, "signup", req, { email, password, data: options?.data });
+      const res = await authCall("signup", req, { email, password, data: options?.data });
       return unwrap(res!);
     },
     signInWithPassword: async ({ email, password }: any) => {
       const req = authedRequest("POST", { email, password });
-      const res = await handleAuth(db, "token", req, { email, password });
+      const res = await authCall("token", req, { email, password });
       const json = await unwrap(res!);
       if (json.data?.session) { currentToken = json.data.session.access_token; currentSession = json.data.session; emitAuth("SIGNED_IN", currentSession); }
       return json;
@@ -203,19 +223,19 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     signIn: async () => keypair.signIn(),
     signOut: async () => {
       const req = authedRequest("POST");
-      const res = await handleAuth(db, "logout", req, {});
+      const res = await authCall("logout", req, {});
       currentToken = null; currentSession = null; emitAuth("SIGNED_OUT", null);
       return unwrap(res!);
     },
     getUser: async () => {
       const req = authedRequest("GET");
-      const res = await handleAuth(db, "user", req, {});
+      const res = await authCall("user", req, {});
       return unwrap(res!);
     },
     getSession: () => Promise.resolve({ data: { session: currentSession }, error: null }),
     updateUser: async (attrs: any) => {
       const req = authedRequest("PATCH", attrs);
-      const res = await handleAuth(db, "update", req, attrs);
+      const res = await authCall("update", req, attrs);
       const json = await unwrap(res!);
       if (json.data?.user) emitAuth("USER_UPDATED", currentSession);
       return json;
@@ -223,7 +243,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     setSession: (s: any) => { currentToken = s.access_token; currentSession = s; return Promise.resolve({ data: { session: s }, error: null }); },
     resetPasswordForEmail: async (email: string) => {
       const req = authedRequest("POST", { email });
-      const res = await handleAuth(db, "recover", req, { email });
+      const res = await authCall("recover", req, { email });
       return unwrap(res!);
     },
     onAuthStateChange: (cb: (e: string, s: any) => void) => {
@@ -245,5 +265,10 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
     return ch;
   };
 
-  return { from, auth, channel, removeAllChannels: () => { for (const ch of channels.values()) ch.unsubscribe(); }, _bus: bus };
+  const close = async (): Promise<void> => {
+    for (const ch of [...channels.values()]) ch.unsubscribe();
+    clearInterval(sweepTimer);
+    try { (db as any).close?.(); } catch {}
+  };
+  return { from, auth, channel, removeAllChannels: () => { for (const ch of channels.values()) ch.unsubscribe(); }, close, _bus: bus };
 };

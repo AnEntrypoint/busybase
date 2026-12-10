@@ -1,6 +1,4 @@
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+import { esc } from './util.js';
 
 export async function render(container) {
   let config = null, error = null;
@@ -9,7 +7,7 @@ export async function render(container) {
   if (r.ok) { const j = await r.json(); config = j.data || j; }
   else { error = 'Failed to load config'; }
 
-  const origin = config ? config.BUSYBASE_URL || `${location.protocol}//${location.hostname}:${config.BUSYBASE_PORT || 54321}` : location.origin;
+  const origin = location.origin;
 
   container.innerHTML = `
     <div>

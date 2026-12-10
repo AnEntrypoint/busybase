@@ -78,7 +78,7 @@ let hooksServerProc: Subprocess | null = null;
 async function startServer(port: number, dir: string, extraEnv: Record<string, string> = {}): Promise<Subprocess> {
   await cleanDir(dir);
   const proc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, BUSYBASE_DIR: dir, BUSYBASE_PORT: String(port), ...extraEnv },
     stdout: "pipe",
     stderr: "pipe",
@@ -199,8 +199,8 @@ async function testEmbeddedStubs() {
 
   // keypair.export stub
   const r6 = client.auth.keypair.export();
-  assert(typeof r6 === "object", "keypair.export returns object (stub)");
-  assert(Object.keys(r6).length === 0, "keypair.export returns empty object");
+  assert(typeof r6 === "object" && r6 !== null, "keypair.export returns object");
+  assert(typeof r6.privkey === "string" && typeof r6.pubkey === "string", "keypair.export returns held keys after signIn", JSON.stringify(r6).slice(0, 120));
 
   // removeAllChannels works without error
   try {

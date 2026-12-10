@@ -1,11 +1,11 @@
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+import { esc } from './util.js';
 
 export function render(container) {
   let ws = null, events = [], connected = false;
 
   const draw = () => {
+    const scroller = container.querySelector('#rt-events');
+    const scrollTop = scroller ? scroller.scrollTop : 0;
     container.innerHTML = `
       <div style="height:100%;display:flex;flex-direction:column">
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
@@ -18,7 +18,7 @@ export function render(container) {
             ${connected ? 'Disconnect' : 'Connect'}
           </button>
         </div>
-        <div style="flex:1;overflow:auto;background:#0f172a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px">
+        <div id="rt-events" style="flex:1;overflow:auto;background:#0f172a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px">
           ${events.length === 0 ? '<div style="color:#475569">Waiting for events...</div>' :
             events.map(e => `<div style="margin-bottom:6px;color:#e2e8f0">
               <span style="color:#64748b">${e.ts}</span>
@@ -29,6 +29,8 @@ export function render(container) {
         </div>
       </div>`;
 
+    const restored = container.querySelector('#rt-events');
+    if (restored) restored.scrollTop = scrollTop;
     container.querySelector('#rt-clear').addEventListener('click', () => { events = []; draw(); });
     container.querySelector('#rt-toggle').addEventListener('click', () => {
       if (connected) disconnect(); else connect();
@@ -40,7 +42,8 @@ export function render(container) {
     if (!r.ok) return;
     const j = await r.json();
     const tables = (j.data || []).filter(t => !t.startsWith('_'));
-    for (const t of tables) ws.send(JSON.stringify({ type: 'subscribe', table: t }));
+    if (!ws) return;
+    for (const t of tables) { if (!ws) return; ws.send(JSON.stringify({ type: 'subscribe', table: t })); }
   };
 
   const connect = () => {
@@ -72,4 +75,5 @@ export function render(container) {
 
   draw();
   connect();
+  return () => disconnect();
 }

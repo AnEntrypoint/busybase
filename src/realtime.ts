@@ -27,7 +27,7 @@ export const broadcastChange = (table: string, eventType: "INSERT" | "UPDATE" | 
   const msg = JSON.stringify({ event: eventType, table, eventType, new: newRow ?? null, old: oldRow ?? null });
   for (const ws of subs) {
     try { ws.send(msg); }
-    catch (e) { console.error(`[BusyBase] Realtime send failed for table "${table}":`, e); }
+    catch (e) { console.error(`[BusyBase] Realtime send failed for table "${table}":`, e); unsub(ws, table); }
   }
 };
 
@@ -37,14 +37,14 @@ export const wsHandlers = {
     (async () => {
       try {
         const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString());
-        if (msg.type === "subscribe" && msg.table) {
+        if (msg.type === "subscribe" && typeof msg.table === "string" && msg.table) {
           if (!validId(msg.table)) return;
           if (hooks.canAccess) {
             const denied = await fireHook("canAccess", { user: ws.data.user ?? null, table: msg.table, method: "GET" });
             if (denied) return;
           }
           sub(ws, msg.table);
-        } else if (msg.type === "unsubscribe" && msg.table) unsub(ws, msg.table);
+        } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table) unsub(ws, msg.table);
       } catch {}
     })();
   },

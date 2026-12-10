@@ -1,5 +1,9 @@
-// Ed25519 helpers — uses Web Crypto API (built into Bun + all modern browsers, zero deps)
-const b64 = (buf: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const b64 = (buf: ArrayBuffer) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+};
 const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 
 const genKeypair = async () => {
@@ -16,7 +20,6 @@ const sign = async (privkeyB64: string, message: string) => {
   return b64(await crypto.subtle.sign("Ed25519", key, new TextEncoder().encode(message)));
 };
 
-// Storage abstraction — localStorage in browser, instance-scoped map in Node/Bun
 const makeStore = () => {
   try { localStorage.setItem("_bb_", "1"); localStorage.removeItem("_bb_"); return localStorage; }
   catch { const m = new Map<string, string>(); return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => m.set(k, v), removeItem: (k: string) => m.delete(k) }; }
@@ -30,28 +33,51 @@ const BB = (url: string, key: string) => {
   const store = makeStore();
 
   const emit = (event: string, s: any) => authListeners.forEach(cb => cb(event, s));
-  const setSession_ = (s: any) => { session = s; token = s?.access_token ?? null; };
+  const setSession_ = (s: any) => {
+    session = s;
+    token = s?.access_token ?? null;
+    try {
+      if (s) store.setItem("_bb_session", JSON.stringify(s));
+      else store.removeItem("_bb_session");
+    } catch {}
+  };
+  try {
+    const raw = store.getItem("_bb_session");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now())) setSession_(saved);
+      else store.removeItem("_bb_session");
+    }
+  } catch {}
 
   const req = async (path: string, opts: RequestInit = {}) => {
-    const r = await globalThis.fetch(`${base}/${path}`, {
+    let r: Response;
+    try {
+    r = await globalThis.fetch(`${base}/${path}`, {
       ...opts,
       headers: { apikey: key, Authorization: `Bearer ${token || key}`, "Content-Type": "application/json", ...opts.headers },
     });
-    return r.json();
+    } catch (e) {
+      return { data: null, error: { message: e instanceof Error ? e.message : String(e) } };
+    }
+    const text = await r.text().catch(() => "");
+    let parsed: any = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch {}
+    if (parsed && typeof parsed === "object") return parsed;
+    if (!r.ok) return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status } };
+    return { data: parsed, error: null };
   };
 
-  // --- Keypair auth (anonymous-first) ---
   const keypair = {
-    // Generate a new keypair and return the privkey (the "backup key")
     generate: genKeypair,
-
-    // Sign in with an existing private key (or a freshly generated one)
-    signIn: async (privkeyB64?: string): Promise<any> => {
+    signIn: async (privkeyB64?: string, pubkeyB64?: string): Promise<any> => {
       let privkey = privkeyB64 ?? store.getItem("_bb_privkey");
-      let pubkey = store.getItem("_bb_pubkey");
+      let pubkey = pubkeyB64 ?? store.getItem("_bb_pubkey");
+      if (privkeyB64 && !pubkeyB64 && store.getItem("_bb_privkey") && store.getItem("_bb_privkey") !== privkeyB64) {
+        return { data: null, error: { message: "Pubkey missing for a different private key — call keypair.restore(privkey, pubkey)" } };
+      }
 
       if (!privkey) {
-        // First time — generate, persist
         const kp = await genKeypair();
         privkey = kp.privkey;
         pubkey = kp.pubkey;
@@ -61,53 +87,50 @@ const BB = (url: string, key: string) => {
         return { data: null, error: { message: "Pubkey missing — call keypair.restore(privkey, pubkey)" } };
       }
 
-      // Get nonce
       const nonceRes = await req("auth/v1/keypair");
       if (nonceRes.error) return nonceRes;
       const nonce = nonceRes.data.nonce;
 
-      // Sign nonce
-      const signature = await sign(privkey, nonce);
+      let signature: string;
+      try { signature = await sign(privkey, nonce); }
+      catch (e) { return { data: null, error: { message: e instanceof Error ? e.message : String(e) } }; }
       const r = await req("auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature }) });
       if (r.data?.session) { setSession_(r.data.session); store.setItem("_bb_privkey", privkey); store.setItem("_bb_pubkey", pubkey!); emit("SIGNED_IN", session); }
       return r;
     },
 
-    // Restore from a saved backup key (privkey + pubkey pair)
     restore: async (privkey: string, pubkey: string): Promise<any> => {
       store.setItem("_bb_privkey", privkey);
       store.setItem("_bb_pubkey", pubkey);
       return keypair.signIn(privkey);
     },
 
-    // Export the current keypair for backup — returns { privkey, pubkey }
     export: () => ({
       privkey: store.getItem("_bb_privkey"),
       pubkey: store.getItem("_bb_pubkey"),
     }),
 
-    // Remove local keys (logout without losing the account — can restore later)
     forget: () => { store.removeItem("_bb_privkey"); store.removeItem("_bb_pubkey"); },
   };
 
-  // --- Query builder ---
+  const enc = (v: any) => encodeURIComponent(String(v));
   const Q = (table: string, method?: string, body?: any) => {
-    const q = { filters: [] as string[], order: "", limit: 0, offset: 0, select: "*", vec: "", count: "" };
+    const q = { filters: [] as string[], order: "", limit: -1, offset: -1, select: "*", vec: "", count: "" };
     let _single = false, _maybeSingle = false;
 
     const qs = () => {
-      const p = [`select=${q.select}`, ...q.filters];
-      if (q.order) p.push(`order=${q.order}`);
-      if (q.limit) p.push(`limit=${q.limit}`);
-      if (q.offset) p.push(`offset=${q.offset}`);
+      const p = [`select=${enc(q.select)}`, ...q.filters];
+      if (q.order) p.push(`order=${enc(q.order)}`);
+      if (q.limit >= 0) p.push(`limit=${q.limit}`);
+      if (q.offset >= 0) p.push(`offset=${q.offset}`);
       if (q.vec) p.push(`vec=${encodeURIComponent(q.vec)}`);
-      if (q.count) p.push(`count=${q.count}`);
+      if (q.count) p.push(`count=${enc(q.count)}`);
       return p.join("&");
     };
 
     const run = () => method && body !== undefined
-      ? req(`rest/v1/${table}?${qs()}`, { method, body: JSON.stringify(body) })
-      : req(`rest/v1/${table}?${qs()}`);
+      ? req(`rest/v1/${enc(table)}?${qs()}`, { method, body: JSON.stringify(body) })
+      : req(`rest/v1/${enc(table)}?${qs()}`);
 
     const resolve = async () => {
       const res = await run();
@@ -123,19 +146,19 @@ const BB = (url: string, key: string) => {
 
     const b: any = {
       select:      (cols = "*") => (q.select = cols, b),
-      eq:          (col: string, val: any) => (q.filters.push(`eq.${col}=${val}`), b),
-      neq:         (col: string, val: any) => (q.filters.push(`neq.${col}=${val}`), b),
-      gt:          (col: string, val: any) => (q.filters.push(`gt.${col}=${val}`), b),
-      gte:         (col: string, val: any) => (q.filters.push(`gte.${col}=${val}`), b),
-      lt:          (col: string, val: any) => (q.filters.push(`lt.${col}=${val}`), b),
-      lte:         (col: string, val: any) => (q.filters.push(`lte.${col}=${val}`), b),
-      like:        (col: string, val: any) => (q.filters.push(`like.${col}=${val}`), b),
-      ilike:       (col: string, val: any) => (q.filters.push(`ilike.${col}=${val}`), b),
-      is:          (col: string, val: any) => (q.filters.push(`is.${col}=${val}`), b),
-      in:          (col: string, vals: any[]) => (q.filters.push(`in.${col}=${vals.join(",")}`), b),
-      not:         (col: string, op: string, val: any) => (q.filters.push(`not.${col}.${op}=${val}`), b),
-      or:          (clause: string) => (q.filters.push(`or=${clause}`), b),
-      filter:      (col: string, op: string, val: any) => (q.filters.push(`${op}.${col}=${val}`), b),
+      eq:          (col: string, val: any) => (q.filters.push(`eq.${col}=${enc(val)}`), b),
+      neq:         (col: string, val: any) => (q.filters.push(`neq.${col}=${enc(val)}`), b),
+      gt:          (col: string, val: any) => (q.filters.push(`gt.${col}=${enc(val)}`), b),
+      gte:         (col: string, val: any) => (q.filters.push(`gte.${col}=${enc(val)}`), b),
+      lt:          (col: string, val: any) => (q.filters.push(`lt.${col}=${enc(val)}`), b),
+      lte:         (col: string, val: any) => (q.filters.push(`lte.${col}=${enc(val)}`), b),
+      like:        (col: string, val: any) => (q.filters.push(`like.${col}=${enc(val)}`), b),
+      ilike:       (col: string, val: any) => (q.filters.push(`ilike.${col}=${enc(val)}`), b),
+      is:          (col: string, val: any) => (q.filters.push(`is.${col}=${enc(val)}`), b),
+      in:          (col: string, vals: any[]) => (q.filters.push(`in.${col}=${vals.map(enc).join(",")}`), b),
+      not:         (col: string, op: string, val: any) => (q.filters.push(`not.${col}.${op}=${enc(val)}`), b),
+      or:          (clause: string) => (q.filters.push(`or=${enc(clause)}`), b),
+      filter:      (col: string, op: string, val: any) => (q.filters.push(`${op}.${col}=${enc(val)}`), b),
       order:       (col: string, { ascending = true } = {}) => (q.order = `${col}.${ascending ? "asc" : "desc"}`, b),
       limit:       (n: number) => (q.limit = n, b),
       offset:      (n: number) => (q.offset = n, b),
@@ -153,28 +176,29 @@ const BB = (url: string, key: string) => {
 
   const from = (table: string) => ({
     select:  (cols = "*") => Q(table).select(cols),
-    insert:  (data: any) => wrap(req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
+    insert:  (data: any) => wrap(req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
     upsert:  (data: any) => {
       const rows = (Array.isArray(data) ? data : [data]);
       const withIds = rows.map(r => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const doRow = async (r: any) => {
-        const existing = await req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`);
+        const existing = await req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`);
+        if (existing?.error) return existing;
         if (existing?.data?.length) {
-          return req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
+          return req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
         }
-        return req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify([r]) });
+        return req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify([r]) });
       };
-      return wrap(Promise.all(withIds.map(doRow)).then(results => ({ data: results.flatMap((r: any) => r?.data ?? []), error: null })));
+      return wrap(Promise.all(withIds.map(doRow)).then(results => {
+        const firstError = results.find((r: any) => r?.error)?.error ?? null;
+        return { data: results.flatMap((r: any) => r?.data ?? []), error: firstError };
+      }));
     },
     update:  (data: any) => Q(table, "PATCH", data),
     delete:  () => Q(table, "DELETE", null),
   });
 
   const auth = {
-    // Anonymous-first: auto sign-in with keypair (default flow)
     signIn: () => keypair.signIn(),
-
-    // Email/password
     signUp: ({ email, password, options }: { email: string; password: string; options?: any }) =>
       req("auth/v1/signup", { method: "POST", body: JSON.stringify({ email, password, data: options?.data }) })
         .then((r: any) => { if (r.data?.session) { setSession_(r.data.session); emit("SIGNED_IN", session); } return r; }),
@@ -207,7 +231,6 @@ const BB = (url: string, key: string) => {
       return { data: { subscription: { unsubscribe: () => { const i = authListeners.indexOf(cb); if (i > -1) authListeners.splice(i, 1); } } } };
     },
 
-    // Keypair namespace for advanced use
     keypair,
   };
 
@@ -224,7 +247,8 @@ const BB = (url: string, key: string) => {
         return ch;
       },
       subscribe: (statusCb?: (status: string) => void) => {
-        ws = new (globalThis as any).WebSocket(wsUrl);
+        const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+        ws = new (globalThis as any).WebSocket(url);
         ws.onopen = () => {
           const tables = [...new Set(handlers.map(h => h.table))];
           for (const t of tables) ws.send(JSON.stringify({ type: "subscribe", table: t }));

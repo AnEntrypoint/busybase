@@ -92,7 +92,7 @@ async function spawnServer(
 ): Promise<Subprocess> {
   await cleanup(dir);
   const proc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: {
       ...process.env,
       BUSYBASE_DIR: dir,
@@ -103,7 +103,7 @@ async function spawnServer(
     stderr: "pipe",
   });
 
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 200; i++) {
     try {
       await fetch(`http://localhost:${port}/studio/config`);
       return proc;
@@ -494,7 +494,7 @@ async function testBuildStep() {
       "@libsql/client",
     ],
     {
-      cwd: "/home/user/busybase",
+      cwd: new URL("..", import.meta.url).pathname,
       stdout: "pipe",
       stderr: "pipe",
     },

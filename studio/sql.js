@@ -1,6 +1,4 @@
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+import { esc } from './util.js';
 
 export async function render(container) {
   let tables = [], selected = '', filter = '', rows = [], cols = [], error = null, loading = false;
@@ -16,13 +14,15 @@ export async function render(container) {
   const runQuery = async () => {
     if (!selected) return;
     loading = true; error = null; draw();
-    const url = filter.trim() ? `/rest/v1/${selected}?${filter.trim()}` : `/rest/v1/${selected}`;
-    const r = await fetch(url);
-    const j = await r.json();
+    const rawFilter = filter.trim().replace(/^\?/, '');
+    const url = rawFilter ? `/rest/v1/${encodeURIComponent(selected)}?${rawFilter}` : `/rest/v1/${encodeURIComponent(selected)}`;
+    const r = await fetch(encodeURI(url));
+    const j = await r.json().catch(() => ({}));
     if (j.error) { error = j.error.message; rows = []; cols = []; }
+    else if (!r.ok) { error = `HTTP ${r.status}`; rows = []; cols = []; }
     else {
       rows = j.data || [];
-      cols = rows.length > 0 ? Object.keys(rows[0]) : [];
+      cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
     }
     loading = false; draw();
   };

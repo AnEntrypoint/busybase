@@ -1198,7 +1198,7 @@ curl -X POST http://localhost:54321/auth/v1/verify \
     <!-- ── Vector Search ── -->
     <div class="doc-section" id="vector-search">
       <h2>Vector Search</h2>
-      <p>Every table can store a <code>vector</code> field alongside regular data. BusyBase computes brute-force cosine similarity in-process to find similar rows — there is no ANN index, so search time scales linearly with row count. Rows without a vector (or whose vector length doesn't match the query embedding) are excluded from results, never padded with a sentinel.</p>
+      <p>Every table can store a <code>vector</code> field alongside regular data. BusyBase scores candidate rows with libSQL's native <code>vector_distance_cos</code> to find similar rows — there is no ANN index, so cost scales with the number of rows matching your other filters. Rows without a vector (or whose vector length doesn't match the query embedding) are excluded from results, never padded with a sentinel.</p>
 
       <h3>Insert with vectors</h3>
 <pre><code class="language-typescript">// Insert rows with a "vector" field

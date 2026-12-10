@@ -1,20 +1,3 @@
-// Optional text-embedding generation via gm's shared `bert` WASM plugin
-// (BAAI/bge-small-en-v1.5, 384-dim, L2-normalized), dispatched through the
-// same exec-spool file protocol gm's own tooling uses
-// (.gm/exec-spool/in/bert/<task>.txt -> .gm/exec-spool/out/bert-<task>.json).
-//
-// This never hard-fails: if gm isn't installed, or this project isn't
-// registered with the shared daemon yet, or the daemon doesn't answer in
-// time, embedText/embedBatch resolve to null rather than throwing or
-// hanging. That keeps it safe to call from a hook without risking the
-// request it's attached to. Callers who want embeddings to be mandatory
-// should check for null themselves and return { error } from their hook.
-//
-// Registering with the daemon (so its `bert` plugin pool actually serves
-// this project) also buys cross-project rate limiting for free: `bert` is
-// one of gm's STATELESS_SHARED_PLUGIN_NAMES, so every registered project's
-// embed calls queue through the same machine-wide, concurrency-capped pool
-// instead of each project spinning up its own.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, watch, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir, platform } from "node:os";
@@ -23,7 +6,7 @@ import { join } from "node:path";
 const RUNNER_PATH = join(homedir(), ".gm-tools", platform() === "win32" ? "agentplug-runner.exe" : "agentplug-runner");
 const SESSION_ID = `busybase-${process.pid}-${Date.now()}`;
 let taskCounter = 0;
-let lastEnsuredAt = 0;
+const ensuredAtByRoot = new Map<string, number>();
 const ENSURE_INTERVAL_MS = 15_000;
 
 const spoolPaths = (root: string) => {
@@ -34,8 +17,8 @@ const spoolPaths = (root: string) => {
 const ensureRunnerRunning = (root: string) => {
   if (!existsSync(RUNNER_PATH)) return false;
   const now = Date.now();
-  if (now - lastEnsuredAt < ENSURE_INTERVAL_MS) return true;
-  lastEnsuredAt = now;
+  if (now - (ensuredAtByRoot.get(root) || 0) < ENSURE_INTERVAL_MS) return true;
+  ensuredAtByRoot.set(root, now);
   try {
     const child = spawn(RUNNER_PATH, ["spool"], {
       cwd: root,
@@ -82,7 +65,7 @@ const waitForOut = (outDir: string, outPath: string, timeoutMs: number): Promise
 type BertResponse = { ok: true; embedding?: number[]; embeddings?: number[][]; dim?: number } | { ok: false; error?: string };
 
 const dispatchBert = async (body: Record<string, unknown>, root: string, timeoutMs: number): Promise<BertResponse | null> => {
-  if (!ensureRunnerRunning(root)) return null; // gm not installed -- silent no-op, never a hard failure
+  if (!ensureRunnerRunning(root)) return null;
   taskCounter += 1;
   const task = `${SESSION_ID}-${taskCounter}`;
   const { inDir, outDir } = spoolPaths(root);
@@ -91,7 +74,11 @@ const dispatchBert = async (body: Record<string, unknown>, root: string, timeout
   mkdirSync(outDir, { recursive: true });
   writeAtomic(inDir, inPath, JSON.stringify({ ...body, session_id: SESSION_ID }));
   const landed = await waitForOut(outDir, outPath, timeoutMs);
-  if (!landed) return null;
+  if (!landed) {
+    try { unlinkSync(inPath); } catch {}
+    try { unlinkSync(outPath); } catch {}
+    return null;
+  }
   try {
     const parsed = JSON.parse(readFileSync(outPath, "utf8"));
     return (parsed?.data ?? parsed) as BertResponse;
@@ -103,25 +90,24 @@ const dispatchBert = async (body: Record<string, unknown>, root: string, timeout
 };
 
 export interface EmbedOptions {
-  /** Project root registered with the daemon; defaults to process.cwd(). */
   root?: string;
-  /** "query" applies the BGE query prefix; anything else embeds as plain text. */
   kind?: "query" | "passage";
-  /** Give up and return null after this long (ms). Default 30000. */
   timeoutMs?: number;
 }
 
-/** Embeds one string. Resolves to null if gm/the daemon is unavailable, the request times out, or the plugin reports failure -- never throws. */
 export const embedText = async (text: string, opts: EmbedOptions = {}): Promise<number[] | null> => {
   if (!text || !text.trim()) return null;
   const res = await dispatchBert({ verb: "embed", text, kind: opts.kind }, opts.root || process.cwd(), opts.timeoutMs ?? 30_000);
   return res && res.ok && Array.isArray(res.embedding) ? res.embedding : null;
 };
 
-/** Batched form of embedText. Resolves to null (not an array of nulls) if the whole dispatch fails. */
-export const embedBatch = async (texts: string[], opts: EmbedOptions = {}): Promise<number[][] | null> => {
+export const embedBatch = async (texts: string[], opts: EmbedOptions = {}): Promise<(number[] | null)[] | null> => {
   const nonEmpty = texts.filter(t => t && t.trim());
   if (!nonEmpty.length) return null;
   const res = await dispatchBert({ verb: "embed_batch", texts: nonEmpty }, opts.root || process.cwd(), opts.timeoutMs ?? 60_000);
-  return res && res.ok && Array.isArray(res.embeddings) ? res.embeddings : null;
+  if (!res || !res.ok || !Array.isArray(res.embeddings)) return null;
+  const aligned: (number[] | null)[] = texts.map(() => null);
+  let j = 0;
+  texts.forEach((t, i) => { if (t && t.trim()) aligned[i] = res.embeddings![j++] ?? null; });
+  return aligned;
 };

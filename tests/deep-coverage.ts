@@ -27,7 +27,7 @@ const section = (name: string) => console.log(`\n=== ${name} ===`);
 
 async function startServer() {
   const proc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, BUSYBASE_DIR: DIR, BUSYBASE_PORT: String(PORT) },
     stdout: "pipe",
     stderr: "pipe",
@@ -242,7 +242,6 @@ async function run() {
     );
     await res2.json();
 
-    // limit=0: parseInt("0") = 0, || 1000 -> 1000, so returns all
     await fetch(`${BASE}/rest/v1/limit_test`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -251,8 +250,8 @@ async function run() {
     const res3 = await fetch(`${BASE}/rest/v1/limit_test?limit=0`);
     const json3 = await res3.json();
     assert(
-      json3.data?.length === 3,
-      "limit=0 returns all rows (falls back to 1000)",
+      json3.data?.length === 0,
+      "limit=0 returns no rows",
       `got ${json3.data?.length}`
     );
 
@@ -306,12 +305,7 @@ async function run() {
       dir: `${DIR}_pipe1`,
       hooks: {
         beforeSelect: (params: any, table: string) => {
-          if (table === "piped") {
-            if (Array.isArray(params)) {
-              return [...params, "eq.name=Bob"];
-            }
-            return params;
-          }
+          if (table === "piped") return { ...params, "eq.name": "Bob" };
           return params;
         },
       } as Hooks,

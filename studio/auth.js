@@ -1,6 +1,4 @@
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+import { esc, apiJson } from './util.js';
 
 export async function render(container) {
   let users = [], email = '', password = '', message = '';
@@ -58,13 +56,13 @@ export async function render(container) {
     container.querySelector('#auth-password').addEventListener('input', e => { password = e.target.value; });
     container.querySelector('#auth-submit').addEventListener('click', async () => {
       if (!email || !password) { message = 'Error: Email and password required'; draw(); return; }
-      const r = await fetch('/auth/v1/signup', {
+      const { status, body: j } = await apiJson('/auth/v1/signup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
       });
-      const j = await r.json();
       if (j.error) { message = `Error: ${j.error.message}`; draw(); return; }
+      if (status >= 400) { message = `Error: HTTP ${status}`; draw(); return; }
       message = `Created user: ${email}`; email = ''; password = '';
       await loadUsers(); draw();
     });

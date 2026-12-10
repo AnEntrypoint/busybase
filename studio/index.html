@@ -30,11 +30,11 @@
       <div class="sub">Studio</div>
     </div>
     <nav id="nav">
-      <div class="nav-item active" data-panel="tables"><span class="nav-icon">&#9783;</span>Tables</div>
-      <div class="nav-item" data-panel="auth"><span class="nav-icon">&#128100;</span>Auth</div>
-      <div class="nav-item" data-panel="realtime"><span class="nav-icon">&#9889;</span>Realtime</div>
-      <div class="nav-item" data-panel="sql"><span class="nav-icon">&#128269;</span>SQL</div>
-      <div class="nav-item" data-panel="settings"><span class="nav-icon">&#9881;</span>Settings</div>
+      <div class="nav-item active" data-panel="tables" role="button" tabindex="0" aria-current="page"><span class="nav-icon">&#9783;</span>Tables</div>
+      <div class="nav-item" data-panel="auth" role="button" tabindex="0"><span class="nav-icon">&#128100;</span>Auth</div>
+      <div class="nav-item" data-panel="realtime" role="button" tabindex="0"><span class="nav-icon">&#9889;</span>Realtime</div>
+      <div class="nav-item" data-panel="sql" role="button" tabindex="0"><span class="nav-icon">&#128269;</span>SQL</div>
+      <div class="nav-item" data-panel="settings" role="button" tabindex="0"><span class="nav-icon">&#9881;</span>Settings</div>
     </nav>
   </div>
   <div id="main">
@@ -48,11 +48,13 @@
     const panels = { tables: 'Tables', auth: 'Auth', realtime: 'Realtime', sql: 'SQL', settings: 'Settings' };
     let currentPanel = 'tables';
     let moduleCache = {};
+    let disposePanel = null;
 
     const app = document.getElementById('app');
     const topbarTitle = document.getElementById('topbar-title');
 
     async function loadPanel(name) {
+      if (disposePanel) { try { disposePanel(); } catch {} disposePanel = null; }
       topbarTitle.textContent = panels[name];
       app.innerHTML = '<div id="loading">Loading...</div>';
       try {
@@ -60,19 +62,26 @@
           moduleCache[name] = await import(`./${name}.js`);
         }
         app.innerHTML = '';
-        await moduleCache[name].render(app);
+        const cleanup = await moduleCache[name].render(app);
+        if (typeof cleanup === 'function') disposePanel = cleanup;
       } catch (e) {
-        app.innerHTML = `<div style="color:#ef4444">Error loading panel: ${e.message}</div>`;
+        const errBox = document.createElement('div');
+        errBox.style.color = '#ef4444';
+        errBox.textContent = `Error loading panel: ${e.message}`;
+        app.replaceChildren(errBox);
       }
     }
 
     document.querySelectorAll('.nav-item').forEach(el => {
-      el.addEventListener('click', () => {
-        document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+      const activate = () => {
+        document.querySelectorAll('.nav-item').forEach(n => { n.classList.remove('active'); n.removeAttribute('aria-current'); });
         el.classList.add('active');
+        el.setAttribute('aria-current', 'page');
         currentPanel = el.dataset.panel;
         loadPanel(currentPanel);
-      });
+      };
+      el.addEventListener('click', activate);
+      el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
     });
 
     loadPanel(currentPanel);

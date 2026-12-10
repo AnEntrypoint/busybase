@@ -239,9 +239,9 @@ for (const { val, desc } of escEdgeCases) {
   try {
     const encoded = encodeURIComponent(val);
     const r = await get(`/rest/v1/${safeTbl}?eq.name=${encoded}`);
-    const j = await r.json();
-    // Should return empty results or valid response, never crash
-    check(`esc edge: ${desc} — no crash`, j.data !== undefined || j.error !== undefined, j);
+    const j = await r.json().catch(() => null);
+    if (j === null) check(`esc edge: ${desc} — no crash`, r.status < 500, `status ${r.status}`);
+    else check(`esc edge: ${desc} — no crash`, j.data !== undefined || j.error !== undefined, j);
   } catch (e: any) {
     check(`esc edge: ${desc} — no crash`, false, e.message);
   }

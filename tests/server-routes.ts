@@ -21,7 +21,7 @@ function assert(ok: boolean, name: string, detail?: string) {
 
 async function startServer() {
   const proc = Bun.spawn(["bun", "run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, BUSYBASE_DIR: DIR, BUSYBASE_PORT: String(PORT) },
     stdout: "pipe", stderr: "pipe",
   });

@@ -1,5 +1,11 @@
 // src/sdk.ts
-var b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+var b64 = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0;i < bytes.length; i += 32768)
+    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+};
 var unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 var genKeypair = async () => {
   const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
@@ -33,19 +39,52 @@ var BB = (url, key) => {
   const setSession_ = (s) => {
     session = s;
     token = s?.access_token ?? null;
+    try {
+      if (s)
+        store.setItem("_bb_session", JSON.stringify(s));
+      else
+        store.removeItem("_bb_session");
+    } catch {}
   };
+  try {
+    const raw = store.getItem("_bb_session");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now()))
+        setSession_(saved);
+      else
+        store.removeItem("_bb_session");
+    }
+  } catch {}
   const req = async (path, opts = {}) => {
-    const r = await globalThis.fetch(`${base}/${path}`, {
-      ...opts,
-      headers: { apikey: key, Authorization: `Bearer ${token || key}`, "Content-Type": "application/json", ...opts.headers }
-    });
-    return r.json();
+    let r;
+    try {
+      r = await globalThis.fetch(`${base}/${path}`, {
+        ...opts,
+        headers: { apikey: key, Authorization: `Bearer ${token || key}`, "Content-Type": "application/json", ...opts.headers }
+      });
+    } catch (e) {
+      return { data: null, error: { message: e instanceof Error ? e.message : String(e) } };
+    }
+    const text = await r.text().catch(() => "");
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    if (parsed && typeof parsed === "object")
+      return parsed;
+    if (!r.ok)
+      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status } };
+    return { data: parsed, error: null };
   };
   const keypair = {
     generate: genKeypair,
-    signIn: async (privkeyB64) => {
+    signIn: async (privkeyB64, pubkeyB64) => {
       let privkey = privkeyB64 ?? store.getItem("_bb_privkey");
-      let pubkey = store.getItem("_bb_pubkey");
+      let pubkey = pubkeyB64 ?? store.getItem("_bb_pubkey");
+      if (privkeyB64 && !pubkeyB64 && store.getItem("_bb_privkey") && store.getItem("_bb_privkey") !== privkeyB64) {
+        return { data: null, error: { message: "Pubkey missing for a different private key — call keypair.restore(privkey, pubkey)" } };
+      }
       if (!privkey) {
         const kp = await genKeypair();
         privkey = kp.privkey;
@@ -59,7 +98,12 @@ var BB = (url, key) => {
       if (nonceRes.error)
         return nonceRes;
       const nonce = nonceRes.data.nonce;
-      const signature = await sign(privkey, nonce);
+      let signature;
+      try {
+        signature = await sign(privkey, nonce);
+      } catch (e) {
+        return { data: null, error: { message: e instanceof Error ? e.message : String(e) } };
+      }
       const r = await req("auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature }) });
       if (r.data?.session) {
         setSession_(r.data.session);
@@ -83,24 +127,25 @@ var BB = (url, key) => {
       store.removeItem("_bb_pubkey");
     }
   };
+  const enc = (v) => encodeURIComponent(String(v));
   const Q = (table, method, body) => {
-    const q = { filters: [], order: "", limit: 0, offset: 0, select: "*", vec: "", count: "" };
+    const q = { filters: [], order: "", limit: -1, offset: -1, select: "*", vec: "", count: "" };
     let _single = false, _maybeSingle = false;
     const qs = () => {
-      const p = [`select=${q.select}`, ...q.filters];
+      const p = [`select=${enc(q.select)}`, ...q.filters];
       if (q.order)
-        p.push(`order=${q.order}`);
-      if (q.limit)
+        p.push(`order=${enc(q.order)}`);
+      if (q.limit >= 0)
         p.push(`limit=${q.limit}`);
-      if (q.offset)
+      if (q.offset >= 0)
         p.push(`offset=${q.offset}`);
       if (q.vec)
         p.push(`vec=${encodeURIComponent(q.vec)}`);
       if (q.count)
-        p.push(`count=${q.count}`);
+        p.push(`count=${enc(q.count)}`);
       return p.join("&");
     };
-    const run = () => method && body !== undefined ? req(`rest/v1/${table}?${qs()}`, { method, body: JSON.stringify(body) }) : req(`rest/v1/${table}?${qs()}`);
+    const run = () => method && body !== undefined ? req(`rest/v1/${enc(table)}?${qs()}`, { method, body: JSON.stringify(body) }) : req(`rest/v1/${enc(table)}?${qs()}`);
     const resolve = async () => {
       const res = await run();
       if (res.error)
@@ -117,23 +162,23 @@ var BB = (url, key) => {
     };
     const b = {
       select: (cols = "*") => (q.select = cols, b),
-      eq: (col, val) => (q.filters.push(`eq.${col}=${val}`), b),
-      neq: (col, val) => (q.filters.push(`neq.${col}=${val}`), b),
-      gt: (col, val) => (q.filters.push(`gt.${col}=${val}`), b),
-      gte: (col, val) => (q.filters.push(`gte.${col}=${val}`), b),
-      lt: (col, val) => (q.filters.push(`lt.${col}=${val}`), b),
-      lte: (col, val) => (q.filters.push(`lte.${col}=${val}`), b),
-      like: (col, val) => (q.filters.push(`like.${col}=${val}`), b),
-      ilike: (col, val) => (q.filters.push(`ilike.${col}=${val}`), b),
-      is: (col, val) => (q.filters.push(`is.${col}=${val}`), b),
-      in: (col, vals) => (q.filters.push(`in.${col}=${vals.join(",")}`), b),
-      not: (col, op, val) => (q.filters.push(`not.${col}.${op}=${val}`), b),
-      or: (clause) => (q.filters.push(`or=${clause}`), b),
-      filter: (col, op, val) => (q.filters.push(`${op}.${col}=${val}`), b),
+      eq: (col, val) => (q.filters.push(`eq.${col}=${enc(val)}`), b),
+      neq: (col, val) => (q.filters.push(`neq.${col}=${enc(val)}`), b),
+      gt: (col, val) => (q.filters.push(`gt.${col}=${enc(val)}`), b),
+      gte: (col, val) => (q.filters.push(`gte.${col}=${enc(val)}`), b),
+      lt: (col, val) => (q.filters.push(`lt.${col}=${enc(val)}`), b),
+      lte: (col, val) => (q.filters.push(`lte.${col}=${enc(val)}`), b),
+      like: (col, val) => (q.filters.push(`like.${col}=${enc(val)}`), b),
+      ilike: (col, val) => (q.filters.push(`ilike.${col}=${enc(val)}`), b),
+      is: (col, val) => (q.filters.push(`is.${col}=${enc(val)}`), b),
+      in: (col, vals) => (q.filters.push(`in.${col}=${vals.map(enc).join(",")}`), b),
+      not: (col, op, val) => (q.filters.push(`not.${col}.${op}=${enc(val)}`), b),
+      or: (clause) => (q.filters.push(`or=${enc(clause)}`), b),
+      filter: (col, op, val) => (q.filters.push(`${op}.${col}=${enc(val)}`), b),
       order: (col, { ascending = true } = {}) => (q.order = `${col}.${ascending ? "asc" : "desc"}`, b),
       limit: (n) => (q.limit = n, b),
       offset: (n) => (q.offset = n, b),
-      range: (from2, to) => (q.offset = from2, q.limit = to - from2 + 1, b),
+      range: (from, to) => (q.offset = from, q.limit = to - from + 1, b),
       count: (type = "exact") => (q.count = type, b),
       single: () => (_single = true, b),
       maybeSingle: () => (_maybeSingle = true, b),
@@ -145,18 +190,23 @@ var BB = (url, key) => {
   const wrap = (p) => p.then((r) => r?.error !== undefined ? r : { data: r, error: null });
   const from = (table) => ({
     select: (cols = "*") => Q(table).select(cols),
-    insert: (data) => wrap(req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
+    insert: (data) => wrap(req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
     upsert: (data) => {
       const rows = Array.isArray(data) ? data : [data];
       const withIds = rows.map((r) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const doRow = async (r) => {
-        const existing = await req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`);
+        const existing = await req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`);
+        if (existing?.error)
+          return existing;
         if (existing?.data?.length) {
-          return req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
+          return req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
         }
-        return req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify([r]) });
+        return req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify([r]) });
       };
-      return wrap(Promise.all(withIds.map(doRow)).then((results) => ({ data: results.flatMap((r) => r?.data ?? []), error: null })));
+      return wrap(Promise.all(withIds.map(doRow)).then((results) => {
+        const firstError = results.find((r) => r?.error)?.error ?? null;
+        return { data: results.flatMap((r) => r?.data ?? []), error: firstError };
+      }));
     },
     update: (data) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null)
@@ -216,7 +266,8 @@ var BB = (url, key) => {
         return ch;
       },
       subscribe: (statusCb) => {
-        ws = new globalThis.WebSocket(wsUrl);
+        const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+        ws = new globalThis.WebSocket(url);
         ws.onopen = () => {
           const tables = [...new Set(handlers.map((h) => h.table))];
           for (const t of tables)

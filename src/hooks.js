@@ -6,11 +6,15 @@ var smtpUser = process.env.BUSYBASE_SMTP_USER || "";
 var smtpPass = process.env.BUSYBASE_SMTP_PASS || "";
 var smtpFrom = process.env.BUSYBASE_SMTP_FROM || smtpUser;
 var b64e = (s) => Buffer.from(s).toString("base64");
+var cleanHeader = (v) => v.replace(/[\r\n]+/g, " ");
+var dotStuff = (body) => body.replace(/^\./gm, "..");
 var smtpSend = async (to, subject, html) => {
   if (!smtpHost)
     return false;
+  const safeTo = cleanHeader(to), safeSubject = cleanHeader(subject), safeFrom = cleanHeader(smtpFrom);
   let buffer = "";
   let notify = null;
+  let conn;
   const useTls = smtpPort === 465;
   const isTerminalReplyLine = (line) => !!line && /^\d{3} /.test(line);
   const isMultiLineReplyComplete = (buf) => {
@@ -18,65 +22,83 @@ var smtpSend = async (to, subject, html) => {
 `).filter(Boolean);
     return isTerminalReplyLine(lines[lines.length - 1]);
   };
-  const conn = await Bun.connect({
-    hostname: smtpHost,
-    port: smtpPort,
-    tls: useTls,
-    socket: {
-      open() {},
-      data(_s, d) {
-        buffer += d.toString();
-        if (isMultiLineReplyComplete(buffer))
-          notify?.();
-      },
-      error(_s, e) {
-        console.error("[SMTP]", e);
-      },
-      close() {}
-    }
-  });
+  const handlers = {
+    open() {},
+    data(_s, d) {
+      buffer += d.toString();
+      if (isMultiLineReplyComplete(buffer))
+        notify?.();
+    },
+    error(_s, e) {
+      console.error("[SMTP]", e);
+    },
+    close() {}
+  };
+  conn = await Bun.connect({ hostname: smtpHost, port: smtpPort, tls: useTls, socket: handlers });
   const send = (l) => conn.write(l + `\r
 `);
   const wait = (label) => new Promise((resolve, reject) => {
     buffer = "";
-    notify = () => resolve(buffer.split(`\r
+    const timer = setTimeout(() => reject(new Error(`SMTP ${label} timed out waiting for a complete reply: ${JSON.stringify(buffer)}`)), 15000);
+    notify = () => {
+      clearTimeout(timer);
+      resolve(buffer.split(`\r
 `).filter(Boolean));
-    setTimeout(() => reject(new Error(`SMTP ${label} timed out waiting for a complete reply: ${JSON.stringify(buffer)}`)), 15000);
+    };
   });
   const expectOk = async (label) => {
     const lines = await wait(label);
     const code = parseInt(lines[lines.length - 1]?.slice(0, 3) || "0");
     if (code >= 400 || code === 0)
       throw new Error(`SMTP ${label} failed: ${lines.join(" ") || "no response"}`);
+    return lines;
   };
   try {
     await expectOk("connect");
     send("EHLO busybase");
-    await expectOk("EHLO");
-    send("AUTH LOGIN");
-    await expectOk("AUTH LOGIN");
-    send(b64e(smtpUser));
-    await expectOk("AUTH username");
-    send(b64e(smtpPass));
-    await expectOk("AUTH password");
-    send(`MAIL FROM:<${smtpFrom}>`);
+    const ehloLines = await expectOk("EHLO");
+    if (!useTls && smtpUser) {
+      const advertisesStartTls = ehloLines.some((l) => /STARTTLS/i.test(l));
+      if (!advertisesStartTls || typeof conn.upgrade !== "function") {
+        throw new Error("SMTP server does not offer STARTTLS; refusing to send credentials over plaintext (use port 465 implicit TLS)");
+      }
+      send("STARTTLS");
+      await expectOk("STARTTLS");
+      buffer = "";
+      const upgraded = conn.upgrade({ tls: { servername: smtpHost }, socket: handlers });
+      if (upgraded)
+        conn = upgraded;
+      send("EHLO busybase");
+      await expectOk("EHLO after STARTTLS");
+    }
+    if (smtpUser) {
+      send("AUTH LOGIN");
+      await expectOk("AUTH LOGIN");
+      send(b64e(smtpUser));
+      await expectOk("AUTH username");
+      send(b64e(smtpPass));
+      await expectOk("AUTH password");
+    }
+    send(`MAIL FROM:<${safeFrom}>`);
     await expectOk("MAIL FROM");
-    send(`RCPT TO:<${to}>`);
+    send(`RCPT TO:<${safeTo}>`);
     await expectOk("RCPT TO");
     send("DATA");
     await expectOk("DATA");
-    send(`From: ${smtpFrom}\r
-To: ${to}\r
-Subject: ${subject}\r
+    send(`From: ${safeFrom}\r
+To: ${safeTo}\r
+Subject: ${safeSubject}\r
 MIME-Version: 1.0\r
 Content-Type: text/html; charset=utf-8\r
 \r
-${html}\r
+${dotStuff(html)}\r
 .`);
     await expectOk("message body");
     send("QUIT");
   } finally {
-    conn.end();
+    try {
+      conn.end();
+    } catch {}
   }
   return true;
 };
@@ -84,7 +106,8 @@ var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
 if (hooksFile) {
   try {
-    userHooks = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+    const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+    userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
     console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
@@ -103,7 +126,7 @@ var fireHookOn = async (h, name, ...args) => {
       return r.error;
   } catch (e) {
     console.error(`[BusyBase] Hook "${String(name)}" threw:`, e);
-    return "Internal error";
+    return e instanceof Error && e.message ? e.message : "Internal error";
   }
   return null;
 };
@@ -113,10 +136,17 @@ var pipeHookOn = async (h, name, value, ...args) => {
     return value;
   try {
     const r = await fn(value, ...args);
-    if (r && typeof r === "object" && !r.error)
-      return r;
-  } catch {}
-  return value;
+    if (r === undefined || r === null)
+      return value;
+    if (typeof r === "object" && typeof r.error === "string") {
+      console.error(`[BusyBase] Pipe hook "${String(name)}" returned an error, ignoring its result:`, r.error);
+      return value;
+    }
+    return r;
+  } catch (e) {
+    console.error(`[BusyBase] Pipe hook "${String(name)}" threw, using unmodified value:`, e);
+    return value;
+  }
 };
 var fireHook = (name, ...args) => fireHookOn(hooks, name, ...args);
 var pipeHook = (name, value, ...args) => pipeHookOn(hooks, name, value, ...args);

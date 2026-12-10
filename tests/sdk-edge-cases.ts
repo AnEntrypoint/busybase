@@ -1,4 +1,4 @@
-import BB from "/home/user/busybase/src/sdk.ts";
+import BB from "../src/sdk.ts";
 
 const PORT = 54506;
 const URL = `http://localhost:${PORT}`;
@@ -21,7 +21,7 @@ const uid = () => crypto.randomUUID().slice(0, 8);
 console.log("Starting BusyBase server...");
 const proc = Bun.spawn(["bun", "run", "src/cli.ts", "serve"], {
   env: { ...process.env, BUSYBASE_DIR: DIR, BUSYBASE_PORT: String(PORT) },
-  cwd: "/home/user/busybase",
+  cwd: new (globalThis as any).URL("..", import.meta.url).pathname,
   stdout: "pipe",
   stderr: "pipe",
 });

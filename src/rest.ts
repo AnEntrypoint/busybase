@@ -1,17 +1,25 @@
 import type { Client } from "@libsql/client";
 import { fireHook, pipeHook, hooks } from "./hooks.ts";
 import { broadcastChange } from "./realtime.ts";
-import { validId, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbDeleteIn, getRowsIn, getAllRowsIn, clean, toFilter, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
+import { validId, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getRowsIn, getAllRowsIn, clean, toFilter, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
+
+const isPlainRow = (r: unknown): r is Record<string, any> => !!r && typeof r === "object" && !Array.isArray(r);
+const invalidFilter = (e: unknown): Response => err(e instanceof Error ? e.message : "Invalid filter", 400);
+const pageParam = (v: string | undefined, label: string): number | Response => {
+  if (v === undefined) return -1;
+  if (!/^-?\d+$/.test(v) || parseInt(v, 10) < 0) return err(`Invalid ${label}: ${v}`, 400);
+  return parseInt(v, 10);
+};
 
 export type BroadcastFn = (table: string, eventType: "INSERT" | "UPDATE" | "DELETE", newRow: any, oldRow: any) => void;
 
 export const restRateLimiter = makeRateLimiter(60_000, 300);
 
-export const handleRest = async (client: Client, table: string, req: Request, P: Record<string, string>, B: any, broadcast: BroadcastFn = broadcastChange, ip = "unknown"): Promise<Response> => {
+export const handleRest = async (client: Client, table: string, req: Request, P: Record<string, string>, B: any, broadcast: BroadcastFn = broadcastChange, ip: string | null = "unknown"): Promise<Response> => {
   if (!validId(table)) return err("Invalid table name");
 
   const isMutating = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-  if (isMutating && restRateLimiter.limited(ip)) return err("Too many requests, please try again later", 429);
+  if (ip !== null && isMutating && restRateLimiter.limited(ip)) return err("Too many requests, please try again later", 429);
 
   if (hooks.canAccess) {
     const reqUser = await getUserFromRequestIn(client, req).catch(() => null);
@@ -24,7 +32,8 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
 
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
-    const filter = toFilter(paramsHooked);
+    let filter: string;
+    try { filter = toFilter(paramsHooked); } catch (e) { return invalidFilter(e); }
     let rows = filter ? await getRowsIn(client, table, filter) : await getAllRowsIn(client, table);
     rows = await pipeHook("afterSelect", rows, table);
 
@@ -34,10 +43,12 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
       try { embedding = JSON.parse(paramsHooked.vec); } catch { return err("Invalid vec: must be a JSON array of numbers"); }
       if (!Array.isArray(embedding) || !embedding.every(n => typeof n === "number")) return err("Invalid vec: must be a JSON array of numbers");
       isVecSearch = true;
-      rows = await vecSearch(client, rows, embedding, Math.max(0, parseInt(paramsHooked.limit) || 10));
+      const vecLimit = pageParam(paramsHooked.limit, "limit");
+      if (vecLimit instanceof Response) return vecLimit;
+      rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
     }
 
-    let knownCols = rows.length ? new Set(Object.keys(rows[0])) : null;
+    let knownCols = rows.length ? new Set(rows.flatMap((r: any) => Object.keys(r))) : null;
     if (!knownCols && (paramsHooked.select && paramsHooked.select !== "*" || paramsHooked.order) && await tableExistsIn(client, table)) {
       knownCols = await getTableColumnsIn(client, table);
     }
@@ -60,8 +71,12 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
       };
       rows.sort((a: any, b: any) => dir === "desc" ? numCmp(b[col], a[col]) : numCmp(a[col], b[col]));
     }
-    const limit = isVecSearch ? rows.length : Math.max(0, parseInt(paramsHooked.limit) || 1000);
-    const offset = isVecSearch ? 0 : Math.max(0, parseInt(paramsHooked.offset) || 0);
+    const rawLimit = pageParam(paramsHooked.limit, "limit");
+    if (rawLimit instanceof Response) return rawLimit;
+    const rawOffset = pageParam(paramsHooked.offset, "offset");
+    if (rawOffset instanceof Response) return rawOffset;
+    const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
+    const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
     const page = clean(rows).slice(offset, offset + limit);
     const rangeEnd = page.length ? offset + page.length - 1 : 0;
     const extra: Record<string, string> = {};
@@ -75,38 +90,65 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
 
   if (req.method === "POST") {
     let rows = Array.isArray(B) ? B : [B];
-    if (!rows.length || !Object.keys(rows[0]).length) return err("Empty body");
-    if (Object.keys(rows[0]).some(k => !validId(k))) return err("Invalid column name");
+    if (!rows.length || !rows.every(isPlainRow)) return err("Empty body");
+    if (rows.some(r => !Object.keys(r).length)) return err("Empty body");
+    if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name");
     const preErr = await fireHook("beforeInsert", table, rows);
     if (preErr) return err(preErr, 400);
     rows = await pipeHook("afterInsert", rows.map((r: any) => ({ id: r.id ?? crypto.randomUUID(), ...r })), table);
-    await ensureTableIn(client, table, rows[0]);
-    for (const row of rows) await dbInsertIn(client, table, row);
+    if (!Array.isArray(rows) || !rows.length || !rows.every(isPlainRow)) return err("Invalid rows after afterInsert hook");
+    if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterInsert hook");
+    for (const row of rows) await ensureTableIn(client, table, row);
+    const tx: any = await (client as any).transaction("write").catch(() => null);
+    if (tx) {
+      try {
+        for (const row of rows) await dbInsertIn(client, table, row, tx);
+        await tx.commit();
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
+    } else {
+      for (const row of rows) await dbInsertIn(client, table, row);
+    }
     for (const row of clean(rows)) broadcast(table, "INSERT", row, null);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
     return ok(clean(rows), 201);
   }
 
   if (req.method === "PUT" || req.method === "PATCH") {
-    const filter = toFilter(P);
+    let filter: string;
+    try { filter = toFilter(P); } catch (e) { return invalidFilter(e); }
     if (!filter) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
-    if (Array.isArray(B)) return err("Array body not supported for PUT/PATCH; update rows individually or by id");
+    if (Array.isArray(B) || !isPlainRow(B)) return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
+    if (Object.keys(data).some(k => !validId(k))) return err("Invalid column name");
+    const knownCols = await getTableColumnsIn(client, table);
+    const unknownCols = Object.keys(data).filter(k => k !== "id" && !knownCols.has(k));
+    if (unknownCols.length) return err(`Unknown column in update: ${unknownCols.join(", ")}`);
     let existing = await getRowsIn(client, table, filter);
     if (!existing.length) return ok([]);
     const preErr = await fireHook("beforeUpdate", table, existing, data);
     if (preErr) return err(preErr, 400);
-    await dbUpdateIn(client, table, data, filter);
     let updated = existing.map((r: any) => ({ ...r, ...data }));
     updated = await pipeHook("afterUpdate", updated, table);
+    if (!Array.isArray(updated) || updated.length !== existing.length || !updated.every(isPlainRow)) return err("Invalid rows after afterUpdate hook");
+    if (updated.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterUpdate hook");
+    for (const r of updated) await ensureColsIn(client, table, r);
+    if (existing.every((r: any) => r.id != null)) {
+      for (let i = 0; i < updated.length; i++) await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
+    } else {
+      await dbUpdateIn(client, table, data, filter);
+    }
     for (let i = 0; i < updated.length; i++) broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
     return ok(clean(updated));
   }
 
   if (req.method === "DELETE") {
-    const filter = toFilter(P);
+    let filter: string;
+    try { filter = toFilter(P); } catch (e) { return invalidFilter(e); }
     if (!filter) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
     const toDelete = await getRowsIn(client, table, filter);
@@ -122,6 +164,5 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
   return err("Method not allowed", 405);
 };
 
-// Convenience wrapper for the HTTP server, bound to the module-level singleton client.
 export const handleRestDefault = (table: string, req: Request, P: Record<string, string>, B: any, ip = "unknown") =>
   handleRest(defaultDb, table, req, P, B, broadcastChange, ip);

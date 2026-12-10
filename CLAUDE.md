@@ -44,7 +44,7 @@ No sentinel rows needed — SQLite schema is defined by CREATE TABLE, not by dat
 `.vec(embedding, limit)` scores a JSON-encoded `vector` TEXT column against the query embedding using libSQL's native `vector_distance_cos`/`vector32` (`db.ts`: `vecSearch`), not a JS-level loop. Rows are fetched first (respecting any other filters), then parsed and filtered in JS to those with a syntactically valid vector of matching length — a mismatched length is excluded, never coerced, because `vector_distance_cos` throws for the whole query on a single length mismatch — and the surviving candidates are scored, sorted, and truncated to `limit` in one native SQL round-trip via `json_each`. `cosineDistance`/`parseVector` remain exported as standalone utilities (`parseVector` still used for the pre-filter) but no longer do the actual scoring. `dbInsertIn`/`dbUpdateIn` JSON-encode array/object values automatically, so `insert({ vector: [0.1, 0.2] })` stores valid JSON without the caller stringifying it.
 
 ## Hooks
-Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `beforeInsert`, `afterInsert`, `beforeUpdate`, `afterUpdate`). Hook file loaded once at startup via `BUSYBASE_HOOKS`.
+Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `beforeInsert`, `afterInsert`, `beforeUpdate`, `afterUpdate`). `pipeHook` treats `undefined`/`null` returns as pass-through and logs thrown errors instead of failing the request. `afterUpdate` transforms are persisted before the response; `afterSelect` transforms are response-only. The hooks file may use named exports, a default export, or a `hooks` export; it is loaded once at startup via `BUSYBASE_HOOKS`. The auth lifecycle hooks `onSignout` (logout), `onUserUpdate` (profile update), and `onIssueSession` (extra session fields are merged, token fields protected) are fired by `auth.ts`.
 
 ## GM Integration (optional embedding generation)
 
@@ -57,7 +57,9 @@ Dispatch goes through the same file-based exec-spool protocol gm's own tooling u
 Because `bert` is one of gm's `STATELESS_SHARED_PLUGIN_NAMES`, registering gets this for free: every project registered with the same daemon shares one machine-wide, concurrency-capped embedding pool, so a burst of embed calls from busybase is naturally rate-limited against whatever else is running on the machine through gm, rather than each project contending independently.
 
 ## Embedded Mode
-`import { createEmbedded } from 'busybase/embedded'` — returns a client with the same interface as the HTTP SDK but running in-process using libSQL in local file mode. Used by zellous for zero-config local deployment.
+`import { createEmbedded } from 'busybase/embedded'` — returns a client with the same interface as the HTTP SDK but running in-process using libSQL in local file mode. Used by zellous for zero-config local deployment. The returned client also has `close()` (unsubscribes channels, stops the sweep timer, closes the DB client).
+
+An alternate storage backend can be selected with `createEmbedded({ backend: 'plugkit', url })`; register factories with `registerBackend(name, factory)` where `factory({ url, dir })` returns a libSQL-shaped client. The `plugkit` name lazily loads `libsql-plugkit-client` (a devDependency here; its postinstall downloads `plugkit.wasm` under Bun's `trustedDependencies`). Unknown backend names throw at creation.
 
 ## Studio
 
@@ -70,6 +72,8 @@ BusyBase Studio is a zero-dependency browser UI served directly from the running
 - `realtime.js` — Live event log: WebSocket connection to `/realtime/v1/websocket`, scrolling log of INSERT/UPDATE/DELETE events with timestamp and payload.
 - `sql.js` — Query panel: table dropdown, SQL WHERE clause input, Run button, results table.
 - `settings.js` — Config viewer: fetches `/studio/config`, shows env var table and SDK usage snippet.
+
+Panels may return a cleanup function from `render(container)`; the shell calls it before switching panels (the realtime panel returns its disconnect). Shared helpers (`esc`, `apiJson`) live in `studio/util.js`.
 
 ### Studio Server Routes (server.ts)
 - `GET /studio` — 301 redirects to `/studio/` (its panel modules resolve relative imports against the request URL, so the trailing slash is required)

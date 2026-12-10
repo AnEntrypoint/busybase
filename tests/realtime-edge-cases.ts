@@ -62,7 +62,7 @@ const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function startServer() {
   await Bun.spawn(["rm", "-rf", "/tmp/bb_rt_test"]).exited;
   serverProc = spawn("bun", ["run", "src/server.ts"], {
-    cwd: "/home/user/busybase",
+    cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, BUSYBASE_DIR: "/tmp/bb_rt_test", BUSYBASE_PORT: String(PORT) },
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -1,14 +1,26 @@
 #!/usr/bin/env bun
 // @bun
-var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
+var __esm = (fn, res, err) => () => {
+  if (fn)
+    try {
+      res = fn(fn = 0);
+    } catch (e) {
+      err = [e];
+    }
+  if (err)
+    throw err[0];
+  return res;
+};
 var __promiseAll = (args) => Promise.all(args);
 
 // src/hooks.ts
-var smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom, b64e = (s) => Buffer.from(s).toString("base64"), smtpSend = async (to, subject, html) => {
+var smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom, b64e = (s) => Buffer.from(s).toString("base64"), cleanHeader = (v) => v.replace(/[\r\n]+/g, " "), dotStuff = (body) => body.replace(/^\./gm, ".."), smtpSend = async (to, subject, html) => {
   if (!smtpHost)
     return false;
+  const safeTo = cleanHeader(to), safeSubject = cleanHeader(subject), safeFrom = cleanHeader(smtpFrom);
   let buffer = "";
   let notify = null;
+  let conn;
   const useTls = smtpPort === 465;
   const isTerminalReplyLine = (line) => !!line && /^\d{3} /.test(line);
   const isMultiLineReplyComplete = (buf) => {
@@ -16,65 +28,83 @@ var smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom, b64e = (s) => Buffer.from(
 `).filter(Boolean);
     return isTerminalReplyLine(lines[lines.length - 1]);
   };
-  const conn = await Bun.connect({
-    hostname: smtpHost,
-    port: smtpPort,
-    tls: useTls,
-    socket: {
-      open() {},
-      data(_s, d) {
-        buffer += d.toString();
-        if (isMultiLineReplyComplete(buffer))
-          notify?.();
-      },
-      error(_s, e) {
-        console.error("[SMTP]", e);
-      },
-      close() {}
-    }
-  });
+  const handlers = {
+    open() {},
+    data(_s, d) {
+      buffer += d.toString();
+      if (isMultiLineReplyComplete(buffer))
+        notify?.();
+    },
+    error(_s, e) {
+      console.error("[SMTP]", e);
+    },
+    close() {}
+  };
+  conn = await Bun.connect({ hostname: smtpHost, port: smtpPort, tls: useTls, socket: handlers });
   const send = (l) => conn.write(l + `\r
 `);
   const wait = (label) => new Promise((resolve, reject) => {
     buffer = "";
-    notify = () => resolve(buffer.split(`\r
+    const timer = setTimeout(() => reject(new Error(`SMTP ${label} timed out waiting for a complete reply: ${JSON.stringify(buffer)}`)), 15000);
+    notify = () => {
+      clearTimeout(timer);
+      resolve(buffer.split(`\r
 `).filter(Boolean));
-    setTimeout(() => reject(new Error(`SMTP ${label} timed out waiting for a complete reply: ${JSON.stringify(buffer)}`)), 15000);
+    };
   });
   const expectOk = async (label) => {
     const lines = await wait(label);
     const code = parseInt(lines[lines.length - 1]?.slice(0, 3) || "0");
     if (code >= 400 || code === 0)
       throw new Error(`SMTP ${label} failed: ${lines.join(" ") || "no response"}`);
+    return lines;
   };
   try {
     await expectOk("connect");
     send("EHLO busybase");
-    await expectOk("EHLO");
-    send("AUTH LOGIN");
-    await expectOk("AUTH LOGIN");
-    send(b64e(smtpUser));
-    await expectOk("AUTH username");
-    send(b64e(smtpPass));
-    await expectOk("AUTH password");
-    send(`MAIL FROM:<${smtpFrom}>`);
+    const ehloLines = await expectOk("EHLO");
+    if (!useTls && smtpUser) {
+      const advertisesStartTls = ehloLines.some((l) => /STARTTLS/i.test(l));
+      if (!advertisesStartTls || typeof conn.upgrade !== "function") {
+        throw new Error("SMTP server does not offer STARTTLS; refusing to send credentials over plaintext (use port 465 implicit TLS)");
+      }
+      send("STARTTLS");
+      await expectOk("STARTTLS");
+      buffer = "";
+      const upgraded = conn.upgrade({ tls: { servername: smtpHost }, socket: handlers });
+      if (upgraded)
+        conn = upgraded;
+      send("EHLO busybase");
+      await expectOk("EHLO after STARTTLS");
+    }
+    if (smtpUser) {
+      send("AUTH LOGIN");
+      await expectOk("AUTH LOGIN");
+      send(b64e(smtpUser));
+      await expectOk("AUTH username");
+      send(b64e(smtpPass));
+      await expectOk("AUTH password");
+    }
+    send(`MAIL FROM:<${safeFrom}>`);
     await expectOk("MAIL FROM");
-    send(`RCPT TO:<${to}>`);
+    send(`RCPT TO:<${safeTo}>`);
     await expectOk("RCPT TO");
     send("DATA");
     await expectOk("DATA");
-    send(`From: ${smtpFrom}\r
-To: ${to}\r
-Subject: ${subject}\r
+    send(`From: ${safeFrom}\r
+To: ${safeTo}\r
+Subject: ${safeSubject}\r
 MIME-Version: 1.0\r
 Content-Type: text/html; charset=utf-8\r
 \r
-${html}\r
+${dotStuff(html)}\r
 .`);
     await expectOk("message body");
     send("QUIT");
   } finally {
-    conn.end();
+    try {
+      conn.end();
+    } catch {}
   }
   return true;
 }, hooksFile, userHooks, hooks, fireHookOn = async (h, name, ...args) => {
@@ -89,7 +119,7 @@ ${html}\r
       return r.error;
   } catch (e) {
     console.error(`[BusyBase] Hook "${String(name)}" threw:`, e);
-    return "Internal error";
+    return e instanceof Error && e.message ? e.message : "Internal error";
   }
   return null;
 }, pipeHookOn = async (h, name, value, ...args) => {
@@ -98,10 +128,17 @@ ${html}\r
     return value;
   try {
     const r = await fn(value, ...args);
-    if (r && typeof r === "object" && !r.error)
-      return r;
-  } catch {}
-  return value;
+    if (r === undefined || r === null)
+      return value;
+    if (typeof r === "object" && typeof r.error === "string") {
+      console.error(`[BusyBase] Pipe hook "${String(name)}" returned an error, ignoring its result:`, r.error);
+      return value;
+    }
+    return r;
+  } catch (e) {
+    console.error(`[BusyBase] Pipe hook "${String(name)}" threw, using unmodified value:`, e);
+    return value;
+  }
 }, fireHook = (name, ...args) => fireHookOn(hooks, name, ...args), pipeHook = (name, value, ...args) => pipeHookOn(hooks, name, value, ...args), sendEmailOn = async (h, to, subject, html, text = "") => {
   if (h.sendEmail) {
     await h.sendEmail({ to, subject, html, text });
@@ -125,7 +162,8 @@ var init_hooks = __esm(async () => {
   userHooks = {};
   if (hooksFile) {
     try {
-      userHooks = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+      const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+      userHooks = mod.default ?? mod.hooks ?? mod;
       console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
     } catch (e) {
       console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
@@ -137,7 +175,10 @@ var init_hooks = __esm(async () => {
 // src/db.ts
 import { createClient } from "@libsql/client";
 import { mkdirSync } from "fs";
-var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { ...cors, ...extra } }), ok = (data, status = 200, extra = {}) => json({ data, error: null }, status, extra), err = (msg, code = 400, hint = "") => json({ data: null, error: { message: msg, hint, code } }, code), esc = (s) => String(s).replace(/'/g, "''"), validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions", openClient = (dir) => {
+var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { ...cors, ...extra } }), ok = (data, status = 200, extra = {}) => json({ data, error: null }, status, extra), err = (msg, code = 400, hint = "") => json({ data: null, error: { message: msg, hint, code } }, code), esc = (s) => String(s).replace(/'/g, "''"), validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions", validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s), assertIdent = (s, label) => {
+  if (!validIdent(s))
+    throw new TypeError(`Invalid ${label}: ${s}`);
+}, openClient = (dir) => {
   mkdirSync(dir, { recursive: true });
   return createClient({ url: `file:${dir}/db.sqlite` });
 }, initAuthTablesFor = async (client) => {
@@ -150,10 +191,14 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
   const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
   return r.rows.length > 0;
 }, openTblIn = async (client, name) => await tableExistsIn(client, name) ? name : null, mkTblIn = async (client, name, row) => {
+  assertIdent(name, "table name");
+  for (const k of Object.keys(row))
+    assertIdent(k, "column name");
   const cols = Object.keys(row).map((k) => `${k} TEXT`).join(", ");
   await client.execute(`CREATE TABLE IF NOT EXISTS ${name} (${cols})`);
   return name;
 }, getTableColumnsIn = async (client, name) => {
+  assertIdent(name, "table name");
   const info = await client.execute(`PRAGMA table_info(${name})`);
   return new Set(info.rows.map((r) => r.name));
 }, ensureColsIn = async (client, name, row) => {
@@ -174,14 +219,21 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
       await mkTblIn(client, name, row);
     else
       await ensureColsIn(client, name, row);
+    const cols = await getTableColumnsIn(client, name).catch(() => new Set);
+    if (cols.has("id")) {
+      await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_${name}_id ON ${name} (id)`).catch(() => {});
+    }
   });
   locks.set(name, next.catch(() => {}));
   await next;
-}, toCell = (v) => v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v), dbInsertIn = async (client, name, row) => {
+}, toCell = (v) => v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v), dbInsertIn = async (client, name, row, exec = client) => {
+  assertIdent(name, "table name");
   const keys = Object.keys(row);
+  for (const k of keys)
+    assertIdent(k, "column name");
   const ph = keys.map(() => "?").join(", ");
   const vals = keys.map((k) => toCell(row[k]));
-  await client.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
+  await exec.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
 }, MAX_ROWS_FETCHED = 50000, getRowsIn = async (client, name, where) => {
   if (!await tableExistsIn(client, name))
     return [];
@@ -193,25 +245,55 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
   const r = await client.execute(`SELECT * FROM ${name} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row) => ({ ...row }));
 }, dbUpdateIn = async (client, name, data, where) => {
+  assertIdent(name, "table name");
   const keys = Object.keys(data).filter((k) => k !== "id");
+  for (const k of keys)
+    assertIdent(k, "column name");
   if (!keys.length)
     return;
   const sets = keys.map((k) => `${k}=?`).join(", ");
   const vals = keys.map((k) => toCell(data[k]));
   await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${where}`, args: vals });
+}, dbUpdateByIdIn = async (client, name, id, data) => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(data).filter((k) => k !== "id");
+  for (const k of keys)
+    assertIdent(k, "column name");
+  if (!keys.length)
+    return;
+  const sets = keys.map((k) => `${k}=?`).join(", ");
+  const vals = keys.map((k) => toCell(data[k]));
+  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE id=?`, args: [...vals, String(id)] });
+}, selectRowsIn = async (client, table, whereSql, args) => {
+  assertIdent(table, "table name");
+  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql}`, args });
+  return r.rows.map((row) => ({ ...row }));
 }, dbDeleteIn = async (client, name, where) => {
+  assertIdent(name, "table name");
   await client.execute(`DELETE FROM ${name} WHERE ${where}`);
 }, tableNamesIn = async (client) => {
   const r = await client.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
   return r.rows.map((row) => row.name);
 }, clean = (rows) => rows.map(({ pw, pubkey: _pk, ...r }) => r), makeRateLimiter = (windowMs, max) => {
   const buckets = new Map;
-  const limited = (key) => {
+  const fresh = (key) => {
     const now = Date.now();
     const hits = (buckets.get(key) || []).filter((t) => now - t < windowMs);
-    hits.push(now);
+    if (hits.length)
+      buckets.set(key, hits);
+    else
+      buckets.delete(key);
+    return hits;
+  };
+  const check = (key) => fresh(key).length >= max;
+  const record = (key) => {
+    const hits = fresh(key);
+    hits.push(Date.now());
     buckets.set(key, hits);
-    return hits.length > max;
+  };
+  const limited = (key) => {
+    record(key);
+    return (buckets.get(key) || []).length > max;
   };
   const sweep = () => {
     const now = Date.now();
@@ -223,19 +305,7 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
         buckets.delete(k);
     }
   };
-  return { limited, sweep };
-}, cosineDistance = (a, b) => {
-  if (a.length !== b.length || !a.length)
-    return null;
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0;i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  if (na === 0 || nb === 0)
-    return null;
-  return 1 - dot / (Math.sqrt(na) * Math.sqrt(nb));
+  return { limited, check, record, sweep };
 }, parseVector = (v) => {
   if (typeof v !== "string" || !v)
     return null;
@@ -245,25 +315,36 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
   } catch {
     return null;
   }
-}, vecSearch = (rows, embedding, limit) => {
-  const scored = [];
+}, vecSearch = async (client, rows, embedding, limit) => {
+  const candidates = [];
   for (const row of rows) {
     const rowVec = parseVector(row.vector);
-    if (!rowVec)
+    if (!rowVec || rowVec.length !== embedding.length || !embedding.length)
       continue;
-    const dist = cosineDistance(embedding, rowVec);
-    if (dist === null)
+    if (!embedding.every(Number.isFinite) || !rowVec.every(Number.isFinite))
       continue;
-    scored.push({ row: { ...row, _distance: dist }, dist });
+    candidates.push({ row, vec: rowVec });
   }
-  scored.sort((x, y) => x.dist - y.dist);
-  return scored.slice(0, limit).map((s) => s.row);
+  if (!candidates.length)
+    return [];
+  const r = await client.execute({
+    sql: "SELECT key, vector_distance_cos(vector32(value), vector32(?)) as dist FROM json_each(?) ORDER BY dist LIMIT ?",
+    args: [JSON.stringify(embedding), JSON.stringify(candidates.map((c) => JSON.stringify(c.vec))), limit]
+  });
+  return r.rows.map((row) => ({ ...candidates[row.key].row, _distance: row.dist }));
+}, parseJsonObj = (s) => {
+  try {
+    const v = JSON.parse(typeof s === "string" && s ? s : "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
 }, makeUser = (u) => ({
   id: u.id,
   email: u.email || null,
   role: u.role || "authenticated",
-  user_metadata: JSON.parse(u.meta || "{}"),
-  app_metadata: JSON.parse(u.app_meta || "{}"),
+  user_metadata: parseJsonObj(u.meta),
+  app_metadata: parseJsonObj(u.app_meta),
   identities: [],
   aud: "authenticated",
   created_at: u.created,
@@ -310,7 +391,7 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
   const s = await findSessionByTokenIn(client, token);
   if (!s)
     return null;
-  const users = await getRowsIn(client, "_users", `id = '${esc(s.uid)}'`);
+  const users = await selectRowsIn(client, "_users", "id = ?", [s.uid]);
   return users[0] ? makeUser(users[0]) : null;
 }, sweepExpiredIn = async (client) => {
   await client.execute({ sql: "DELETE FROM _sessions WHERE exp < ?", args: [Date.now()] }).catch(() => {});
@@ -325,44 +406,50 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
   for (const [k, val] of Object.entries(p)) {
     if (skip.has(k))
       continue;
+    if (k.includes("\x00") || val.includes("\x00"))
+      throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
-      const col2 = k.slice(3);
-      if (!validId(col2))
-        continue;
+      const col = k.slice(3);
+      if (!validId(col))
+        throw new Error(`Invalid column in filter: ${col}`);
       const list = val.split(",").map((v) => `'${esc(v)}'`).join(",");
-      parts.push(`${col2} IN (${list})`);
+      parts.push(`${col} IN (${list})`);
       continue;
     }
     if (k === "or") {
-      const orParts = decodeURIComponent(val).split(",").map((clause) => {
+      const clauses = decodeURIComponent(val).split(",");
+      const orParts = clauses.map((clause) => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0)
           return null;
-        const col2 = clause.slice(0, d1), op2 = clause.slice(d1 + 1, d2), v = esc(clause.slice(d2 + 1));
-        if (!validId(col2))
+        const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = esc(clause.slice(d2 + 1));
+        if (!validId(col))
           return null;
-        const s = op2 === "eq" ? "=" : op2 === "neq" ? "!=" : op2 === "gt" ? ">" : op2 === "gte" ? ">=" : op2 === "lt" ? "<" : op2 === "lte" ? "<=" : null;
-        return s ? cmpExpr(col2, s, v) : null;
+        const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
+        return s ? cmpExpr(col, s, v) : null;
       }).filter(Boolean);
-      if (orParts.length)
-        parts.push(`(${orParts.join(" OR ")})`);
+      if (orParts.length !== clauses.length || !orParts.length)
+        throw new Error("Invalid or filter");
+      parts.push(`(${orParts.join(" OR ")})`);
       continue;
     }
     if (k.startsWith("not.")) {
       const rest = k.slice(4), dot = rest.indexOf(".");
-      const col2 = dot >= 0 ? rest.slice(0, dot) : rest, op2 = dot >= 0 ? rest.slice(dot + 1) : "eq";
-      if (!validId(col2))
-        continue;
-      const s = op2 === "eq" ? "=" : op2 === "neq" ? "!=" : op2 === "gt" ? ">" : op2 === "gte" ? ">=" : op2 === "lt" ? "<" : op2 === "lte" ? "<=" : "=";
-      parts.push(`NOT (${cmpExpr(col2, s, esc(val))})`);
+      const col = dot >= 0 ? rest.slice(0, dot) : rest, op = dot >= 0 ? rest.slice(dot + 1) : "eq";
+      if (!validId(col))
+        throw new Error(`Invalid column in filter: ${col}`);
+      const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
+      if (!s)
+        throw new Error(`Invalid operator in filter: ${op}`);
+      parts.push(`NOT (${cmpExpr(col, s, esc(val))})`);
       continue;
     }
     const op = k.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is)\./)?.[1];
     if (!op)
-      continue;
+      throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
     if (!validId(col))
-      continue;
+      throw new Error(`Invalid column in filter: ${col}`);
     const safe = esc(val);
     if (op === "like")
       parts.push(`${col} LIKE '${safe}'`);
@@ -371,7 +458,7 @@ var DIR, CORS_ORIGIN, cors, json = (data, status = 200, extra = {}) => Response.
     else if (op === "is") {
       const upper = val.trim().toUpperCase();
       if (!["NULL", "TRUE", "FALSE"].includes(upper))
-        continue;
+        throw new Error(`Invalid is filter value: ${val}`);
       parts.push(`${col} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
@@ -416,6 +503,7 @@ var registry, sub = (ws, table) => {
       ws.send(msg);
     } catch (e) {
       console.error(`[BusyBase] Realtime send failed for table "${table}":`, e);
+      unsub(ws, table);
     }
   }
 }, wsHandlers;
@@ -431,7 +519,7 @@ var init_realtime = __esm(async () => {
       (async () => {
         try {
           const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString());
-          if (msg.type === "subscribe" && msg.table) {
+          if (msg.type === "subscribe" && typeof msg.table === "string" && msg.table) {
             if (!validId(msg.table))
               return;
             if (hooks.canAccess) {
@@ -440,7 +528,7 @@ var init_realtime = __esm(async () => {
                 return;
             }
             sub(ws, msg.table);
-          } else if (msg.type === "unsubscribe" && msg.table)
+          } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table)
             unsub(ws, msg.table);
         } catch {}
       })();
@@ -453,7 +541,7 @@ var init_realtime = __esm(async () => {
 });
 
 // src/auth.ts
-var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => crypto.subtle.importKey("raw", Uint8Array.from(atob(b642), (c) => c.charCodeAt(0)), { name: "Ed25519" }, false, ["verify"]), initAuthTables = (client = db) => initAuthTablesFor(client), sweepExpired = async (client = db) => {
+var nonces, resetTokens, authAttemptsLimiter, authFailureLimiter, importPubKey = (b64) => crypto.subtle.importKey("raw", Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { name: "Ed25519" }, false, ["verify"]), initAuthTables = (client = db) => initAuthTablesFor(client), sweepExpired = async (client = db) => {
   const now = Date.now();
   for (const [k, exp] of nonces)
     if (exp < now)
@@ -461,10 +549,35 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
   for (const [k, v] of resetTokens)
     if (v.exp < now)
       resetTokens.delete(k);
-  authRateLimiter.sweep();
+  authAttemptsLimiter.sweep();
+  authFailureLimiter.sweep();
   await sweepExpiredIn(client);
-}, RATE_LIMITED_ACTIONS, handleAuth = async (client, action, req, B, ip = "unknown") => {
-  if (RATE_LIMITED_ACTIONS.has(action) && rateLimited(`${ip}:${action}`)) {
+}, RATE_LIMITED_ACTIONS, dummyHash = null, verifyDummy = async (password) => {
+  dummyHash ??= Bun.password.hash(crypto.randomUUID());
+  await Bun.password.verify(password, await dummyHash).catch(() => false);
+  return false;
+}, issueSessionWithHook = async (client, uid, user) => {
+  const { token, refresh, exp } = await issueSessionIn(client, uid);
+  const session = makeSession(token, refresh, exp, user);
+  if (hooks.onIssueSession) {
+    try {
+      const extra = await hooks.onIssueSession(user);
+      if (extra && typeof extra === "object") {
+        for (const [k, v] of Object.entries(extra)) {
+          if (!["access_token", "refresh_token", "token_type", "expires_in", "expires_at", "user"].includes(k))
+            session[k] = v;
+        }
+      }
+    } catch (e) {
+      console.error('[BusyBase] Hook "onIssueSession" threw:', e);
+    }
+  }
+  return session;
+}, handleAuth = async (client, action, req, B, ip = "unknown") => {
+  if (ip !== null && action === "token" && authFailureLimiter.check(`${ip}:token`)) {
+    return err("Too many requests, please try again later", 429);
+  }
+  if (ip !== null && action !== "token" && RATE_LIMITED_ACTIONS.has(action) && authAttemptsLimiter.limited(`${ip}:${action}`)) {
     return err("Too many requests, please try again later", 429);
   }
   if (action === "keypair" && req.method === "GET") {
@@ -491,49 +604,53 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
     if (!valid)
       return err("Signature verification failed", 401);
     const now = new Date().toISOString();
-    let users = await getRowsIn(client, "_users", `pubkey = '${esc(pubkey)}'`);
+    let users = await selectRowsIn(client, "_users", "pubkey = ?", [pubkey]);
     let u = users[0];
     if (!u) {
       u = { id: crypto.randomUUID(), email: "", pw: "", pubkey, role: "authenticated", meta: "{}", app_meta: "{}", created: now, updated: now, last_sign_in: now };
-      await dbInsertIn(client, "_users", u);
       const hookErr = await fireHook("onSignup", makeUser(u));
       if (hookErr)
         return err(hookErr, 400);
+      await dbInsertIn(client, "_users", u);
     } else {
-      await dbUpdateIn(client, "_users", { last_sign_in: now, updated: now }, `id = '${esc(u.id)}'`);
+      await dbUpdateByIdIn(client, "_users", u.id, { last_sign_in: now, updated: now });
       u = { ...u, last_sign_in: now, updated: now };
     }
-    const { token, refresh, exp: sExp } = await issueSessionIn(client, u.id);
     const user = makeUser(u);
+    const session = await issueSessionWithHook(client, u.id, user);
     await fireHook("onSignin", user);
-    return ok({ user, session: makeSession(token, refresh, sExp, user) });
+    return ok({ user, session });
   }
   if (action === "signup") {
     if (!B.email || !B.password)
       return err("Email & password required");
     const emailLower = B.email.toLowerCase();
-    if ((await getRowsIn(client, "_users", `email = '${esc(emailLower)}'`)).length)
+    if ((await selectRowsIn(client, "_users", "email = ?", [emailLower])).length)
       return err("User already registered", 400, "Check if user already exists");
     const now = new Date().toISOString();
     const u = { id: crypto.randomUUID(), email: emailLower, pw: await Bun.password.hash(B.password), pubkey: "", role: "authenticated", meta: JSON.stringify(B.data || {}), app_meta: "{}", created: now, updated: now, last_sign_in: now };
-    await dbInsertIn(client, "_users", u);
     const signupHookErr = await fireHook("onSignup", makeUser(u));
     if (signupHookErr)
       return err(signupHookErr, 400);
+    await dbInsertIn(client, "_users", u);
     return ok({ user: makeUser(u), session: null });
   }
   if (action === "token") {
     const emailLower = (B.email || "").toLowerCase();
-    const users = await getRowsIn(client, "_users", `email = '${esc(emailLower)}'`);
+    const users = await selectRowsIn(client, "_users", "email = ?", [emailLower]);
     const u = users[0];
-    if (!u || !await Bun.password.verify(B.password || "", u.pw))
+    const pwOk = u?.pw ? await Bun.password.verify(B.password || "", u.pw).catch(() => false) : await verifyDummy(B.password || "");
+    if (!u || !pwOk) {
+      if (ip !== null)
+        authFailureLimiter.record(`${ip}:token`);
       return err("Invalid login credentials", 400);
+    }
     const now = new Date().toISOString();
-    await dbUpdateIn(client, "_users", { last_sign_in: now, updated: now }, `id = '${esc(u.id)}'`);
-    const { token, refresh, exp } = await issueSessionIn(client, u.id);
+    await dbUpdateByIdIn(client, "_users", u.id, { last_sign_in: now, updated: now });
     const user = makeUser({ ...u, last_sign_in: now, updated: now });
+    const session = await issueSessionWithHook(client, u.id, user);
     await fireHook("onSignin", user);
-    return ok({ user, session: makeSession(token, refresh, exp, user) });
+    return ok({ user, session });
   }
   if (action === "user") {
     const user = await getUserFromRequestIn(client, req);
@@ -545,14 +662,14 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
     const user = await getUserFromRequestIn(client, req);
     if (!user)
       return err("Not authenticated", 401);
-    const existing = await getRowsIn(client, "_users", `id = '${esc(user.id)}'`);
+    const existing = await selectRowsIn(client, "_users", "id = ?", [user.id]);
     const u = existing[0];
     if (!u)
       return err("User not found", 404);
     const now = new Date().toISOString();
     const newEmail = B.email ? B.email.toLowerCase() : u.email;
     if (B.email && newEmail !== u.email) {
-      const taken = await getRowsIn(client, "_users", `email = '${esc(newEmail)}'`);
+      const taken = await selectRowsIn(client, "_users", "email = ?", [newEmail]);
       if (taken.length)
         return err("Email already in use", 400);
       const emailHookErr = await fireHook("onEmailChange", makeUser(u), newEmail);
@@ -560,20 +677,25 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
         return err(emailHookErr, 400);
     }
     const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...B.data || {} }), app_meta: JSON.stringify({ ...JSON.parse(u.app_meta || "{}"), ...B.app_metadata || {} }), updated: now };
-    await dbUpdateIn(client, "_users", merged, `id = '${esc(u.id)}'`);
-    return ok({ user: makeUser({ ...u, ...merged }) });
+    await dbUpdateByIdIn(client, "_users", u.id, merged);
+    const updatedUser = makeUser({ ...u, ...merged });
+    await fireHook("onUserUpdate", updatedUser, B);
+    return ok({ user: updatedUser });
   }
   if (action === "logout") {
     const token = req.headers.get("Authorization")?.split(" ")[1];
+    const user = token ? await getUserFromRequestIn(client, req).catch(() => null) : null;
     if (token)
       await deleteSessionByTokenIn(client, token).catch(() => {});
+    if (user)
+      await fireHook("onSignout", user);
     return ok({});
   }
   if (action === "recover") {
     const email = (B.email || "").toLowerCase();
     if (!email)
       return err("Email required");
-    const users = await getRowsIn(client, "_users", `email = '${esc(email)}'`);
+    const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
       resetTokens.set(resetToken, { uid: users[0].id, exp: Date.now() + 60 * 60000 });
@@ -583,7 +705,7 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
         await sendEmail(email, "Reset your password", `<p>Click <a href="${siteUrl}/auth/v1/verify?token=${resetToken}&type=recovery">here</a> to reset your password. This link expires in 1 hour.</p>`);
       }
     } else {
-      await hashToken(crypto.randomUUID());
+      await verifyDummy(crypto.randomUUID());
     }
     return ok({});
   }
@@ -598,14 +720,15 @@ var nonces, resetTokens, authRateLimiter, rateLimited, importPubKey = (b642) => 
       if (!password)
         return err("New password required");
       resetTokens.delete(token);
-      const users = await getRowsIn(client, "_users", `id = '${esc(entry.uid)}'`);
+      const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u)
         return err("User not found", 404);
       const now = new Date().toISOString();
-      await dbUpdateIn(client, "_users", { pw: await Bun.password.hash(password), updated: now }, `id = '${esc(u.id)}'`);
-      const { token: access, refresh, exp } = await issueSessionIn(client, u.id);
-      return ok({ user: makeUser({ ...u, updated: now }), session: makeSession(access, refresh, exp, makeUser({ ...u, updated: now })) });
+      await dbUpdateByIdIn(client, "_users", u.id, { pw: await Bun.password.hash(password), updated: now });
+      const user = makeUser({ ...u, updated: now });
+      const session = await issueSessionWithHook(client, u.id, user);
+      return ok({ user, session });
     }
     return err("Invalid verification type", 400);
   }
@@ -616,17 +739,23 @@ var init_auth = __esm(async () => {
   await init_hooks();
   nonces = new Map;
   resetTokens = new Map;
-  authRateLimiter = makeRateLimiter(60000, 10);
-  rateLimited = authRateLimiter.limited;
+  authAttemptsLimiter = makeRateLimiter(60000, 30);
+  authFailureLimiter = makeRateLimiter(60000, 10);
   RATE_LIMITED_ACTIONS = new Set(["signup", "token", "recover", "keypair"]);
 });
 
 // src/rest.ts
-var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = broadcastChange, ip = "unknown") => {
+var isPlainRow = (r) => !!r && typeof r === "object" && !Array.isArray(r), invalidFilter = (e) => err(e instanceof Error ? e.message : "Invalid filter", 400), pageParam = (v, label) => {
+  if (v === undefined)
+    return -1;
+  if (!/^-?\d+$/.test(v) || parseInt(v, 10) < 0)
+    return err(`Invalid ${label}: ${v}`, 400);
+  return parseInt(v, 10);
+}, restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = broadcastChange, ip = "unknown") => {
   if (!validId(table))
     return err("Invalid table name");
   const isMutating = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-  if (isMutating && restRateLimiter.limited(ip))
+  if (ip !== null && isMutating && restRateLimiter.limited(ip))
     return err("Too many requests, please try again later", 429);
   if (hooks.canAccess) {
     const reqUser = await getUserFromRequestIn(client, req).catch(() => null);
@@ -638,7 +767,12 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
   const returnMinimal = prefer.includes("return=minimal");
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
-    const filter = toFilter(paramsHooked);
+    let filter;
+    try {
+      filter = toFilter(paramsHooked);
+    } catch (e) {
+      return invalidFilter(e);
+    }
     let rows = filter ? await getRowsIn(client, table, filter) : await getAllRowsIn(client, table);
     rows = await pipeHook("afterSelect", rows, table);
     let isVecSearch = false;
@@ -652,9 +786,12 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
       if (!Array.isArray(embedding) || !embedding.every((n) => typeof n === "number"))
         return err("Invalid vec: must be a JSON array of numbers");
       isVecSearch = true;
-      rows = vecSearch(rows, embedding, Math.max(0, parseInt(paramsHooked.limit) || 10));
+      const vecLimit = pageParam(paramsHooked.limit, "limit");
+      if (vecLimit instanceof Response)
+        return vecLimit;
+      rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
     }
-    let knownCols = rows.length ? new Set(Object.keys(rows[0])) : null;
+    let knownCols = rows.length ? new Set(rows.flatMap((r) => Object.keys(r))) : null;
     if (!knownCols && (paramsHooked.select && paramsHooked.select !== "*" || paramsHooked.order) && await tableExistsIn(client, table)) {
       knownCols = await getTableColumnsIn(client, table);
     }
@@ -682,8 +819,14 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
       };
       rows.sort((a, b) => dir === "desc" ? numCmp(b[col], a[col]) : numCmp(a[col], b[col]));
     }
-    const limit = isVecSearch ? rows.length : Math.max(0, parseInt(paramsHooked.limit) || 1000);
-    const offset = isVecSearch ? 0 : Math.max(0, parseInt(paramsHooked.offset) || 0);
+    const rawLimit = pageParam(paramsHooked.limit, "limit");
+    if (rawLimit instanceof Response)
+      return rawLimit;
+    const rawOffset = pageParam(paramsHooked.offset, "offset");
+    if (rawOffset instanceof Response)
+      return rawOffset;
+    const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
+    const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
     const page = clean(rows).slice(offset, offset + limit);
     const rangeEnd = page.length ? offset + page.length - 1 : 0;
     const extra = {};
@@ -696,17 +839,36 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
   }
   if (req.method === "POST") {
     let rows = Array.isArray(B) ? B : [B];
-    if (!rows.length || !Object.keys(rows[0]).length)
+    if (!rows.length || !rows.every(isPlainRow))
       return err("Empty body");
-    if (Object.keys(rows[0]).some((k) => !validId(k)))
+    if (rows.some((r) => !Object.keys(r).length))
+      return err("Empty body");
+    if (rows.some((r) => Object.keys(r).some((k) => !validId(k))))
       return err("Invalid column name");
     const preErr = await fireHook("beforeInsert", table, rows);
     if (preErr)
       return err(preErr, 400);
     rows = await pipeHook("afterInsert", rows.map((r) => ({ id: r.id ?? crypto.randomUUID(), ...r })), table);
-    await ensureTableIn(client, table, rows[0]);
+    if (!Array.isArray(rows) || !rows.length || !rows.every(isPlainRow))
+      return err("Invalid rows after afterInsert hook");
+    if (rows.some((r) => Object.keys(r).some((k) => !validId(k))))
+      return err("Invalid column name after afterInsert hook");
     for (const row of rows)
-      await dbInsertIn(client, table, row);
+      await ensureTableIn(client, table, row);
+    const tx = await client.transaction("write").catch(() => null);
+    if (tx) {
+      try {
+        for (const row of rows)
+          await dbInsertIn(client, table, row, tx);
+        await tx.commit();
+      } catch (e) {
+        await tx.rollback().catch(() => {});
+        throw e;
+      }
+    } else {
+      for (const row of rows)
+        await dbInsertIn(client, table, row);
+    }
     for (const row of clean(rows))
       broadcast(table, "INSERT", row, null);
     if (returnMinimal)
@@ -714,23 +876,45 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
     return ok(clean(rows), 201);
   }
   if (req.method === "PUT" || req.method === "PATCH") {
-    const filter = toFilter(P);
+    let filter;
+    try {
+      filter = toFilter(P);
+    } catch (e) {
+      return invalidFilter(e);
+    }
     if (!filter)
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
-    if (Array.isArray(B))
+    if (Array.isArray(B) || !isPlainRow(B))
       return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
+    if (Object.keys(data).some((k) => !validId(k)))
+      return err("Invalid column name");
+    const knownCols = await getTableColumnsIn(client, table);
+    const unknownCols = Object.keys(data).filter((k) => k !== "id" && !knownCols.has(k));
+    if (unknownCols.length)
+      return err(`Unknown column in update: ${unknownCols.join(", ")}`);
     let existing = await getRowsIn(client, table, filter);
     if (!existing.length)
       return ok([]);
     const preErr = await fireHook("beforeUpdate", table, existing, data);
     if (preErr)
       return err(preErr, 400);
-    await dbUpdateIn(client, table, data, filter);
     let updated = existing.map((r) => ({ ...r, ...data }));
     updated = await pipeHook("afterUpdate", updated, table);
+    if (!Array.isArray(updated) || updated.length !== existing.length || !updated.every(isPlainRow))
+      return err("Invalid rows after afterUpdate hook");
+    if (updated.some((r) => Object.keys(r).some((k) => !validId(k))))
+      return err("Invalid column name after afterUpdate hook");
+    for (const r of updated)
+      await ensureColsIn(client, table, r);
+    if (existing.every((r) => r.id != null)) {
+      for (let i = 0;i < updated.length; i++)
+        await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
+    } else {
+      await dbUpdateIn(client, table, data, filter);
+    }
     for (let i = 0;i < updated.length; i++)
       broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
     if (returnMinimal)
@@ -738,7 +922,12 @@ var restRateLimiter, handleRest = async (client, table, req, P, B, broadcast = b
     return ok(clean(updated));
   }
   if (req.method === "DELETE") {
-    const filter = toFilter(P);
+    let filter;
+    try {
+      filter = toFilter(P);
+    } catch (e) {
+      return invalidFilter(e);
+    }
     if (!filter)
       return err("No filter provided");
     if (!await openTblIn(client, table))
@@ -767,20 +956,23 @@ var init_rest = __esm(async () => {
 });
 
 // src/server.ts
-var exports_server = {};
-var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, MAX_REQUEST_BODY_SIZE, mime, ext = (p) => p.slice(p.lastIndexOf(".")) || "", studioAuthorized = (req, searchParams) => {
+var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, parsedMaxBody, MAX_REQUEST_BODY_SIZE, mime, ext = (p) => p.slice(p.lastIndexOf(".")) || "", studioAuthorized = (req, searchParams) => {
   if (!STUDIO_TOKEN)
     return true;
   const bearer = req.headers.get("Authorization")?.split(" ")[1];
   const qtoken = searchParams.get("token");
-  return bearer === STUDIO_TOKEN || qtoken === STUDIO_TOKEN;
-}, server, shuttingDown = false, shutdown = (signal) => {
+  return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+}, server, shuttingDown = false, shutdown = async (signal) => {
   if (shuttingDown)
     return;
   shuttingDown = true;
   console.log(`[BusyBase] Received ${signal}, shutting down gracefully...`);
-  server.stop();
-  db.close();
+  try {
+    await server.stop();
+  } catch {}
+  try {
+    db.close();
+  } catch {}
   process.exit(0);
 };
 var init_server = __esm(async () => {
@@ -791,11 +983,12 @@ var init_server = __esm(async () => {
     init_auth(),
     init_rest()
   ]);
-  PORT = process.env.BUSYBASE_PORT || 54321;
+  PORT = parseInt(process.env.BUSYBASE_PORT || "") || 54321;
   HOST = process.env.BUSYBASE_HOST || "127.0.0.1";
   UNIX_SOCKET = process.env.BUSYBASE_UNIX_SOCKET || null;
   STUDIO_TOKEN = process.env.BUSYBASE_STUDIO_TOKEN;
-  MAX_REQUEST_BODY_SIZE = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || "") || 10 * 1024 * 1024;
+  parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || "");
+  MAX_REQUEST_BODY_SIZE = Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
   if (!process.env.BUSYBASE_CORS_ORIGIN && false) {}
   await initAuthTables();
   setInterval(() => sweepExpired(), 5 * 60000).unref();
@@ -803,117 +996,137 @@ var init_server = __esm(async () => {
   mime = {
     ".js": "text/javascript",
     ".html": "text/html",
-    ".css": "text/css"
+    ".css": "text/css",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2"
   };
   server = Bun.serve({
     ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
     maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
     websocket: wsHandlers,
     fetch: async (req) => {
-      const { pathname, searchParams } = new URL(req.url);
-      if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
+      try {
+        const { pathname, searchParams } = new URL(req.url);
+        if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
+          if (hooks.onRequest) {
+            const response = await hooks.onRequest(req);
+            if (response)
+              return response;
+          }
+          const wsToken = req.headers.get("Authorization")?.split(" ")[1] || searchParams.get("token");
+          const wsUser = wsToken ? await getUserFromRequestIn(db, new Request(req.url, { headers: { Authorization: `Bearer ${wsToken}` } })).catch(() => null) : null;
+          const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser } });
+          return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
+        }
+        if (req.method === "OPTIONS")
+          return new Response(null, { status: 204, headers: cors });
+        if (pathname === "/healthz")
+          return Response.json({ status: "ok" }, { headers: cors });
         if (hooks.onRequest) {
-          const response = await hooks.onRequest(req);
-          if (response)
-            return response;
+          const r = await hooks.onRequest(req);
+          if (r)
+            return r;
         }
-        const wsToken = req.headers.get("Authorization")?.split(" ")[1] || searchParams.get("token");
-        const wsUser = wsToken ? await getUserFromRequestIn(db, new Request(req.url, { headers: { Authorization: `Bearer ${wsToken}` } })).catch(() => null) : null;
-        const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser } });
-        return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
-      }
-      if (req.method === "OPTIONS")
-        return new Response(null, { status: 204, headers: cors });
-      if (pathname === "/healthz")
-        return Response.json({ status: "ok" }, { headers: cors });
-      if (hooks.onRequest) {
-        const r = await hooks.onRequest(req);
-        if (r)
-          return r;
-      }
-      const P = Object.fromEntries(searchParams);
-      const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-      const B = hasBody ? await req.json().catch(() => ({})) : {};
-      if (pathname.startsWith("/auth/v1/")) {
-        const action = pathname.split("/")[3];
-        const ip = server.requestIP(req)?.address || "unknown";
-        const result = await handleAuthDefault(action, req, B, ip);
-        return result ?? err("Not found", 404);
-      }
-      if (pathname.startsWith("/rest/v1/")) {
-        const table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
-        if (!table)
-          return err("Table required");
-        const ip = server.requestIP(req)?.address || "unknown";
-        return handleRestDefault(table, req, P, B, ip);
-      }
-      if (pathname === "/studio" || pathname === "/studio/" || pathname.startsWith("/studio/")) {
-        if (!studioAuthorized(req, searchParams))
-          return err("Studio access requires a valid token", 401);
-      }
-      if (pathname === "/studio/config") {
-        const data = {
-          BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
-          BUSYBASE_PORT: String(PORT),
-          BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
-        };
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/tables") {
-        const data = await tableNames();
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/users") {
-        const rows = await getAllRows("_users");
-        return Response.json({ data: clean(rows), error: null }, { headers: cors });
-      }
-      if (pathname === "/studio") {
-        const redirectUrl = new URL(req.url);
-        redirectUrl.pathname = "/studio/";
-        return new Response(null, {
-          status: 301,
-          headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
-        });
-      }
-      if (pathname === "/studio/") {
-        const file = Bun.file(new URL("../studio/index.html", import.meta.url));
-        if (await file.exists())
-          return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
-        return err("Studio not found", 404);
-      }
-      if (pathname.startsWith("/studio/")) {
-        const name = pathname.slice(8);
-        if (name && !name.includes("..")) {
-          const file = Bun.file(new URL(`../studio/${name}`, import.meta.url));
+        const P = Object.fromEntries(searchParams);
+        const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
+        const B = hasBody ? await req.json().catch(() => ({})) : {};
+        if (pathname.startsWith("/auth/v1/")) {
+          const action = pathname.split("/")[3];
+          const ip = server.requestIP(req)?.address || "unknown";
+          const result = await handleAuthDefault(action, req, B, ip);
+          return result ?? err("Not found", 404);
+        }
+        if (pathname.startsWith("/rest/v1/")) {
+          const table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+          if (!table)
+            return err("Table required");
+          const ip = server.requestIP(req)?.address || "unknown";
+          return handleRestDefault(table, req, P, B, ip);
+        }
+        if (pathname === "/studio" || pathname === "/studio/" || pathname.startsWith("/studio/")) {
+          if (!studioAuthorized(req, searchParams))
+            return err("Studio access requires a valid token", 401);
+        }
+        if (pathname === "/studio/config") {
+          const data = {
+            BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
+            BUSYBASE_PORT: String(PORT),
+            BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
+          };
+          return Response.json({ data, error: null }, { headers: cors });
+        }
+        if (pathname === "/studio/api/tables") {
+          const data = await tableNames();
+          return Response.json({ data, error: null }, { headers: cors });
+        }
+        if (pathname === "/studio/api/users") {
+          const rows = await getAllRows("_users");
+          return Response.json({ data: clean(rows), error: null }, { headers: cors });
+        }
+        if (pathname === "/studio") {
+          const redirectUrl = new URL(req.url);
+          redirectUrl.pathname = "/studio/";
+          return new Response(null, {
+            status: 301,
+            headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
+          });
+        }
+        if (pathname === "/studio/") {
+          const file = Bun.file(new URL("../studio/index.html", import.meta.url));
           if (await file.exists())
-            return new Response(file, {
-              headers: { "Content-Type": mime[ext(name)] || "application/octet-stream", ...cors }
-            });
+            return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
+          return err("Studio not found", 404);
+        }
+        if (pathname.startsWith("/studio/")) {
+          const name = pathname.slice(8);
+          if (name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..")) {
+            const file = Bun.file(new URL(`../studio/${name}`, import.meta.url));
+            if (await file.exists())
+              return new Response(file, {
+                headers: { "Content-Type": mime[ext(name)] || "application/octet-stream", ...cors }
+              });
+          }
+          return err("Not found", 404);
+        }
+        const staticRoutes = {
+          "/": "./gui.html",
+          "/gui": "./gui.html",
+          "/docs": "../docs/docs.html",
+          "/site": "../docs/index.html"
+        };
+        if (pathname in staticRoutes) {
+          const file = Bun.file(new URL(staticRoutes[pathname], import.meta.url));
+          if (await file.exists())
+            return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
+          return err("Not found", 404);
         }
         return err("Not found", 404);
+      } catch (e) {
+        console.error("[BusyBase] Unhandled request error:", e);
+        return err("Internal server error", 500);
       }
-      const staticRoutes = {
-        "/": "./gui.html",
-        "/gui": "./gui.html",
-        "/docs": "../docs/docs.html",
-        "/site": "../docs/index.html"
-      };
-      if (pathname in staticRoutes) {
-        const file = Bun.file(new URL(staticRoutes[pathname], import.meta.url));
-        if (await file.exists())
-          return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
-        return err("Not found", 404);
-      }
-      return err("Not found", 404);
     }
   });
   console.log(`BusyBase: http://localhost:${PORT}  |  Studio: http://localhost:${PORT}/studio`);
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => {
+    shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    shutdown("SIGTERM");
+  });
 });
 
 // src/sdk.ts
-var b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+var b64 = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0;i < bytes.length; i += 32768)
+    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+};
 var unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 var genKeypair = async () => {
   const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
@@ -947,19 +1160,52 @@ var BB = (url, key) => {
   const setSession_ = (s) => {
     session = s;
     token = s?.access_token ?? null;
+    try {
+      if (s)
+        store.setItem("_bb_session", JSON.stringify(s));
+      else
+        store.removeItem("_bb_session");
+    } catch {}
   };
+  try {
+    const raw = store.getItem("_bb_session");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now()))
+        setSession_(saved);
+      else
+        store.removeItem("_bb_session");
+    }
+  } catch {}
   const req = async (path, opts = {}) => {
-    const r = await globalThis.fetch(`${base}/${path}`, {
-      ...opts,
-      headers: { apikey: key, Authorization: `Bearer ${token || key}`, "Content-Type": "application/json", ...opts.headers }
-    });
-    return r.json();
+    let r;
+    try {
+      r = await globalThis.fetch(`${base}/${path}`, {
+        ...opts,
+        headers: { apikey: key, Authorization: `Bearer ${token || key}`, "Content-Type": "application/json", ...opts.headers }
+      });
+    } catch (e) {
+      return { data: null, error: { message: e instanceof Error ? e.message : String(e) } };
+    }
+    const text = await r.text().catch(() => "");
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    if (parsed && typeof parsed === "object")
+      return parsed;
+    if (!r.ok)
+      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status } };
+    return { data: parsed, error: null };
   };
   const keypair = {
     generate: genKeypair,
-    signIn: async (privkeyB64) => {
+    signIn: async (privkeyB64, pubkeyB64) => {
       let privkey = privkeyB64 ?? store.getItem("_bb_privkey");
-      let pubkey = store.getItem("_bb_pubkey");
+      let pubkey = pubkeyB64 ?? store.getItem("_bb_pubkey");
+      if (privkeyB64 && !pubkeyB64 && store.getItem("_bb_privkey") && store.getItem("_bb_privkey") !== privkeyB64) {
+        return { data: null, error: { message: "Pubkey missing for a different private key \u2014 call keypair.restore(privkey, pubkey)" } };
+      }
       if (!privkey) {
         const kp = await genKeypair();
         privkey = kp.privkey;
@@ -973,7 +1219,12 @@ var BB = (url, key) => {
       if (nonceRes.error)
         return nonceRes;
       const nonce = nonceRes.data.nonce;
-      const signature = await sign(privkey, nonce);
+      let signature;
+      try {
+        signature = await sign(privkey, nonce);
+      } catch (e) {
+        return { data: null, error: { message: e instanceof Error ? e.message : String(e) } };
+      }
       const r = await req("auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature }) });
       if (r.data?.session) {
         setSession_(r.data.session);
@@ -997,24 +1248,25 @@ var BB = (url, key) => {
       store.removeItem("_bb_pubkey");
     }
   };
+  const enc = (v) => encodeURIComponent(String(v));
   const Q = (table, method, body) => {
-    const q = { filters: [], order: "", limit: 0, offset: 0, select: "*", vec: "", count: "" };
+    const q = { filters: [], order: "", limit: -1, offset: -1, select: "*", vec: "", count: "" };
     let _single = false, _maybeSingle = false;
     const qs = () => {
-      const p = [`select=${q.select}`, ...q.filters];
+      const p = [`select=${enc(q.select)}`, ...q.filters];
       if (q.order)
-        p.push(`order=${q.order}`);
-      if (q.limit)
+        p.push(`order=${enc(q.order)}`);
+      if (q.limit >= 0)
         p.push(`limit=${q.limit}`);
-      if (q.offset)
+      if (q.offset >= 0)
         p.push(`offset=${q.offset}`);
       if (q.vec)
         p.push(`vec=${encodeURIComponent(q.vec)}`);
       if (q.count)
-        p.push(`count=${q.count}`);
+        p.push(`count=${enc(q.count)}`);
       return p.join("&");
     };
-    const run = () => method && body !== undefined ? req(`rest/v1/${table}?${qs()}`, { method, body: JSON.stringify(body) }) : req(`rest/v1/${table}?${qs()}`);
+    const run = () => method && body !== undefined ? req(`rest/v1/${enc(table)}?${qs()}`, { method, body: JSON.stringify(body) }) : req(`rest/v1/${enc(table)}?${qs()}`);
     const resolve = async () => {
       const res = await run();
       if (res.error)
@@ -1031,23 +1283,23 @@ var BB = (url, key) => {
     };
     const b = {
       select: (cols = "*") => (q.select = cols, b),
-      eq: (col, val) => (q.filters.push(`eq.${col}=${val}`), b),
-      neq: (col, val) => (q.filters.push(`neq.${col}=${val}`), b),
-      gt: (col, val) => (q.filters.push(`gt.${col}=${val}`), b),
-      gte: (col, val) => (q.filters.push(`gte.${col}=${val}`), b),
-      lt: (col, val) => (q.filters.push(`lt.${col}=${val}`), b),
-      lte: (col, val) => (q.filters.push(`lte.${col}=${val}`), b),
-      like: (col, val) => (q.filters.push(`like.${col}=${val}`), b),
-      ilike: (col, val) => (q.filters.push(`ilike.${col}=${val}`), b),
-      is: (col, val) => (q.filters.push(`is.${col}=${val}`), b),
-      in: (col, vals) => (q.filters.push(`in.${col}=${vals.join(",")}`), b),
-      not: (col, op, val) => (q.filters.push(`not.${col}.${op}=${val}`), b),
-      or: (clause) => (q.filters.push(`or=${clause}`), b),
-      filter: (col, op, val) => (q.filters.push(`${op}.${col}=${val}`), b),
+      eq: (col, val) => (q.filters.push(`eq.${col}=${enc(val)}`), b),
+      neq: (col, val) => (q.filters.push(`neq.${col}=${enc(val)}`), b),
+      gt: (col, val) => (q.filters.push(`gt.${col}=${enc(val)}`), b),
+      gte: (col, val) => (q.filters.push(`gte.${col}=${enc(val)}`), b),
+      lt: (col, val) => (q.filters.push(`lt.${col}=${enc(val)}`), b),
+      lte: (col, val) => (q.filters.push(`lte.${col}=${enc(val)}`), b),
+      like: (col, val) => (q.filters.push(`like.${col}=${enc(val)}`), b),
+      ilike: (col, val) => (q.filters.push(`ilike.${col}=${enc(val)}`), b),
+      is: (col, val) => (q.filters.push(`is.${col}=${enc(val)}`), b),
+      in: (col, vals) => (q.filters.push(`in.${col}=${vals.map(enc).join(",")}`), b),
+      not: (col, op, val) => (q.filters.push(`not.${col}.${op}=${enc(val)}`), b),
+      or: (clause) => (q.filters.push(`or=${enc(clause)}`), b),
+      filter: (col, op, val) => (q.filters.push(`${op}.${col}=${enc(val)}`), b),
       order: (col, { ascending = true } = {}) => (q.order = `${col}.${ascending ? "asc" : "desc"}`, b),
       limit: (n) => (q.limit = n, b),
       offset: (n) => (q.offset = n, b),
-      range: (from2, to) => (q.offset = from2, q.limit = to - from2 + 1, b),
+      range: (from, to) => (q.offset = from, q.limit = to - from + 1, b),
       count: (type = "exact") => (q.count = type, b),
       single: () => (_single = true, b),
       maybeSingle: () => (_maybeSingle = true, b),
@@ -1059,18 +1311,23 @@ var BB = (url, key) => {
   const wrap = (p) => p.then((r) => r?.error !== undefined ? r : { data: r, error: null });
   const from = (table) => ({
     select: (cols = "*") => Q(table).select(cols),
-    insert: (data) => wrap(req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
+    insert: (data) => wrap(req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
     upsert: (data) => {
       const rows = Array.isArray(data) ? data : [data];
       const withIds = rows.map((r) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
       const doRow = async (r) => {
-        const existing = await req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`);
+        const existing = await req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`);
+        if (existing?.error)
+          return existing;
         if (existing?.data?.length) {
-          return req(`rest/v1/${table}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
+          return req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
         }
-        return req(`rest/v1/${table}`, { method: "POST", body: JSON.stringify([r]) });
+        return req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify([r]) });
       };
-      return wrap(Promise.all(withIds.map(doRow)).then((results) => ({ data: results.flatMap((r) => r?.data ?? []), error: null })));
+      return wrap(Promise.all(withIds.map(doRow)).then((results) => {
+        const firstError = results.find((r) => r?.error)?.error ?? null;
+        return { data: results.flatMap((r) => r?.data ?? []), error: firstError };
+      }));
     },
     update: (data) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null)
@@ -1130,7 +1387,8 @@ var BB = (url, key) => {
         return ch;
       },
       subscribe: (statusCb) => {
-        ws = new globalThis.WebSocket(wsUrl);
+        const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+        ws = new globalThis.WebSocket(url);
         ws.onopen = () => {
           const tables = [...new Set(handlers.map((h) => h.table))];
           for (const t of tables)
@@ -1167,10 +1425,10 @@ var BB = (url, key) => {
 var sdk_default = BB;
 
 // src/cli.ts
-var URL2 = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
+var BASE_URL = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
 var KEY = process.env.BUSYBASE_KEY || "local";
 var [cmd, ...args] = process.argv.slice(2);
-var db2 = sdk_default(URL2, KEY);
+var db2 = sdk_default(BASE_URL, KEY);
 var print = (x) => console.log(JSON.stringify(x, null, 2));
 var die = (msg) => {
   console.error("Error:", msg);
@@ -1178,13 +1436,22 @@ var die = (msg) => {
 };
 var parseFilter = (q, filters) => {
   for (const f of filters) {
-    const [col, val] = f.split("=");
-    q.eq(col, val);
+    const eq = f.indexOf("=");
+    if (eq < 1)
+      die(`Invalid filter "${f}" (expected col=value)`);
+    q.eq(f.slice(0, eq), f.slice(eq + 1));
   }
   return q;
 };
+var parseJsonArg = (s, label) => {
+  try {
+    return JSON.parse(s);
+  } catch (e) {
+    die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+};
 if (cmd === "serve") {
-  await init_server().then(() => exports_server);
+  await init_server().then(() => ({}));
 } else if (cmd === "signup") {
   const [email, password] = args;
   if (!email || !password)
@@ -1204,7 +1471,7 @@ if (cmd === "serve") {
   const [table, jsonStr] = args;
   if (!table || !jsonStr)
     die("Usage: busybase insert <table> <json>");
-  const data = JSON.parse(jsonStr);
+  const data = parseJsonArg(jsonStr, "insert body");
   const r = await db2.from(table).insert(data);
   print(r);
 } else if (cmd === "query") {
@@ -1219,7 +1486,7 @@ if (cmd === "serve") {
   const [table, jsonStr, ...filters] = args;
   if (!table || !jsonStr)
     die("Usage: busybase update <table> <json> [col=val ...]");
-  const data = JSON.parse(jsonStr);
+  const data = parseJsonArg(jsonStr, "update body");
   let q = db2.from(table).update(data);
   q = parseFilter(q, filters);
   const r = await q;
@@ -1236,21 +1503,18 @@ if (cmd === "serve") {
   const [table, jsonStr, limitStr] = args;
   if (!table || !jsonStr)
     die("Usage: busybase vec <table> <embedding-json> [limit]");
-  const embedding = (() => {
-    try {
-      return JSON.parse(jsonStr);
-    } catch {
-      return null;
-    }
-  })();
-  if (!Array.isArray(embedding))
-    die("Embedding must be a JSON array, e.g. '[1,0,0,0]'");
-  const r = await db2.from(table).select("*").vec(embedding, limitStr ? parseInt(limitStr) : 10);
+  const embedding = parseJsonArg(jsonStr, "embedding");
+  if (!Array.isArray(embedding) || !embedding.every((n) => typeof n === "number"))
+    die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
+  const vecLimit = limitStr === undefined ? 10 : parseInt(limitStr, 10);
+  if (!Number.isFinite(vecLimit) || vecLimit < 0)
+    die(`Invalid limit: ${limitStr}`);
+  const r = await db2.from(table).select("*").vec(embedding, vecLimit);
   print(r);
 } else if (cmd === "test") {
   let pass = 0, fail = 0;
-  const check = (name, ok2, got) => {
-    if (ok2) {
+  const check = (name, ok, got) => {
+    if (ok) {
       console.log(`  \u2713 ${name}`);
       pass++;
     } else {
@@ -1259,7 +1523,7 @@ if (cmd === "serve") {
     }
   };
   console.log(`
-Testing against ${URL2}
+Testing against ${BASE_URL}
 `);
   console.log("[auth.keypair \u2014 anonymous sign-in]");
   const kp1 = await db2.auth.keypair.signIn();
@@ -1271,17 +1535,17 @@ Testing against ${URL2}
   console.log(`
 [auth.keypair \u2014 same key = same user]`);
   const exported = db2.auth.keypair.export();
-  const db22 = sdk_default(URL2, "local");
+  const db22 = sdk_default(BASE_URL, "local");
   const kp2 = await db22.auth.keypair.restore(exported.privkey, exported.pubkey);
   check("restore returns same user.id", kp2.data?.user?.id === kp1.data?.user?.id, { kp1: kp1.data?.user?.id, kp2: kp2.data?.user?.id });
   console.log(`
 [auth.keypair \u2014 new keypair = new user]`);
-  const db3 = sdk_default(URL2, "local");
+  const db3 = sdk_default(BASE_URL, "local");
   const kp3 = await db3.auth.keypair.signIn();
   check("different keypair = different user", kp3.data?.user?.id !== kp1.data?.user?.id, { id1: kp1.data?.user?.id, id3: kp3.data?.user?.id });
   console.log(`
 [keypair user \u2014 progressively add email]`);
-  const dbKp = sdk_default(URL2, "local");
+  const dbKp = sdk_default(BASE_URL, "local");
   await dbKp.auth.keypair.restore(exported.privkey, exported.pubkey);
   const upgr = await dbKp.auth.updateUser({ email: `keypair_${Date.now()}@test.com`, data: { name: "Anon" } });
   check("updateUser on keypair account works", !!upgr.data?.user?.email, upgr.data);
@@ -1420,7 +1684,7 @@ Testing against ${URL2}
   check("2 rows remain after delete", afterDel.data?.length === 2, afterDel.data);
   console.log(`
 [Prefer: return=minimal]`);
-  const minRes = await globalThis.fetch(`${URL2}/rest/v1/${tbl}`, {
+  const minRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
     body: JSON.stringify({ name: "Dave", score: "5" })
@@ -1428,7 +1692,7 @@ Testing against ${URL2}
   check("POST return=minimal \u2192 204", minRes.status === 204, minRes.status);
   console.log(`
 [Content-Range header]`);
-  const crRes = await globalThis.fetch(`${URL2}/rest/v1/${tbl}?count=exact`);
+  const crRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}?count=exact`);
   check("Content-Range header present", crRes.headers.has("content-range"), crRes.headers.get("content-range"));
   console.log(`
 [auth.signOut]`);
@@ -1444,7 +1708,7 @@ Testing against ${URL2}
   const rtTbl = `rt_${Date.now()}`;
   console.log(`
 [realtime \u2014 table: ${rtTbl}]`);
-  const wsUrl = URL2.replace(/^http/, "ws") + "/realtime/v1/websocket";
+  const wsUrl = BASE_URL.replace(/^http/, "ws") + "/realtime/v1/websocket";
   const wsWait = (ws, eventName) => new Promise((res, rej) => {
     const t = setTimeout(() => rej(new Error(`timeout waiting for ${eventName}`)), 3000);
     ws[`on${eventName}`] = (e) => {
@@ -1543,7 +1807,7 @@ ${"=".repeat(40)}`);
   console.log(`${pass} passed, ${fail} failed`);
   if (fail > 0)
     process.exit(1);
-} else {
+} else if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
   console.log(`BusyBase CLI
 
 Commands:
@@ -1564,4 +1828,7 @@ Environment:
   BUSYBASE_DIR   Data dir for 'serve' (default: busybase_data)
   BUSYBASE_PORT  Port for 'serve' (default: 54321)
 `);
+} else {
+  console.error(`Unknown command: ${cmd}`);
+  process.exit(1);
 }

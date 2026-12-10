@@ -22,7 +22,8 @@ var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
 if (hooksFile) {
   try {
-    userHooks = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+    const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
+    userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
     console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
@@ -41,7 +42,7 @@ var fireHookOn = async (h, name, ...args) => {
       return r.error;
   } catch (e) {
     console.error(`[BusyBase] Hook "${String(name)}" threw:`, e);
-    return "Internal error";
+    return e instanceof Error && e.message ? e.message : "Internal error";
   }
   return null;
 };
@@ -74,6 +75,7 @@ var broadcastChange = (table, eventType, newRow, oldRow) => {
       ws.send(msg);
     } catch (e) {
       console.error(`[BusyBase] Realtime send failed for table "${table}":`, e);
+      unsub(ws, table);
     }
   }
 };
@@ -85,7 +87,7 @@ var wsHandlers = {
     (async () => {
       try {
         const msg = JSON.parse(typeof raw === "string" ? raw : raw.toString());
-        if (msg.type === "subscribe" && msg.table) {
+        if (msg.type === "subscribe" && typeof msg.table === "string" && msg.table) {
           if (!validId(msg.table))
             return;
           if (hooks.canAccess) {
@@ -94,7 +96,7 @@ var wsHandlers = {
               return;
           }
           sub(ws, msg.table);
-        } else if (msg.type === "unsubscribe" && msg.table)
+        } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table)
           unsub(ws, msg.table);
       } catch {}
     })();
