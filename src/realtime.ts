@@ -1,8 +1,8 @@
 import type { ServerWebSocket } from "bun";
 import { validId, db as defaultDb, getUserFromRequestIn } from "./db.ts";
-import { fireHook, hooks } from "./hooks.ts";
+import { fireHook, hooks, type HookUser } from "./hooks.ts";
 
-type WSUser = { id: string; email: string | null; role: string } | null;
+type WSUser = HookUser | null;
 type WSData = { tables: Set<string>; user?: WSUser; token?: string | null };
 
 const registry = new Map<string, Set<ServerWebSocket<WSData>>>();

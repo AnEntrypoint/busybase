@@ -89,7 +89,7 @@ Panels may return a cleanup function from `render(container)`; the shell calls i
 `src/gui.html`, served at `/` and `/gui` (server.ts `staticRoutes`), is a separate single-page admin app from Studio — a webjsx SPA styled with `anentrypoint-design` (loaded from jsdelivr CDN as a single ESM bundle: `dist/247420.js` for components/webjsx/mount, `dist/247420.css` for styles). Same CDN-availability caveat as Studio's own external dependencies: it will not load without internet access to jsdelivr.
 
 Four tabs, driven by one module-level `S` state object and a `render()` function returned by `anentrypoint-design`'s `mount(rootEl, viewFn)`:
-- **Data** — table list (persisted in `localStorage`), row browser with inline dblclick-to-edit cells, add/delete row, add/remove table
+- **Data** — table list (server-backed via `/studio/api/tables`, display order persisted in `localStorage`), row browser with inline dblclick-to-edit cells, add/delete row, add/remove table
 - **Auth** — keypair (anonymous Ed25519) sign-in/restore/export, email/password sign-up/sign-in
 - **API Explorer** — canned REST/auth request examples, editable request textarea, Run button showing raw JSON response
 - **Logs** — rolling log of every `api()` call made by the GUI itself (method, path, response), newest first

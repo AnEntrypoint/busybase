@@ -1,7 +1,4 @@
-/**
- * Server routing and static file serving tests.
- * Starts server on port 54505, runs tests, reports results.
- */
+ 
 
 const PORT = 54505;
 const BASE = `http://localhost:${PORT}`;
@@ -34,7 +31,7 @@ async function startServer() {
 async function run() {
   const serverProc = await startServer();
   console.log("Server ready. Running tests...\n");
-  // 1. OPTIONS request → 204 with CORS headers
+   
   {
     const res = await fetch(`${BASE}/rest/v1/anything`, { method: "OPTIONS" });
     assert(res.status === 204, "OPTIONS → 204");
@@ -49,7 +46,7 @@ async function run() {
     );
   }
 
-  // 2. GET /studio → returns HTML
+   
   {
     const res = await fetch(`${BASE}/studio`);
     assert(res.status === 200, "GET /studio → 200");
@@ -61,7 +58,7 @@ async function run() {
     assert(body.includes("<"), "GET /studio body contains HTML");
   }
 
-  // 3. GET /studio/ → returns HTML
+   
   {
     const res = await fetch(`${BASE}/studio/`);
     assert(res.status === 200, "GET /studio/ → 200");
@@ -72,7 +69,7 @@ async function run() {
     await res.text();
   }
 
-  // 4. GET /studio/config → returns JSON with expected keys, no secrets
+   
   {
     const res = await fetch(`${BASE}/studio/config`);
     assert(res.status === 200, "GET /studio/config → 200");
@@ -86,7 +83,7 @@ async function run() {
     assert(json.error === null, "config error is null");
   }
 
-  // 5. GET /studio/api/tables → {data: string[], error: null}
+   
   {
     const res = await fetch(`${BASE}/studio/api/tables`);
     assert(res.status === 200, "GET /studio/api/tables → 200");
@@ -95,7 +92,7 @@ async function run() {
     assert(json.error === null, "tables error is null");
   }
 
-  // 6. GET /studio/api/users → {data: [...], error: null}
+   
   {
     const res = await fetch(`${BASE}/studio/api/users`);
     assert(res.status === 200, "GET /studio/api/users → 200");
@@ -104,7 +101,7 @@ async function run() {
     assert(json.error === null, "users error is null");
   }
 
-  // 7. GET /studio/tables.js → returns JavaScript content-type
+   
   {
     const res = await fetch(`${BASE}/studio/tables.js`);
     assert(res.status === 200, "GET /studio/tables.js → 200");
@@ -115,28 +112,28 @@ async function run() {
     await res.text();
   }
 
-  // 8. GET /studio/../../../etc/passwd → blocked (path traversal)
+   
   {
     const res = await fetch(`${BASE}/studio/..%2F..%2F..%2Fetc%2Fpasswd`);
     assert(res.status === 404, "Path traversal via encoded dots → 404", `got ${res.status}`);
     await res.text();
   }
 
-  // 9. GET /studio/nonexistent.js → 404
+   
   {
     const res = await fetch(`${BASE}/studio/nonexistent.js`);
     assert(res.status === 404, "GET /studio/nonexistent.js → 404");
     await res.text();
   }
 
-  // 10. GET /unknown-route → 404
+   
   {
     const res = await fetch(`${BASE}/unknown-route`);
     assert(res.status === 404, "GET /unknown-route → 404");
     await res.text();
   }
 
-  // 11. GET / → serves gui.html or 404 if missing
+   
   {
     const res = await fetch(`${BASE}/`);
     assert(
@@ -153,7 +150,7 @@ async function run() {
     await res.text();
   }
 
-  // 12. CORS headers present on various responses
+   
   {
     const endpoints = ["/studio/config", "/studio/api/tables", "/rest/v1/_users"];
     for (const ep of endpoints) {
@@ -166,7 +163,7 @@ async function run() {
     }
   }
 
-  // 13. WebSocket upgrade on /realtime/v1/websocket succeeds
+   
   {
     try {
       const ws = new WebSocket(`ws://localhost:54505/realtime/v1/websocket`);
@@ -182,7 +179,7 @@ async function run() {
     }
   }
 
-  // 14. WebSocket upgrade on /rest/v1/anything fails (no upgrade)
+   
   {
     try {
       const ws = new WebSocket(`ws://localhost:54505/rest/v1/anything`);
@@ -199,7 +196,7 @@ async function run() {
     }
   }
 
-  // 15. POST /auth/v1/nonexistent-action → 404
+   
   {
     const res = await fetch(`${BASE}/auth/v1/nonexistent-action`, {
       method: "POST",
@@ -211,7 +208,7 @@ async function run() {
     assert(json.error != null, "auth nonexistent-action returns error object");
   }
 
-  // Summary
+   
   serverProc.kill();
   await serverProc.exited;
   console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed`);

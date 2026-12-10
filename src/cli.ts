@@ -9,6 +9,7 @@ const [cmd, ...args] = process.argv.slice(2);
 const db = BB(BASE_URL, KEY);
 
 const print = (x: any) => console.log(JSON.stringify(x, null, 2));
+const done = (r: any): void => { console.log(JSON.stringify(r, null, 2)); if (r?.error) process.exit(1); };
 const die = (msg: string): never => { console.error("Error:", msg); process.exit(1); };
 
 const parseFilter = (q: any, filters: string[]) => {
@@ -32,19 +33,19 @@ else if (cmd === "signup") {
   const [email, password] = args;
   if (!email || !password) die("Usage: busybase signup <email> <password>");
   const r = await db.auth.signUp({ email, password });
-  print(r);
+  done(r);
 }
 
 else if (cmd === "signin") {
   const [email, password] = args;
   if (!email || !password) die("Usage: busybase signin <email> <password>");
   const r = await db.auth.signInWithPassword({ email, password });
-  print(r);
+  done(r);
 }
 
 else if (cmd === "user") {
   const r = await db.auth.getUser();
-  print(r);
+  done(r);
 }
 
 else if (cmd === "insert") {
@@ -52,7 +53,7 @@ else if (cmd === "insert") {
   if (!table || !jsonStr) die("Usage: busybase insert <table> <json>");
   const data = parseJsonArg(jsonStr, "insert body");
   const r = await db.from(table).insert(data);
-  print(r);
+  done(r);
 }
 
 else if (cmd === "query") {
@@ -61,7 +62,7 @@ else if (cmd === "query") {
   let q = db.from(table).select("*");
   q = parseFilter(q, filters);
   const r = await q;
-  print(r);
+  done(r);
 }
 
 else if (cmd === "update") {
@@ -71,7 +72,7 @@ else if (cmd === "update") {
   let q = db.from(table).update(data);
   q = parseFilter(q, filters);
   const r = await q;
-  print(r);
+  done(r);
 }
 
 else if (cmd === "delete") {
@@ -80,7 +81,7 @@ else if (cmd === "delete") {
   let q = db.from(table).delete();
   q = parseFilter(q, filters);
   const r = await q;
-  print(r);
+  done(r);
 }
 
 else if (cmd === "vec") {
@@ -91,7 +92,7 @@ else if (cmd === "vec") {
   const vecLimit = limitStr === undefined ? 10 : parseInt(limitStr, 10);
   if (!Number.isFinite(vecLimit) || vecLimit < 0) die(`Invalid limit: ${limitStr}`);
   const r = await db.from(table).select("*").vec(embedding, vecLimit);
-  print(r);
+  done(r);
 }
 
 else if (cmd === "test") {

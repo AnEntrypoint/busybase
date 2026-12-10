@@ -1,5 +1,5 @@
-// Comprehensive hooks integration tests for BusyBase
-// Uses createEmbedded with hooks passed in config
+ 
+ 
 
 import { createEmbedded } from "../src/embedded.ts";
 
@@ -20,9 +20,9 @@ function assert(condition: boolean, name: string) {
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 
-// ============================================================
-// 1. fireHook abort: beforeInsert returning {error: "blocked"}
-// ============================================================
+ 
+ 
+ 
 async function testFireHookAbort() {
   console.log("\n--- fireHook abort (beforeInsert returns {error}) ---");
   const client = await createEmbedded({
@@ -38,14 +38,14 @@ async function testFireHookAbort() {
   assert(res.error !== null, "insert should fail");
   assert(res.error?.message === "blocked", "error message should be 'blocked'");
 
-  // Verify nothing was written
+   
   const sel = await client.from("items").select();
   assert(sel.data?.length === 0 || sel.data === null, "no rows should exist");
 }
 
-// ============================================================
-// 2. fireHook false: canAccess returning false
-// ============================================================
+ 
+ 
+ 
 async function testFireHookFalse() {
   console.log("\n--- fireHook false (canAccess returns false) ---");
   const client = await createEmbedded({
@@ -62,9 +62,9 @@ async function testFireHookFalse() {
   assert(res.error?.message === "Access denied", "error should be 'Access denied'");
 }
 
-// ============================================================
-// 3. fireHook exception: hook that throws
-// ============================================================
+ 
+ 
+ 
 async function testFireHookException() {
   console.log("\n--- fireHook exception (hook throws) ---");
   const client = await createEmbedded({
@@ -81,16 +81,15 @@ async function testFireHookException() {
   assert(res.error?.message === "hook exploded", "error message should be 'hook exploded'");
 }
 
-// ============================================================
-// 4. fireHook void: hook returning undefined -> proceeds
-// ============================================================
+ 
+ 
+ 
 async function testFireHookVoid() {
   console.log("\n--- fireHook void (hook returns undefined) ---");
   const client = await createEmbedded({
     dir: `/tmp/bb_hooks_test_${uid()}`,
     hooks: {
       beforeInsert: (_table: string, _rows: any[]) => {
-        // returns undefined
       },
     },
   });
@@ -101,9 +100,9 @@ async function testFireHookVoid() {
   assert(res.data?.[0]?.name === "hello", "row has correct name");
 }
 
-// ============================================================
-// 5. pipeHook transform: afterSelect adds computed field
-// ============================================================
+ 
+ 
+ 
 async function testPipeHookTransform() {
   console.log("\n--- pipeHook transform (afterSelect adds field) ---");
   const client = await createEmbedded({
@@ -121,16 +120,15 @@ async function testPipeHookTransform() {
   assert(res.data?.[0]?.computed === "yes", "computed field should be added");
 }
 
-// ============================================================
-// 6. pipeHook passthrough: afterSelect returning undefined
-// ============================================================
+ 
+ 
+ 
 async function testPipeHookPassthrough() {
   console.log("\n--- pipeHook passthrough (afterSelect returns undefined) ---");
   const client = await createEmbedded({
     dir: `/tmp/bb_hooks_test_${uid()}`,
     hooks: {
       afterSelect: (_rows: any[], _table: string) => {
-        // returns undefined
       },
     },
   });
@@ -141,9 +139,9 @@ async function testPipeHookPassthrough() {
   assert(res.data?.[0]?.name === "b", "original data passed through");
 }
 
-// ============================================================
-// 7. beforeInsert: fires before insert, can block
-// ============================================================
+ 
+ 
+ 
 async function testBeforeInsert() {
   console.log("\n--- beforeInsert fires and can block ---");
   let hookCalled = false;
@@ -162,22 +160,22 @@ async function testBeforeInsert() {
     },
   });
 
-  // Allowed insert
+   
   const res1 = await client.from("allowed").insert({ val: "ok" });
   assert(hookCalled, "beforeInsert was called");
   assert(hookTable === "allowed", "hook received correct table name");
   assert(hookRows.length === 1, "hook received rows");
   assert(res1.error === null, "allowed insert succeeds");
 
-  // Blocked insert
+   
   const res2 = await client.from("blocked_table").insert({ val: "nope" });
   assert(res2.error !== null, "blocked insert fails");
   assert(res2.error?.message === "this table is blocked", "correct block message");
 }
 
-// ============================================================
-// 8. afterInsert: fires after insert, can transform
-// ============================================================
+ 
+ 
+ 
 async function testAfterInsert() {
   console.log("\n--- afterInsert fires and can transform ---");
   let hookCalled = false;
@@ -198,9 +196,9 @@ async function testAfterInsert() {
   assert(res.data?.[0]?.tag === "from_things", "afterInsert transform applied");
 }
 
-// ============================================================
-// 9. beforeUpdate: fires before update, can block
-// ============================================================
+ 
+ 
+ 
 async function testBeforeUpdate() {
   console.log("\n--- beforeUpdate fires and can block ---");
   let hookCalled = false;
@@ -218,20 +216,20 @@ async function testBeforeUpdate() {
   const ins = await client.from("tasks").insert({ id: "t1", name: "task1", status: "open" });
   assert(ins.error === null, "setup insert succeeds");
 
-  // Allowed update
+   
   const res1 = await client.from("tasks").update({ status: "closed" }).eq("id", "t1");
   assert(hookCalled, "beforeUpdate was called");
   assert(res1.error === null, "allowed update succeeds");
 
-  // Blocked update
+   
   const res2 = await client.from("tasks").update({ status: "forbidden" }).eq("id", "t1");
   assert(res2.error !== null, "blocked update fails");
   assert(res2.error?.message === "cannot set forbidden status", "correct block message");
 }
 
-// ============================================================
-// 10. afterUpdate: fires after update, can transform
-// ============================================================
+ 
+ 
+ 
 async function testAfterUpdate() {
   console.log("\n--- afterUpdate fires and can transform ---");
   let hookCalled = false;
@@ -253,9 +251,9 @@ async function testAfterUpdate() {
   assert(res.data?.[0]?.updated_flag === "true", "afterUpdate transform applied");
 }
 
-// ============================================================
-// 11. beforeDelete: fires before delete, can block
-// ============================================================
+ 
+ 
+ 
 async function testBeforeDelete() {
   console.log("\n--- beforeDelete fires and can block ---");
   let hookCalled = false;
@@ -273,20 +271,20 @@ async function testBeforeDelete() {
   await client.from("docs").insert({ id: "d1", name: "normal", protected: "false" });
   await client.from("docs").insert({ id: "d2", name: "safe", protected: "true" });
 
-  // Allowed delete
+   
   const res1 = await client.from("docs").delete().eq("id", "d1");
   assert(hookCalled, "beforeDelete was called");
   assert(res1.error === null, "allowed delete succeeds");
 
-  // Blocked delete
+   
   const res2 = await client.from("docs").delete().eq("id", "d2");
   assert(res2.error !== null, "blocked delete fails");
   assert(res2.error?.message === "cannot delete protected rows", "correct block message");
 }
 
-// ============================================================
-// 12. afterDelete: fires after delete
-// ============================================================
+ 
+ 
+ 
 async function testAfterDelete() {
   console.log("\n--- afterDelete fires after delete ---");
   let hookCalled = false;
@@ -313,9 +311,9 @@ async function testAfterDelete() {
   assert(deletedRows[0]?.id === "l1", "afterDelete received correct row data");
 }
 
-// ============================================================
-// 13. beforeSelect: fires before select, can modify params
-// ============================================================
+ 
+ 
+ 
 async function testBeforeSelect() {
   console.log("\n--- beforeSelect fires before select ---");
   let hookCalled = false;
@@ -337,9 +335,9 @@ async function testBeforeSelect() {
   assert(res.data?.length === 1, "rows returned correctly");
 }
 
-// ============================================================
-// 14. afterSelect: fires after select, can modify rows
-// ============================================================
+ 
+ 
+ 
 async function testAfterSelect() {
   console.log("\n--- afterSelect fires and modifies rows ---");
   const client = await createEmbedded({
@@ -357,9 +355,9 @@ async function testAfterSelect() {
   assert(res.data?.[0]?.source === "products", "afterSelect added source field");
 }
 
-// ============================================================
-// 15. canAccess: checked on every operation, can deny
-// ============================================================
+ 
+ 
+ 
 async function testCanAccess() {
   console.log("\n--- canAccess checked on operations ---");
   const accessLog: string[] = [];
@@ -380,20 +378,20 @@ async function testCanAccess() {
   assert(res1.error === null, "public table select succeeds");
   assert(accessLog.includes("GET:public"), "canAccess logged GET:public");
 
-  // Denied with false
+   
   const res2 = await client.from("secret").select();
   assert(res2.error !== null, "secret table denied");
   assert(res2.error?.message === "Access denied", "false returns 'Access denied'");
 
-  // Denied with {error}
+   
   const res3 = await client.from("restricted").select();
   assert(res3.error !== null, "restricted table denied");
   assert(res3.error?.message === "restricted table", "custom error message from canAccess");
 }
 
-// ============================================================
-// 16. onSignup: fires on user creation
-// ============================================================
+ 
+ 
+ 
 async function testOnSignup() {
   console.log("\n--- onSignup fires on user creation ---");
   let signupUser: any = null;
@@ -416,9 +414,9 @@ async function testOnSignup() {
   assert(signupUser?.email === "test@example.com", "onSignup received correct user");
 }
 
-// ============================================================
-// 17. onSignin: fires on sign in
-// ============================================================
+ 
+ 
+ 
 async function testOnSignin() {
   console.log("\n--- onSignin fires on sign in ---");
   let signinUser: any = null;
@@ -446,9 +444,9 @@ async function testOnSignin() {
   assert(signinUser?.email === "signin@example.com", "onSignin received correct user");
 }
 
-// ============================================================
-// 18. Hook ordering: beforeInsert fires before data is written
-// ============================================================
+ 
+ 
+ 
 async function testHookOrdering() {
   console.log("\n--- Hook ordering: beforeInsert before write ---");
   const events: string[] = [];
@@ -472,9 +470,9 @@ async function testHookOrdering() {
   assert(events[1] === "afterInsert", "afterInsert fired second");
 }
 
-// ============================================================
-// 19. canAccess on update and delete operations
-// ============================================================
+ 
+ 
+ 
 async function testCanAccessOnMutations() {
   console.log("\n--- canAccess on update/delete operations ---");
   const methods: string[] = [];
@@ -499,9 +497,9 @@ async function testCanAccessOnMutations() {
   assert(methods.includes("DELETE"), "canAccess called with DELETE for delete");
 }
 
-// ============================================================
-// 20. onSignup returning error blocks signup
-// ============================================================
+ 
+ 
+ 
 async function testOnSignupBlock() {
   console.log("\n--- onSignup returning error blocks signup ---");
   const client = await createEmbedded({
@@ -521,9 +519,9 @@ async function testOnSignupBlock() {
   assert(res.error?.message === "signups disabled", "correct error message");
 }
 
-// ============================================================
-// 21. Multiple hooks working together
-// ============================================================
+ 
+ 
+ 
 async function testMultipleHooks() {
   console.log("\n--- Multiple hooks working together ---");
   const log: string[] = [];
@@ -553,9 +551,9 @@ async function testMultipleHooks() {
   assert(res.data?.[0]?.enriched === "true", "afterSelect transform applied");
 }
 
-// ============================================================
-// 22. No hooks (baseline) — operations work normally
-// ============================================================
+ 
+ 
+ 
 async function testNoHooks() {
   console.log("\n--- No hooks baseline ---");
   const client = await createEmbedded({
@@ -576,9 +574,9 @@ async function testNoHooks() {
   assert(del.error === null, "delete works without hooks");
 }
 
-// ============================================================
-// Run all tests
-// ============================================================
+ 
+ 
+ 
 async function main() {
   console.log("BusyBase Hooks Integration Tests");
   console.log("=================================");

@@ -223,7 +223,7 @@ const BB = (url: string, key: string) => {
 
     updateUser: (attrs: { email?: string; password?: string; data?: any }) =>
       req("auth/v1/update", { method: "PATCH", body: JSON.stringify(attrs) })
-        .then((r: any) => { if (r.data?.user) emit("USER_UPDATED", session); return r; }),
+        .then((r: any) => { if (r.data?.user) { if (session) session = { ...session, user: r.data.user }; emit("USER_UPDATED", session); } return r; }),
 
     setSession: (s: { access_token: string; refresh_token: string }) => {
       setSession_(s);
@@ -246,6 +246,8 @@ const BB = (url: string, key: string) => {
   const channel = (name: string) => {
     const handlers: Array<{ event: string; table: string; cb: (payload: any) => void }> = [];
     let ws: any = null;
+    let manualClose = false;
+    let reconnectTimer: any = null;
     const wsUrl = base.replace(/^http/, "ws") + "/realtime/v1/websocket";
 
     const ch: any = {
@@ -254,6 +256,8 @@ const BB = (url: string, key: string) => {
         return ch;
       },
       subscribe: (statusCb?: (status: string) => void) => {
+        manualClose = false;
+        const connectWs = () => {
         const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
         ws = new (globalThis as any).WebSocket(url);
         ws.onopen = () => {
@@ -270,11 +274,16 @@ const BB = (url: string, key: string) => {
           } catch {}
         };
         ws.onerror = () => statusCb?.("CHANNEL_ERROR");
-        ws.onclose = () => statusCb?.("CLOSED");
+        ws.onclose = () => {
+          statusCb?.("CLOSED");
+          if (!manualClose) { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connectWs, 1000); }
+        };
+        };
+        connectWs();
         channels.set(name, ch);
         return ch;
       },
-      unsubscribe: () => { ws?.close(); channels.delete(name); },
+      unsubscribe: () => { manualClose = true; clearTimeout(reconnectTimer); ws?.close(); channels.delete(name); },
     };
     return ch;
   };

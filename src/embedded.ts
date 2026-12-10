@@ -12,7 +12,7 @@ export interface EmbeddedConfig { dir?: string; hooks?: Hooks; backend?: string;
 export type BackendFactory = (cfg: { url: string; dir: string }) => Client | Promise<Client>;
 const backendFactories = new Map<string, BackendFactory>();
 export const registerBackend = (name: string, factory: BackendFactory): void => { backendFactories.set(name, factory); };
-let plugkitFactory: BackendFactory | null = null;
+let plugkitFactory: Promise<BackendFactory> | null = null;
 const openBackendClient = async (config: EmbeddedConfig & { dir: string }): Promise<Client> => {
   const url = config.url || pathToFileURL(join(config.dir, "db.sqlite")).href;
   const name = config.backend || "libsql";
@@ -248,7 +248,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       const req = authedRequest("PATCH", attrs);
       const res = await authCall("update", req, attrs);
       const json = await unwrap(res!);
-      if (json.data?.user) emitAuth("USER_UPDATED", currentSession);
+      if (json.data?.user) { if (currentSession) currentSession = { ...currentSession, user: json.data.user }; emitAuth("USER_UPDATED", currentSession); }
       return json;
     },
     setSession: (s: any) => { currentToken = s.access_token; currentSession = s; return Promise.resolve({ data: { session: s }, error: null }); },

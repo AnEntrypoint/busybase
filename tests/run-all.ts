@@ -18,6 +18,7 @@ const suites = [
   { name: "Remaining Coverage", file: "tests/remaining-coverage.ts", env: {} },
   { name: "Backend Registry", file: "tests/backend-registry.ts", env: {} },
   { name: "Refresh Token", file: "tests/refresh-token.ts", env: {} },
+  { name: "Reserved Words", file: "tests/reserved-words.ts", env: {} },
 ];
 let totalPass = 0, totalFail = 0;
 const suiteResults: { name: string; pass: boolean; output: string }[] = [];

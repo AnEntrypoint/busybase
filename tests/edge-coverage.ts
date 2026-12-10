@@ -1,13 +1,4 @@
-/**
- * Edge-coverage tests for BusyBase.
- *
- * Covers: malformed JSON bodies, concurrent operations, clean() stripping,
- * ilike filter, gt/gte/lt/lte filters, Content-Range edge cases, custom CORS
- * origin, and build step verification.
- *
- * Main server on port 54511 (BUSYBASE_DIR=/tmp/bb_edge_test).
- * Custom CORS server on port 54512.
- */
+ 
 
 import { Subprocess } from "bun";
 
@@ -76,7 +67,7 @@ async function api(
   return { status: res.status, body: json, headers: res.headers };
 }
 
-// -- server lifecycle --------------------------------------------------------
+ 
 
 async function cleanup(dir: string) {
   const { rmSync } = await import("node:fs");
@@ -120,12 +111,12 @@ function killServer(proc: Subprocess | null) {
   } catch {}
 }
 
-// -- tests -------------------------------------------------------------------
+ 
 
 async function testMalformedJSON() {
   console.log("\n== 1. Malformed JSON body handling ==");
 
-  // POST /rest/v1/test_table with body "not json"
+   
   {
     const r = await rawFetch(`${REST}/malformed_tbl`, "POST", "not json");
     assert(
@@ -135,7 +126,7 @@ async function testMalformedJSON() {
     );
   }
 
-  // POST /auth/v1/signup with body "invalid"
+   
   {
     const r = await rawFetch(`${AUTH}/signup`, "POST", "invalid");
     assert(
@@ -145,16 +136,16 @@ async function testMalformedJSON() {
     );
   }
 
-  // PATCH /rest/v1/test_table with body "broken{"
+   
   {
-    // First create a table and row so PATCH has something to target
+     
     await api("POST", "/malformed_patch_tbl", { name: "x", val: "1" });
     const r = await rawFetch(
       `${REST}/malformed_patch_tbl?eq.name=x`,
       "PATCH",
       "broken{",
     );
-    // Body parses to {} -> no keys to update, should handle gracefully (no crash)
+     
     assert(
       r.status === 200 || r.status === 400 || r.status === 204,
       "1c. PATCH with 'broken{' body -> handles gracefully (no crash)",
@@ -166,7 +157,7 @@ async function testMalformedJSON() {
 async function testConcurrentOperations() {
   console.log("\n== 2. Concurrent operations ==");
 
-  // 10 parallel inserts to same table
+   
   {
     const promises = Array.from({ length: 10 }, (_, i) =>
       api("POST", "/concurrent_tbl", { name: `row_${i}`, idx: String(i) }),
@@ -183,7 +174,7 @@ async function testConcurrentOperations() {
     );
   }
 
-  // 5 parallel updates to same row
+   
   {
     await api("POST", "/conc_upd_tbl", { name: "target", val: "0" });
     const promises = Array.from({ length: 5 }, (_, i) =>
@@ -204,7 +195,7 @@ async function testConcurrentOperations() {
     );
   }
 
-  // Parallel insert + select
+   
   {
     await api("POST", "/conc_mix_tbl", { name: "seed", val: "0" });
     const [insertRes, selectRes] = await Promise.all([
@@ -223,11 +214,11 @@ async function testConcurrentOperations() {
 async function testCleanStripping() {
   console.log("\n== 3. clean() strips sensitive fields ==");
 
-  // Create a user via signup
+   
   const email = `clean_test_${Date.now()}@test.com`;
   await rawFetch(`${AUTH}/signup`, "POST", JSON.stringify({ email, password: "test1234" }));
 
-  // GET /rest/v1/_users should be rejected (validId blocks _users)
+   
   {
     const r = await api("GET", "/_users");
     assert(
@@ -236,7 +227,7 @@ async function testCleanStripping() {
     );
   }
 
-  // GET /studio/api/users should return users with pw and pubkey stripped
+   
   {
     const res = await fetch(`${BASE}/studio/api/users`);
     const json = await res.json();
@@ -271,7 +262,7 @@ async function testIlikeFilter() {
     { name: "Bob", tag: "d" },
   ]);
 
-  // ilike filter should match case-insensitively
+   
   {
     const r = await api("GET", "/ilike_tbl?ilike.name=alice");
     assert(
@@ -281,7 +272,7 @@ async function testIlikeFilter() {
     );
   }
 
-  // ilike with wildcard pattern
+   
   {
     const r = await api("GET", "/ilike_tbl?ilike.name=%25ob");
     assert(
@@ -303,7 +294,7 @@ async function testComparisonFilters() {
     { name: "e", score: "50" },
   ]);
 
-  // gt (greater than)
+   
   {
     const r = await api("GET", "/scores_tbl?gt.score=30");
     assert(
@@ -313,7 +304,7 @@ async function testComparisonFilters() {
     );
   }
 
-  // gte (greater than or equal)
+   
   {
     const r = await api("GET", "/scores_tbl?gte.score=30");
     assert(
@@ -323,7 +314,7 @@ async function testComparisonFilters() {
     );
   }
 
-  // lt (less than)
+   
   {
     const r = await api("GET", "/scores_tbl?lt.score=30");
     assert(
@@ -333,7 +324,7 @@ async function testComparisonFilters() {
     );
   }
 
-  // lte (less than or equal)
+   
   {
     const r = await api("GET", "/scores_tbl?lte.score=30");
     assert(
@@ -343,7 +334,7 @@ async function testComparisonFilters() {
     );
   }
 
-  // Combined: gte + lte (range)
+   
   {
     const r = await api("GET", "/scores_tbl?gte.score=20&lte.score=40");
     assert(
@@ -357,14 +348,14 @@ async function testComparisonFilters() {
 async function testContentRangeEdgeCases() {
   console.log("\n== 6. Content-Range edge cases ==");
 
-  // Empty result set with count=exact
+   
   {
     const r = await api("GET", "/nonexistent_range_tbl?count=exact");
     const cr = r.headers.get("Content-Range");
     assert(cr === "*", "6a. Empty result Content-Range is '*'", `got '${cr}'`);
   }
 
-  // With offset: insert data then query with offset
+   
   {
     await api("POST", "/range_tbl", [
       { name: "a", idx: "1" },
@@ -384,7 +375,7 @@ async function testContentRangeEdgeCases() {
     assert(r.body?.data?.length === 2, "6b2. Returns 2 rows with limit=2");
   }
 
-  // Prefer: count=exact header (not query param)
+   
   {
     const r = await api("GET", "/range_tbl?limit=3", undefined, {
       Prefer: "count=exact",
@@ -398,7 +389,7 @@ async function testContentRangeEdgeCases() {
     assert(r.body?.count === 5, "6c2. count field present in response body", `got ${r.body?.count}`);
   }
 
-  // Without count=exact: Content-Range ends with /*
+   
   {
     const r = await api("GET", "/range_tbl?limit=2");
     const cr = r.headers.get("Content-Range");
@@ -419,7 +410,7 @@ async function testCustomCORS() {
       BUSYBASE_CORS_ORIGIN: "http://example.com",
     });
 
-    // Check CORS header on various endpoints
+     
     {
       const res = await fetch(`http://localhost:${PORT_CORS}/studio/config`);
       const origin = res.headers.get("Access-Control-Allow-Origin");
@@ -453,7 +444,7 @@ async function testCustomCORS() {
       await res.text();
     }
 
-    // OPTIONS should also have the custom origin
+     
     {
       const res = await fetch(`http://localhost:${PORT_CORS}/rest/v1/x`, {
         method: "OPTIONS",
@@ -501,13 +492,13 @@ async function testBuildStep() {
   );
   await proc.exited;
 
-  // Verify the output file exists
+   
   {
     const exists = existsSync(outFile);
     assert(exists, "8a. Build output file exists at /tmp/bb_build_test/server.js");
   }
 
-  // Verify it is non-empty and valid JS
+   
   if (existsSync(outFile)) {
     const stat = statSync(outFile);
     assert(stat.size > 0, "8b. Build output is non-empty", `size=${stat.size}`);
@@ -522,13 +513,13 @@ async function testBuildStep() {
     assert(looksLikeJS, "8c. Build output looks like valid JavaScript");
   }
 
-  // Clean up build artifacts
+   
   try {
     rmSync(outDir, { recursive: true, force: true });
   } catch {}
 }
 
-// -- main --------------------------------------------------------------------
+ 
 
 async function main() {
   let mainServer: Subprocess | null = null;

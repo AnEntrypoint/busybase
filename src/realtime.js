@@ -12,6 +12,7 @@ var assertIdent = (s, label) => {
   if (!validIdent(s))
     throw new TypeError(`Invalid ${label}: ${s}`);
 };
+var qid = (s) => `"${s}"`;
 var openClient = (dir) => {
   mkdirSync(dir, { recursive: true });
   return createClient({ url: pathToFileURL(join(dir, "db.sqlite")).href });
@@ -26,7 +27,7 @@ var selectRowsIn = async (client, table, whereSql, args) => {
   assertIdent(table, "table name");
   if (!await tableExistsIn(client, table))
     return [];
-  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args });
+  const r = await client.execute({ sql: `SELECT * FROM ${qid(table)} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args });
   return r.rows.map((row) => ({ ...row }));
 };
 var parseJsonObj = (s) => {

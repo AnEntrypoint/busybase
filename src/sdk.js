@@ -247,8 +247,11 @@ var BB = (url, key) => {
       });
     },
     updateUser: (attrs) => req("auth/v1/update", { method: "PATCH", body: JSON.stringify(attrs) }).then((r) => {
-      if (r.data?.user)
+      if (r.data?.user) {
+        if (session)
+          session = { ...session, user: r.data.user };
         emit("USER_UPDATED", session);
+      }
       return r;
     }),
     setSession: (s) => {
@@ -271,6 +274,8 @@ var BB = (url, key) => {
   const channel = (name) => {
     const handlers = [];
     let ws = null;
+    let manualClose = false;
+    let reconnectTimer = null;
     const wsUrl = base.replace(/^http/, "ws") + "/realtime/v1/websocket";
     const ch = {
       on: (type, opts, cb) => {
@@ -278,29 +283,41 @@ var BB = (url, key) => {
         return ch;
       },
       subscribe: (statusCb) => {
-        const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
-        ws = new globalThis.WebSocket(url);
-        ws.onopen = () => {
-          const tables = [...new Set(handlers.map((h) => h.table))];
-          for (const t of tables)
-            ws.send(JSON.stringify({ type: "subscribe", table: t }));
-          statusCb?.("SUBSCRIBED");
-        };
-        ws.onmessage = (e) => {
-          try {
-            const msg = JSON.parse(typeof e.data === "string" ? e.data : e.data.toString());
-            for (const h of handlers) {
-              if (h.table === msg.table && (h.event === "*" || h.event === msg.eventType))
-                h.cb(msg);
+        manualClose = false;
+        const connectWs = () => {
+          const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+          ws = new globalThis.WebSocket(url);
+          ws.onopen = () => {
+            const tables = [...new Set(handlers.map((h) => h.table))];
+            for (const t of tables)
+              ws.send(JSON.stringify({ type: "subscribe", table: t }));
+            statusCb?.("SUBSCRIBED");
+          };
+          ws.onmessage = (e) => {
+            try {
+              const msg = JSON.parse(typeof e.data === "string" ? e.data : e.data.toString());
+              for (const h of handlers) {
+                if (h.table === msg.table && (h.event === "*" || h.event === msg.eventType))
+                  h.cb(msg);
+              }
+            } catch {}
+          };
+          ws.onerror = () => statusCb?.("CHANNEL_ERROR");
+          ws.onclose = () => {
+            statusCb?.("CLOSED");
+            if (!manualClose) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(connectWs, 1000);
             }
-          } catch {}
+          };
         };
-        ws.onerror = () => statusCb?.("CHANNEL_ERROR");
-        ws.onclose = () => statusCb?.("CLOSED");
+        connectWs();
         channels.set(name, ch);
         return ch;
       },
       unsubscribe: () => {
+        manualClose = true;
+        clearTimeout(reconnectTimer);
         ws?.close();
         channels.delete(name);
       }

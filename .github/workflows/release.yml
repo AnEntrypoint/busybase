@@ -27,6 +27,7 @@ jobs:
           kill %1 2>/dev/null || true
 
       - run: bun run test:all
+      - run: bun run typecheck
 
   build:
     needs: test

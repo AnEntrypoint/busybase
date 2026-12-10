@@ -28,6 +28,7 @@ jobs:
           kill %1 2>/dev/null || true
 
       - run: bun run test:all
+      - run: bun run typecheck
       - run: bun run build
 
       - uses: actions/setup-node@v5

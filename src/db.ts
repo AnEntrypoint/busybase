@@ -26,6 +26,8 @@ export const assertIdent = (s: string, label: string): void => {
   if (!validIdent(s)) throw new TypeError(`Invalid ${label}: ${s}`);
 };
 
+const qid = (s: string): string => `"${s}"`;
+
 export const openClient = (dir: string): Client => {
   mkdirSync(dir, { recursive: true });
   return createClient({ url: pathToFileURL(join(dir, "db.sqlite")).href });
@@ -52,21 +54,21 @@ export const openTblIn = async (client: Client, name: string): Promise<string | 
 export const mkTblIn = async (client: Client, name: string, row: Record<string, any>): Promise<string> => {
   assertIdent(name, "table name");
   for (const k of Object.keys(row)) assertIdent(k, "column name");
-  const cols = Object.keys(row).map(k => `${k} TEXT`).join(", ");
-  await client.execute(`CREATE TABLE IF NOT EXISTS ${name} (${cols})`);
+  const cols = Object.keys(row).map(k => `${qid(k)} TEXT`).join(", ");
+  await client.execute(`CREATE TABLE IF NOT EXISTS ${qid(name)} (${cols})`);
   return name;
 };
 
 export const getTableColumnsIn = async (client: Client, name: string): Promise<Set<string>> => {
   assertIdent(name, "table name");
-  const info = await client.execute(`PRAGMA table_info(${name})`);
+  const info = await client.execute(`PRAGMA table_info('${name}')`);
   return new Set(info.rows.map((r: any) => r.name as string));
 };
 
 export const ensureColsIn = async (client: Client, name: string, row: Record<string, any>): Promise<void> => {
   const existing = await getTableColumnsIn(client, name);
   for (const k of Object.keys(row)) {
-    if (!existing.has(k)) await client.execute(`ALTER TABLE ${name} ADD COLUMN ${k} TEXT`).catch(() => {});
+    if (!existing.has(k)) await client.execute(`ALTER TABLE ${qid(name)} ADD COLUMN ${qid(k)} TEXT`).catch(() => {});
   }
 };
 
@@ -81,7 +83,7 @@ export const ensureTableIn = async (client: Client, name: string, row: Record<st
     else await ensureColsIn(client, name, row);
     const cols = await getTableColumnsIn(client, name).catch(() => new Set<string>());
     if (cols.has("id")) {
-      await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_${name}_id ON ${name} (id)`).catch(() => {});
+      await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS ${qid(`uq_${name}_id`)} ON ${qid(name)} (${qid("id")})`).catch(() => {});
     }
   });
   locks.set(name, next.catch(() => {}));
@@ -97,20 +99,20 @@ export const dbInsertIn = async (client: Client, name: string, row: Record<strin
   for (const k of keys) assertIdent(k, "column name");
   const ph = keys.map(() => "?").join(", ");
   const vals = keys.map(k => toCell(row[k]));
-  await exec.execute({ sql: `INSERT INTO ${name} (${keys.join(", ")}) VALUES (${ph})`, args: vals });
+  await exec.execute({ sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph})`, args: vals });
 };
 
 export const MAX_ROWS_FETCHED = 50_000;
 
 export const getRowsIn = async (client: Client, name: string, where: string): Promise<any[]> => {
   if (!(await tableExistsIn(client, name))) return [];
-  const r = await client.execute(`SELECT * FROM ${name} WHERE ${where} LIMIT ${MAX_ROWS_FETCHED}`);
+  const r = await client.execute(`SELECT * FROM ${qid(name)} WHERE ${where} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row: any) => ({ ...row }));
 };
 
 export const getAllRowsIn = async (client: Client, name: string): Promise<any[]> => {
   if (!(await tableExistsIn(client, name))) return [];
-  const r = await client.execute(`SELECT * FROM ${name} LIMIT ${MAX_ROWS_FETCHED}`);
+  const r = await client.execute(`SELECT * FROM ${qid(name)} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row: any) => ({ ...row }));
 };
 
@@ -119,9 +121,9 @@ export const dbUpdateIn = async (client: Client, name: string, data: Record<stri
   const keys = Object.keys(data).filter(k => k !== "id");
   for (const k of keys) assertIdent(k, "column name");
   if (!keys.length) return;
-  const sets = keys.map(k => `${k}=?`).join(", ");
+  const sets = keys.map(k => `${qid(k)}=?`).join(", ");
   const vals = keys.map(k => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${where}`, args: vals });
+  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${where}`, args: vals });
 };
 
 export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, data: Record<string, any>): Promise<void> => {
@@ -129,15 +131,15 @@ export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, 
   const keys = Object.keys(data).filter(k => k !== "id");
   for (const k of keys) assertIdent(k, "column name");
   if (!keys.length) return;
-  const sets = keys.map(k => `${k}=?`).join(", ");
+  const sets = keys.map(k => `${qid(k)}=?`).join(", ");
   const vals = keys.map(k => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE id=?`, args: [...vals, String(id)] });
+  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
 };
 
 export const selectRowsIn = async (client: Client, table: string, whereSql: string, args: unknown[]): Promise<any[]> => {
   assertIdent(table, "table name");
   if (!(await tableExistsIn(client, table))) return [];
-  const r = await client.execute({ sql: `SELECT * FROM ${table} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args: args as any[] });
+  const r = await client.execute({ sql: `SELECT * FROM ${qid(table)} WHERE ${whereSql} LIMIT ${MAX_ROWS_FETCHED}`, args: args as any[] });
   return r.rows.map((row: any) => ({ ...row }));
 };
 
@@ -146,19 +148,19 @@ export const dbUpdateArgsIn = async (client: Client, name: string, data: Record<
   const keys = Object.keys(data).filter(k => k !== "id");
   for (const k of keys) assertIdent(k, "column name");
   if (!keys.length) return;
-  const sets = keys.map(k => `${k}=?`).join(", ");
+  const sets = keys.map(k => `${qid(k)}=?`).join(", ");
   const vals = keys.map(k => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${name} SET ${sets} WHERE ${whereSql}`, args: [...vals, ...args] as any[] });
+  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${whereSql}`, args: [...vals, ...args] as any[] });
 };
 
 export const dbDeleteArgsIn = async (client: Client, name: string, whereSql: string, args: unknown[]): Promise<void> => {
   assertIdent(name, "table name");
-  await client.execute({ sql: `DELETE FROM ${name} WHERE ${whereSql}`, args: args as any[] });
+  await client.execute({ sql: `DELETE FROM ${qid(name)} WHERE ${whereSql}`, args: args as any[] });
 };
 
 export const dbDeleteIn = async (client: Client, name: string, where: string): Promise<void> => {
   assertIdent(name, "table name");
-  await client.execute(`DELETE FROM ${name} WHERE ${where}`);
+  await client.execute(`DELETE FROM ${qid(name)} WHERE ${where}`);
 };
 
 export const tableNamesIn = async (client: Client): Promise<string[]> => {
@@ -311,10 +313,10 @@ export const sweepExpiredIn = async (client: Client) => {
 const cmpExprArgs = (col: string, s: string, v: string, args: unknown[]): string => {
   if ((s === ">" || s === ">=" || s === "<" || s === "<=") && v !== "" && Number.isFinite(Number(v))) {
     args.push(Number(v));
-    return `CAST(${col} AS REAL) ${s} ?`;
+    return `CAST(${qid(col)} AS REAL) ${s} ?`;
   }
   args.push(v);
-  return `${col} ${s} ?`;
+  return `${qid(col)} ${s} ?`;
 };
 
 export interface FilterArgs { sql: string; args: unknown[]; }
@@ -331,7 +333,7 @@ export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
       if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
       const vals = val.split(",");
       for (const v of vals) args.push(v);
-      parts.push(`${col} IN (${vals.map(() => "?").join(",")})`); continue;
+      parts.push(`${qid(col)} IN (${vals.map(() => "?").join(",")})`); continue;
     }
     if (k === "or") {
       const clauses = decodeURIComponent(val).split(",");
@@ -358,12 +360,12 @@ export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
     if (!op) throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
     if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
-    if (op === "like") { args.push(val); parts.push(`${col} LIKE ?`); }
-    else if (op === "ilike") { args.push(val); parts.push(`LOWER(${col}) LIKE LOWER(?)`); }
+    if (op === "like") { args.push(val); parts.push(`${qid(col)} LIKE ?`); }
+    else if (op === "ilike") { args.push(val); parts.push(`LOWER(${qid(col)}) LIKE LOWER(?)`); }
     else if (op === "is") {
       const upper = val.trim().toUpperCase();
       if (!["NULL", "TRUE", "FALSE"].includes(upper)) throw new Error(`Invalid is filter value: ${val}`);
-      parts.push(`${col} IS ${upper}`);
+      parts.push(`${qid(col)} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
       parts.push(cmpExprArgs(col, s, val, args));

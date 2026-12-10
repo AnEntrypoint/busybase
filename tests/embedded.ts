@@ -11,10 +11,10 @@ const assert = (cond: boolean, msg: string) => {
 
 const section = (name: string) => console.log(`\n=== ${name} ===`);
 
-// Main test suite (no hooks)
+ 
 const bb = await createEmbedded({ dir: DIR });
 
-// ──────────────────────────────────────────
+ 
 section("Table auto-creation & single insert");
 {
   const { data, error } = await bb.from("items").insert({ name: "apple", qty: "5" });
@@ -24,7 +24,7 @@ section("Table auto-creation & single insert");
   assert(!!data[0].id, "auto-generated id present");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Batch insert");
 {
   const { data, error } = await bb.from("items").insert([
@@ -36,7 +36,7 @@ section("Batch insert");
   assert(data?.length === 3, "batch insert returns 3 rows");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Select all");
 {
   const { data, error } = await bb.from("items").select();
@@ -44,7 +44,7 @@ section("Select all");
   assert(data?.length === 4, "select all returns 4 rows");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Column auto-creation");
 {
   const { data, error } = await bb.from("items").insert({ name: "elderberry", qty: "2", color: "purple" });
@@ -53,7 +53,7 @@ section("Column auto-creation");
   assert(rows?.[0]?.color === "purple", "new column value readable");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Filters: eq, neq, like, gt, lt");
 {
   const { data: eqD } = await bb.from("items").select().eq("name", "apple");
@@ -65,7 +65,7 @@ section("Filters: eq, neq, like, gt, lt");
   const { data: likeD } = await bb.from("items").select().like("name", "%an%");
   assert(likeD!.some((r: any) => r.name === "banana"), ".like filter works");
 
-  // SQLite compares TEXT lexicographically, so use numeric-friendly values
+   
   const { data: gtD } = await bb.from("items").select().gt("qty", "5");
   assert(gtD!.length > 0, ".gt filter returns rows");
 
@@ -73,7 +73,7 @@ section("Filters: eq, neq, like, gt, lt");
   assert(ltD!.length > 0, ".lt filter returns rows");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Filters: in, or, not, ilike");
 {
   const { data: inD } = await bb.from("items").select().in("name", ["apple", "banana"]);
@@ -89,7 +89,7 @@ section("Filters: in, or, not, ilike");
   assert(ilikeD?.length === 1 && ilikeD[0].name === "apple", ".ilike filter works");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Modifiers: order, limit, offset, range, count, single, maybeSingle, select(cols)");
 {
   const { data: ordD } = await bb.from("items").select().order("name", { ascending: true }).limit(2);
@@ -124,7 +124,7 @@ section("Modifiers: order, limit, offset, range, count, single, maybeSingle, sel
   assert(selD?.[0]?.name === "apple" && !("id" in selD[0]), ".select(cols) limits columns");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Update with filter");
 {
   const { data, error } = await bb.from("items").update({ qty: "99" }).eq("name", "apple");
@@ -135,7 +135,7 @@ section("Update with filter");
   assert(verify?.[0]?.qty === "99", "update persisted");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Delete with filter");
 {
   const { data: before } = await bb.from("items").select();
@@ -146,7 +146,7 @@ section("Delete with filter");
   assert(after!.length === beforeCount - 1, "delete removed row");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Null value handling");
 {
   const { data, error } = await bb.from("nulltest").insert({ name: "withNull", value: null });
@@ -155,7 +155,7 @@ section("Null value handling");
   assert(rows?.[0]?.value === null, "null value preserved on read");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Upsert: insert path (new row)");
 {
   const newId = crypto.randomUUID();
@@ -173,7 +173,7 @@ section("Upsert: update path (existing row)");
   assert(data?.some((r: any) => r.name === "updated"), "upsert updated existing row");
 }
 
-// ──────────────────────────────────────────
+ 
 section("Auth: signUp");
 {
   const { data, error } = await bb.auth.signUp({ email: "test@example.com", password: "pass1234", options: { data: { role: "admin" } } });
@@ -256,7 +256,7 @@ section("Auth: onAuthStateChange tracks signOut");
   subscription.unsubscribe();
 }
 
-// ──────────────────────────────────────────
+ 
 section("Channels / Realtime");
 {
   const received: any[] = [];
@@ -283,7 +283,7 @@ section("Channels / Realtime");
   ch.unsubscribe();
 }
 
-// ──────────────────────────────────────────
+ 
 section("Hooks: beforeInsert that aborts");
 {
   const hooksBB = await createEmbedded({
@@ -338,8 +338,8 @@ section("Hooks: afterSelect that transforms");
   assert(data?.[0]?.extra === "injected", "afterSelect hook transforms rows");
 }
 
-// ──────────────────────────────────────────
-// Summary
+ 
+ 
 console.log(`\n${"=".repeat(40)}`);
 console.log(`Results: ${passed} passed, ${failed} failed`);
 console.log(`${"=".repeat(40)}`);

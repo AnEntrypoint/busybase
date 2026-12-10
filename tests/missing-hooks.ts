@@ -11,7 +11,7 @@ const assert = (cond: boolean, msg: string) => {
 
 const cleanDir = (dir: string) => { try { rmSync(dir, { recursive: true }); } catch {} };
 
-// Test 1: onSignout hook fires on logout
+ 
 async function testOnSignout() {
   console.log("\nTest 1: onSignout hook fires on logout");
   const dir = "/tmp/busybase_test_signout_" + Date.now();
@@ -38,7 +38,7 @@ async function testOnSignout() {
   cleanDir(dir);
 }
 
-// Test 2: onUserUpdate hook fires on update
+ 
 async function testOnUserUpdate() {
   console.log("\nTest 2: onUserUpdate hook fires on update");
   const dir = "/tmp/busybase_test_userupdate_" + Date.now();
@@ -64,7 +64,7 @@ async function testOnUserUpdate() {
   cleanDir(dir);
 }
 
-// Test 3: onIssueSession hook fires on signin
+ 
 async function testOnIssueSession() {
   console.log("\nTest 3: onIssueSession hook fires on signin");
   const dir = "/tmp/busybase_test_issuesession_" + Date.now();
@@ -88,7 +88,7 @@ async function testOnIssueSession() {
   cleanDir(dir);
 }
 
-// Test 4: onEmailChange hook fires on email change
+ 
 async function testOnEmailChange() {
   console.log("\nTest 4: onEmailChange hook fires on email change");
   const dir = "/tmp/busybase_test_emailchange_" + Date.now();
@@ -114,7 +114,7 @@ async function testOnEmailChange() {
   cleanDir(dir);
 }
 
-// Test 5: onEmailChange hook can abort
+ 
 async function testOnEmailChangeAbort() {
   console.log("\nTest 5: onEmailChange hook can abort email change");
   const dir = "/tmp/busybase_test_emailchange_abort_" + Date.now();
@@ -133,14 +133,14 @@ async function testOnEmailChangeAbort() {
   assert(result.error != null, "update returned an error");
   assert(result.error?.message === "Email changes not allowed", "error message matches hook error");
 
-  // Verify email was NOT changed
+   
   const { data: userData } = await client.auth.getUser();
   assert(userData?.user?.email === "old@example.com", "email was not changed after abort");
 
   cleanDir(dir);
 }
 
-// Run all tests
+ 
 (async () => {
   console.log("Running missing-hooks tests...");
   try {

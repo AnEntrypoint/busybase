@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `db`: quoted all generated identifiers, so reserved-word table and column names (`order`, `select`, `group`, …) work across CRUD and filters.
+- `auth`: keypair nonces and password-reset tokens are now DB-backed (`_nonces`/`_reset_tokens` tables); added refresh-token rotation via `auth.refreshSession()` in the SDK and embedded clients.
+- `rest`/`db`: the filter pipeline is parameterized (`toFilterArgs`); user values are bound as arguments, never interpolated into SQL strings.
+- `realtime`: subscriptions carrying a token are revalidated against current session state on every subscribe.
+- `sdk`: realtime channels reconnect automatically after unexpected drops; `updateUser` now refreshes the stored session user before emitting `USER_UPDATED`.
+- `cli`: commands exit non-zero when the server returns an error.
+- `gui`: the Logs tab redacts access/refresh tokens; a failed keypair restore no longer overwrites saved keys.
+- `studio`: table/user load failures surface as messages instead of silent empty panels; the realtime panel can subscribe to tables created after connecting.
+- Tooling: `bun run typecheck` runs `tsc` over `src` and `tests`; published type declarations (`src/*.d.ts`) cover all export subpaths; CI runs the full test suites plus typecheck before building.
+
 ## v1.0.5
 
 - CI: made auto-declaudeify report-only so it stops destroying release commits.

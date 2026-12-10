@@ -1,9 +1,4 @@
-/**
- * Realtime WebSocket edge-case tests for BusyBase.
- *
- * Starts a server on port 54504, exercises raw WebSocket and SDK channel()
- * scenarios, then reports pass/fail and exits 1 on any failure.
- */
+ 
 
 import { spawn } from "child_process";
 import BB from "../src/sdk.ts";
@@ -78,7 +73,7 @@ async function stopServer() {
   await delay(300);
 }
 
-// --- Test 1: Multiple table subscriptions on single WebSocket ---
+ 
 async function test1_multiTableSub() {
   const ws = await openWS();
   const msgs = collect(ws);
@@ -94,7 +89,7 @@ async function test1_multiTableSub() {
   ws.close();
 }
 
-// --- Test 2: Unsubscribe from one table, still receive from other ---
+ 
 async function test2_unsubOnlyOne() {
   const ws = await openWS();
   const msgs = collect(ws);
@@ -112,7 +107,7 @@ async function test2_unsubOnlyOne() {
   ws.close();
 }
 
-// --- Test 3: Multiple WebSocket clients on same table ---
+ 
 async function test3_multipleClients() {
   const ws1 = await openWS();
   const ws2 = await openWS();
@@ -129,7 +124,7 @@ async function test3_multipleClients() {
   ws2.close();
 }
 
-// --- Test 4: Client disconnect — no crash, events still flow ---
+ 
 async function test4_clientDisconnect() {
   const ws1 = await openWS();
   const ws2 = await openWS();
@@ -145,11 +140,11 @@ async function test4_clientDisconnect() {
   ws2.close();
 }
 
-// --- Test 5: Malformed WebSocket message — server doesn't crash ---
+ 
 async function test5_malformedMessage() {
   const ws = await openWS();
   ws.send("not json at all {{{");
-  ws.send(JSON.stringify({ type: "subscribe" })); // missing table
+  ws.send(JSON.stringify({ type: "subscribe" }));  
   ws.send(JSON.stringify({ bogus: true }));
   ws.send("");
   await delay(300);
@@ -158,7 +153,7 @@ async function test5_malformedMessage() {
   ws.close();
 }
 
-// --- Test 6: Subscribe to table that doesn't exist yet ---
+ 
 async function test6_subscribeBeforeTableExists() {
   const ws = await openWS();
   const msgs = collect(ws);
@@ -171,7 +166,7 @@ async function test6_subscribeBeforeTableExists() {
   ws.close();
 }
 
-// --- Test 7: Rapid subscribe/unsubscribe ---
+ 
 async function test7_rapidSubUnsub() {
   const ws = await openWS();
   const msgs = collect(ws);
@@ -187,7 +182,7 @@ async function test7_rapidSubUnsub() {
   ws.close();
 }
 
-// --- Test 8: Large payload ---
+ 
 async function test8_largePayload() {
   const ws = await openWS();
   const msgs = collect(ws);
@@ -201,7 +196,7 @@ async function test8_largePayload() {
   ws.close();
 }
 
-// --- Test 9: SDK channel() with specific event filter ---
+ 
 async function test9_sdkEventFilter() {
   const client = BB(BASE, API_KEY);
   const insertMsgs: any[] = [];
@@ -223,7 +218,7 @@ async function test9_sdkEventFilter() {
   ch.unsubscribe();
 }
 
-// --- Test 10: SDK subscribe status callback fires "SUBSCRIBED" ---
+ 
 async function test10_sdkSubscribeStatus() {
   const client = BB(BASE, API_KEY);
   const statuses: string[] = [];
@@ -237,7 +232,7 @@ async function test10_sdkSubscribeStatus() {
   ch.unsubscribe();
 }
 
-// --- Test 11: SDK removeAllChannels cleans up ---
+ 
 async function test11_removeAllChannels() {
   const client = BB(BASE, API_KEY);
   const msgs: any[] = [];
@@ -260,7 +255,7 @@ async function test11_removeAllChannels() {
   assert(msgs.length === 0, "11: removeAllChannels prevents further events");
 }
 
-// ───────────────────────── runner ─────────────────────────
+ 
 
 async function main() {
   console.log("Starting server on port", PORT);
@@ -289,6 +284,7 @@ async function main() {
   console.log("\n--- Realtime Edge-Case Test Results ---");
   for (const r of results) console.log(r);
   console.log(`\nTotal: ${passed + failed}  Passed: ${passed}  Failed: ${failed}`);
+  console.log(`${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }
 

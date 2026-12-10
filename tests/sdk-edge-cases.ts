@@ -38,7 +38,7 @@ const client = BB(URL, KEY);
 
 try {
 
-  // ===== 1. Upsert insert path =====
+   
   console.log("\n--- Upsert insert path ---");
   {
     const table = `t_${uid()}`;
@@ -54,7 +54,7 @@ try {
     assertEq(sel.data[0].id, row.id, "inserted row has correct id");
   }
 
-  // ===== 2. Upsert update path =====
+   
   console.log("\n--- Upsert update path ---");
   {
     const table = `t_${uid()}`;
@@ -69,7 +69,7 @@ try {
     assertEq(sel.data[0].age, "26", "age was updated");
   }
 
-  // ===== 3. Upsert batch =====
+   
   console.log("\n--- Upsert batch (mix of new and existing) ---");
   {
     const table = `t_${uid()}`;
@@ -92,7 +92,7 @@ try {
     assertEq(dave?.name, "Dave", "new row was inserted in batch");
   }
 
-  // ===== 4. Filter .gt/.gte/.lt/.lte =====
+   
   console.log("\n--- Filter gt/gte/lt/lte ---");
   {
     const table = `t_${uid()}`;
@@ -116,7 +116,7 @@ try {
     assert(lte.data.length === 3, "lte('val','30') returns 3 rows (10,20,30)");
   }
 
-  // ===== 5. Filter .ilike =====
+   
   console.log("\n--- Filter ilike ---");
   {
     const table = `t_${uid()}`;
@@ -130,7 +130,7 @@ try {
     assert(res.data.length === 2, "ilike '%alice%' matches Alice and ALICE");
   }
 
-  // ===== 6. Filter .is with null =====
+   
   console.log("\n--- Filter .is with null ---");
   {
     const table = `t_${uid()}`;
@@ -142,7 +142,7 @@ try {
     assert(res.data.every((r: any) => r.extra === null || r.extra === undefined), "all returned rows have null extra");
   }
 
-  // ===== 7. Filter .filter() generic =====
+   
   console.log("\n--- Filter .filter() generic method ---");
   {
     const table = `t_${uid()}`;
@@ -156,7 +156,7 @@ try {
     assert(res.data.length === 2, "filter('score','gte','200') returns 2 rows");
   }
 
-  // ===== 8. Multiple .eq chaining (AND) =====
+   
   console.log("\n--- Multiple .eq chaining (AND) ---");
   {
     const table = `t_${uid()}`;
@@ -171,7 +171,7 @@ try {
     assertEq(res.data[0].id, "r1", "correct row matched by AND filter");
   }
 
-  // ===== 9. removeAllChannels =====
+   
   console.log("\n--- removeAllChannels ---");
   {
     const ch1 = client.channel("ch1")
@@ -192,7 +192,7 @@ try {
     assert(true, "removeAllChannels completed without error");
   }
 
-  // ===== 10. Auth events =====
+   
   console.log("\n--- Auth events (SIGNED_IN, SIGNED_OUT, USER_UPDATED) ---");
   {
     const client2 = BB(URL, KEY);
@@ -206,8 +206,8 @@ try {
 
     assert(events.includes("INITIAL_SESSION"), "INITIAL_SESSION event fires on subscribe");
 
-    // signUp does NOT issue a session for email/password, so SIGNED_IN won't fire yet.
-    // We must signInWithPassword after signUp.
+     
+     
     await client2.auth.signUp({ email, password });
     const signInRes = await client2.auth.signInWithPassword({ email, password });
     assert(!signInRes.error, "signInWithPassword succeeds");
@@ -220,7 +220,7 @@ try {
     assert(events.includes("SIGNED_OUT"), "SIGNED_OUT event fires after signOut");
   }
 
-  // ===== 11. Auth getSession after signIn =====
+   
   console.log("\n--- Auth getSession after signIn ---");
   {
     const client3 = BB(URL, KEY);
@@ -235,7 +235,7 @@ try {
     assert(typeof sessRes.data?.session?.access_token === "string", "session has access_token");
   }
 
-  // ===== 12. Error propagation (non-existent server) =====
+   
   console.log("\n--- Error propagation (fetch to non-existent server) ---");
   {
     const badClient = BB("http://localhost:19999", KEY);
@@ -247,7 +247,7 @@ try {
     }
   }
 
-  // ===== 13. Query builder .select(cols) =====
+   
   console.log("\n--- Query builder .select(cols) ---");
   {
     const table = `t_${uid()}`;
@@ -265,7 +265,7 @@ try {
     assert(!keys.includes("id"), "non-selected column 'id' absent");
   }
 
-  // ===== 14. Query builder .order desc =====
+   
   console.log("\n--- Query builder .order desc ---");
   {
     const table = `t_${uid()}`;
@@ -281,7 +281,7 @@ try {
     assertEq(res.data[2].val, "10", "last row is lowest value");
   }
 
-  // ===== 15. Query builder chaining =====
+   
   console.log("\n--- Query builder chaining: .select().eq().order().limit() ---");
   {
     const table = `t_${uid()}`;

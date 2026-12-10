@@ -1,8 +1,4 @@
-/**
- * Deep coverage tests for BusyBase.
- * Covers: studio JS files, toFilter edge cases, pipeHook edge cases,
- * embedded toFilter, dbUpdate id protection, Content-Range, MIME types.
- */
+ 
 
 import { createEmbedded } from "../src/embedded.ts";
 import type { Hooks } from "../src/hooks.ts";
@@ -47,9 +43,9 @@ async function run() {
   const serverProc = await startServer();
   console.log("Server ready. Running deep coverage tests...\n");
 
-  // ============================================================
-  // 1. Studio JS files serve correct content
-  // ============================================================
+   
+   
+   
   section("Studio JS files serve correct content");
   const studioFiles = ["tables.js", "auth.js", "realtime.js", "sql.js", "settings.js"];
   for (const file of studioFiles) {
@@ -64,9 +60,9 @@ async function run() {
     );
   }
 
-  // ============================================================
-  // 2. Studio index.html content
-  // ============================================================
+   
+   
+   
   section("Studio index.html content");
   {
     const res = await fetch(`${BASE}/studio`);
@@ -78,12 +74,12 @@ async function run() {
     );
   }
 
-  // ============================================================
-  // 3. toFilter edge cases via HTTP REST
-  // ============================================================
+   
+   
+   
   section("toFilter edge cases via HTTP REST");
 
-  // Seed test data
+   
   const seedTable = "filter_test";
   await fetch(`${BASE}/rest/v1/${seedTable}`, {
     method: "POST",
@@ -94,14 +90,14 @@ async function run() {
       { name: "Charlie", score: "30" },
     ]),
   });
-  // Insert a row with null name
+   
   await fetch(`${BASE}/rest/v1/${seedTable}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ score: "40" }),
   });
 
-  // eq with empty value
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?eq.name=`);
     const json = await res.json();
@@ -109,7 +105,7 @@ async function run() {
     assert(Array.isArray(json.data), "eq.name= returns valid data array");
   }
 
-  // Multiple eq filters (AND logic)
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?eq.name=Alice&eq.score=10`);
     const json = await res.json();
@@ -117,14 +113,14 @@ async function run() {
     assert(json.data?.[0]?.name === "Alice", "Multiple eq filters returns Alice");
   }
 
-  // like with %
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?like.name=%25`);
     const json = await res.json();
     assert(json.data?.length >= 3, "like.name=% matches all rows with name", `got ${json.data?.length}`);
   }
 
-  // ilike (case insensitive)
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?ilike.name=ALICE`);
     const json = await res.json();
@@ -132,14 +128,14 @@ async function run() {
     assert(json.data?.[0]?.name === "Alice", "ilike returns Alice");
   }
 
-  // is.name=null
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?is.name=null`);
     const json = await res.json();
     assert(json.data?.length >= 1, "is.name=null matches rows where name IS NULL", `got ${json.data?.length}`);
   }
 
-  // not.name.eq=Alice
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?not.name.eq=Alice`);
     const json = await res.json();
@@ -150,7 +146,7 @@ async function run() {
     assert(json.data?.length >= 2, "not.name.eq=Alice returns multiple rows", `got ${json.data?.length}`);
   }
 
-  // not.name.neq=Alice -> NOT (name != 'Alice') -> only Alice
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?not.name.neq=Alice`);
     const json = await res.json();
@@ -161,21 +157,21 @@ async function run() {
     );
   }
 
-  // or filter
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?or=name.eq.Alice,name.eq.Bob`);
     const json = await res.json();
     assert(json.data?.length === 2, "or filter returns 2 rows", `got ${json.data?.length}`);
   }
 
-  // in filter
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?in.name=Alice,Bob`);
     const json = await res.json();
     assert(json.data?.length === 2, "in.name=Alice,Bob returns 2 rows", `got ${json.data?.length}`);
   }
 
-  // gt + lt combined range
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?gt.score=10&lt.score=30`);
     const json = await res.json();
@@ -183,16 +179,16 @@ async function run() {
     assert(json.data?.[0]?.score === "20", "combined range returns score=20");
   }
 
-  // gte + lte combined range
+   
   {
     const res = await fetch(`${BASE}/rest/v1/${seedTable}?gte.score=10&lte.score=30`);
     const json = await res.json();
     assert(json.data?.length === 3, "gte.score=10 & lte.score=30 -> 3 rows", `got ${json.data?.length}`);
   }
 
-  // ============================================================
-  // 6. dbUpdate id column protection via HTTP
-  // ============================================================
+   
+   
+   
   section("dbUpdate id column protection via HTTP");
   {
     const knownId = "protect-" + crypto.randomUUID();
@@ -219,12 +215,12 @@ async function run() {
     assert(json2.data?.length === 0, "id protection: hacked_id does not exist");
   }
 
-  // ============================================================
-  // 7. Content-Range format variations
-  // ============================================================
+   
+   
+   
   section("Content-Range format variations");
   {
-    // No rows matching -> Content-Range is "*"
+     
     const res = await fetch(`${BASE}/rest/v1/empty_cr_table?eq.name=nonexistent`);
     assert(
       res.headers.get("Content-Range") === "*",
@@ -233,7 +229,7 @@ async function run() {
     );
     await res.json();
 
-    // count=exact and 0 rows
+     
     const res2 = await fetch(`${BASE}/rest/v1/empty_cr_table2?eq.name=nonexistent&count=exact`);
     assert(
       res2.headers.get("Content-Range") === "*",
@@ -255,7 +251,7 @@ async function run() {
       `got ${json3.data?.length}`
     );
 
-    // Content-Range with actual rows present
+     
     const res4 = await fetch(`${BASE}/rest/v1/limit_test`);
     const cr4 = res4.headers.get("Content-Range");
     assert(
@@ -266,9 +262,9 @@ async function run() {
     await res4.json();
   }
 
-  // ============================================================
-  // 8. MIME type handling for studio files
-  // ============================================================
+   
+   
+   
   section("MIME type handling for studio files");
   {
     const res1 = await fetch(`${BASE}/studio/tables.js`);
@@ -290,16 +286,16 @@ async function run() {
     await res3.text();
   }
 
-  // Stop server
+   
   serverProc.kill();
   await serverProc.exited;
 
-  // ============================================================
-  // 4. pipeHook edge cases (via embedded)
-  // ============================================================
+   
+   
+   
   section("pipeHook edge cases (via embedded)");
 
-  // beforeSelect hook that returns modified params
+   
   {
     const bb = await createEmbedded({
       dir: `${DIR}_pipe1`,
@@ -319,7 +315,7 @@ async function run() {
     assert(data?.[0]?.name === "Bob", "beforeSelect hook filter returns Bob");
   }
 
-  // afterSelect hook that returns undefined -> original data passes through
+   
   {
     const bb = await createEmbedded({
       dir: `${DIR}_pipe2`,
@@ -335,7 +331,7 @@ async function run() {
     assert(data?.[0]?.name === "test", "afterSelect undefined -> data intact");
   }
 
-  // afterSelect hook that throws -> original data passes through
+   
   {
     const bb = await createEmbedded({
       dir: `${DIR}_pipe3`,
@@ -351,7 +347,7 @@ async function run() {
     assert(data?.[0]?.name === "survive", "afterSelect throw -> data intact");
   }
 
-  // afterInsert hook that transforms rows (adds field)
+   
   {
     const bb = await createEmbedded({
       dir: `${DIR}_pipe4`,
@@ -365,7 +361,7 @@ async function run() {
     assert(data?.[0]?.injected === "yes", "afterInsert transforms rows (adds field)");
   }
 
-  // pipeHook with hook returning {error: "..."} -> pipeHook returns original value
+   
   {
     const bb = await createEmbedded({
       dir: `${DIR}_pipe5`,
@@ -381,9 +377,9 @@ async function run() {
     assert(data?.[0]?.name === "keep", "pipeHook with {error} -> original data intact");
   }
 
-  // ============================================================
-  // 5. Embedded toFilter edge cases
-  // ============================================================
+   
+   
+   
   section("Embedded toFilter edge cases");
   {
     const bb = await createEmbedded({ dir: `${DIR}_emb_filter` });
@@ -393,28 +389,28 @@ async function run() {
       { name: "Charlie", score: "30" },
     ]);
 
-    // .filter("name", "eq", "Alice")
+     
     {
       const { data } = await bb.from("efilter").select().filter("name", "eq", "Alice");
       assert(data?.length === 1, ".filter('name','eq','Alice') works", `got ${data?.length}`);
       assert(data?.[0]?.name === "Alice", ".filter returns Alice");
     }
 
-    // Multiple filters chained: .eq + .gt -> AND
-    // Note: SQLite TEXT columns compare lexicographically, so use "09" < "10"
+     
+     
     {
       const { data } = await bb.from("efilter").select().eq("name", "Alice").gt("score", "09");
       assert(data?.length === 1, ".eq + .gt chained AND works", `got ${data?.length}`);
       assert(data?.[0]?.name === "Alice", "chained filter returns Alice");
     }
 
-    // Empty select (no rows match)
+     
     {
       const { data } = await bb.from("efilter").select().eq("name", "Nobody");
       assert(data?.length === 0, "Empty select returns empty array", `got ${data?.length}`);
     }
 
-    // .not("name", "eq", "Alice")
+     
     {
       const { data } = await bb.from("efilter").select().not("name", "eq", "Alice");
       assert(data?.length === 2, ".not('name','eq','Alice') returns 2 rows", `got ${data?.length}`);
@@ -424,7 +420,7 @@ async function run() {
       );
     }
 
-    // .or("name.eq.Alice,name.eq.Bob")
+     
     {
       const { data } = await bb.from("efilter").select().or("name.eq.Alice,name.eq.Bob");
       assert(data?.length === 2, ".or returns 2 rows", `got ${data?.length}`);
@@ -436,9 +432,9 @@ async function run() {
     }
   }
 
-  // ============================================================
-  // Summary
-  // ============================================================
+   
+   
+   
   console.log(`\n${"=".repeat(40)}`);
   console.log(`Results: ${passed} passed, ${failed} failed`);
   console.log(`${"=".repeat(40)}`);

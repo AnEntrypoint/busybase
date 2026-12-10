@@ -26,4 +26,5 @@ Facts that code structure alone does not show. CLAUDE.md is the technical refere
 
 - Derive the repo root from `import.meta.url`; never hardcode absolute paths (they break on every other machine).
 - Suites spawn servers on fixed, distinct ports and must run sequentially (`bun run test:all`). A suite that crashes mid-run can orphan its server on its fixed port, and later runs then talk to the orphan (stale code and data); kill the listener on that port before re-running.
+- `bun run typecheck` (`tsc --noEmit` over `src` + `tests`, non-strict) must pass. The published declarations in `src/*.d.ts` are hand-maintained mirrors of the `.ts` exports — update them in the same change whenever an exported surface changes.
 - `tests/plugkit-backend.ts` is excluded from `test:all`: its WASM binary is downloaded from GitHub Releases by the plugkit client's postinstall (`trustedDependencies` allows it under Bun). `tests/backend-registry.ts` covers the backend-registry plumbing deterministically without network.
