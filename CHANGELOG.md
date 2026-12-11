@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `security`: internal auth tables (`_users`, `_sessions`, `_nonces`, `_reset_tokens`) and `sqlite_*` names are reserved case-insensitively, closing REST/embedded/realtime access that allowed injecting a password-reset token (account takeover) or an admin user.
+- `auth`: password-reset tokens are stored as SHA-256 hashes at rest; `app_metadata` is no longer settable through the user-facing update; keypair nonces are single-use; signup is race-safe via a partial unique email index; `PUT /auth/v1/user` updates the user; `onSignin` can reject a sign-in.
+- `rest`/`db`: duplicate-id inserts return 409, invalid JSON returns 400, `is.true`/`is.false` match stored booleans, unknown filter columns return 400 instead of 500, multi-column `order` with Postgres null ordering runs before column projection, `HEAD` and the `Range` header are supported, `DELETE` honours `return=representation`, and `apikey`, `or=(...)`, `in.(...)` and quoted `in` values are accepted.
+- `sdk`/`embedded`: `single()`/`maybeSingle()` error when more than one row matches; `.in()` values containing commas are matched exactly.
+- `server`: malformed REST paths and rejected REST promises return JSON errors instead of Bun's HTML error page.
+- `build`: Studio, GUI and docs are embedded in the standalone binaries, which now serve them; CI gained a pull-request workflow, a build check, and a binary smoke test of `/healthz` and `/studio/`.
+- `docs`: corrected hook signatures, LIKE semantics, license, password hashing, session storage and Studio routes.
 - `db`: quoted all generated identifiers, so reserved-word table and column names (`order`, `select`, `group`, …) work across CRUD and filters.
 - `auth`: keypair nonces and password-reset tokens are now DB-backed (`_nonces`/`_reset_tokens` tables); added refresh-token rotation via `auth.refreshSession()` in the SDK and embedded clients.
 - `rest`/`db`: the filter pipeline is parameterized (`toFilterArgs`); user values are bound as arguments, never interpolated into SQL strings.

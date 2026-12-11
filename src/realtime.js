@@ -6,7 +6,8 @@ import { join } from "path";
 import { pathToFileURL } from "url";
 var DIR = process.env.BUSYBASE_DIR || "busybase_data";
 var CORS_ORIGIN = process.env.BUSYBASE_CORS_ORIGIN || "*";
-var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
+var INTERNAL_TABLES = new Set(["_users", "_sessions", "_nonces", "_reset_tokens"]);
+var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && !INTERNAL_TABLES.has(s.toLowerCase()) && !s.toLowerCase().startsWith("sqlite_");
 var validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
 var assertIdent = (s, label) => {
   if (!validIdent(s))

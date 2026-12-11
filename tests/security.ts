@@ -328,6 +328,21 @@ for (const { key, val } of inInjections) {
  
  
  
+console.log("\n[11. Internal auth tables blocked]");
+
+const internalTables = ["_users", "_sessions", "_nonces", "_reset_tokens", "_Users", "_USERS", "_Reset_Tokens", "sqlite_master"];
+for (const t of internalTables) {
+  const g = await get(`/rest/v1/${t}`);
+  const gj = await g.json();
+  check(`GET ${t} rejected`, !!gj.error, gj);
+  const p = await post(`/rest/v1/${t}`, { token: "x", uid: "y", exp: 1 });
+  const pj = await p.json();
+  check(`POST ${t} rejected`, !!pj.error, pj);
+  const d = await del(`/rest/v1/${t}?eq.id=1`);
+  const dj = await d.json();
+  check(`DELETE ${t} rejected`, !!dj.error, dj);
+}
+
 console.log(`\n${"=".repeat(40)}`);
 console.log(`${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

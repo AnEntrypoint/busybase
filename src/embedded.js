@@ -185,7 +185,8 @@ var cors = {
 var json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { ...cors, ...extra } });
 var ok = (data, status = 200, extra = {}) => json({ data, error: null }, status, extra);
 var err = (msg, code = 400, hint = "") => json({ data: null, error: { message: msg, hint, code } }, code);
-var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
+var INTERNAL_TABLES = new Set(["_users", "_sessions", "_nonces", "_reset_tokens"]);
+var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && !INTERNAL_TABLES.has(s.toLowerCase()) && !s.toLowerCase().startsWith("sqlite_");
 var validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
 var assertIdent = (s, label) => {
   if (!validIdent(s))
@@ -204,6 +205,7 @@ var initAuthTablesFor = async (client) => {
   await client.execute(`CREATE TABLE IF NOT EXISTS _sessions (token TEXT, refresh TEXT, uid TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _nonces (nonce TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _reset_tokens (token TEXT, uid TEXT, exp INTEGER)`);
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON _users(email) WHERE email <> '' AND email IS NOT NULL`).catch(() => {});
 };
 var tableExistsIn = async (client, name) => {
   const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
@@ -301,7 +303,6 @@ var dbDeleteArgsIn = async (client, name, whereSql, args) => {
   assertIdent(name, "table name");
   await client.execute({ sql: `DELETE FROM ${qid(name)} WHERE ${whereSql}`, args });
 };
-var clean = (rows) => rows.map(({ pw, pubkey: _pk, ...r }) => r);
 var makeRateLimiter = (windowMs, max) => {
   const buckets = new Map;
   const fresh = (key) => {
@@ -455,8 +456,38 @@ var cmpExprArgs = (col, s, v, args) => {
   args.push(v);
   return `${qid(col)} ${s} ?`;
 };
-var toFilterArgs = (p) => {
-  const skip = new Set(["select", "order", "limit", "offset", "vec", "count"]);
+var parseInList = (s) => {
+  const out = [];
+  let cur = "", quoted = false;
+  for (let i = 0;i < s.length; i++) {
+    const ch = s[i];
+    if (quoted) {
+      if (ch === '"' && s[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"')
+        quoted = false;
+      else
+        cur += ch;
+    } else if (ch === '"')
+      quoted = true;
+    else if (ch === ",") {
+      out.push(cur);
+      cur = "";
+    } else
+      cur += ch;
+  }
+  out.push(cur);
+  return out;
+};
+var toFilterArgs = (p, columns) => {
+  const checkCol = (col) => {
+    if (!validId(col))
+      throw new Error(`Invalid column in filter: ${col}`);
+    if (columns && !columns.has(col))
+      throw new Error(`Unknown column in filter: ${col}`);
+  };
+  const skip = new Set(["select", "order", "limit", "offset", "vec", "count", "apikey"]);
   const parts = [];
   const args = [];
   for (const [k, val] of Object.entries(p)) {
@@ -466,16 +497,16 @@ var toFilterArgs = (p) => {
       throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
       const col = k.slice(3);
-      if (!validId(col))
-        throw new Error(`Invalid column in filter: ${col}`);
-      const vals = val.split(",");
+      checkCol(col);
+      const vals = parseInList(val.replace(/^\(/, "").replace(/\)$/, ""));
       for (const v of vals)
         args.push(v);
       parts.push(`${qid(col)} IN (${vals.map(() => "?").join(",")})`);
       continue;
     }
     if (k === "or") {
-      const clauses = decodeURIComponent(val).split(",");
+      const rawClauses = val.startsWith("(") && val.endsWith(")") ? val.slice(1, -1) : val;
+      const clauses = rawClauses.split(",");
       const orParts = clauses.map((clause) => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0)
@@ -483,6 +514,8 @@ var toFilterArgs = (p) => {
         const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = clause.slice(d2 + 1);
         if (!validId(col))
           return null;
+        if (columns && !columns.has(col))
+          throw new Error(`Unknown column in filter: ${col}`);
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
         return s ? cmpExprArgs(col, s, v, args) : null;
       }).filter(Boolean);
@@ -494,8 +527,7 @@ var toFilterArgs = (p) => {
     if (k.startsWith("not.")) {
       const rest = k.slice(4), dot = rest.indexOf(".");
       const col = dot >= 0 ? rest.slice(0, dot) : rest, op = dot >= 0 ? rest.slice(dot + 1) : "eq";
-      if (!validId(col))
-        throw new Error(`Invalid column in filter: ${col}`);
+      checkCol(col);
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
       if (!s)
         throw new Error(`Invalid operator in filter: ${op}`);
@@ -506,8 +538,7 @@ var toFilterArgs = (p) => {
     if (!op)
       throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
-    if (!validId(col))
-      throw new Error(`Invalid column in filter: ${col}`);
+    checkCol(col);
     if (op === "like") {
       args.push(val);
       parts.push(`${qid(col)} LIKE ?`);
@@ -516,9 +547,14 @@ var toFilterArgs = (p) => {
       parts.push(`LOWER(${qid(col)}) LIKE LOWER(?)`);
     } else if (op === "is") {
       const upper = val.trim().toUpperCase();
-      if (!["NULL", "TRUE", "FALSE"].includes(upper))
+      if (upper === "NULL")
+        parts.push(`${qid(col)} IS NULL`);
+      else if (upper === "TRUE")
+        parts.push(`${qid(col)} IN ('true','1')`);
+      else if (upper === "FALSE")
+        parts.push(`${qid(col)} IN ('false','0')`);
+      else
         throw new Error(`Invalid is filter value: ${val}`);
-      parts.push(`${qid(col)} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
       parts.push(cmpExprArgs(col, s, val, args));
@@ -569,6 +605,8 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
   if (ip !== null && action !== "token" && RATE_LIMITED_ACTIONS.has(action) && authAttemptsLimiter.limited(`${ip}:${action}`)) {
     return err("Too many requests, please try again later", 429);
   }
+  if (action === "user" && (req.method === "PUT" || req.method === "PATCH") && B && Object.keys(B).length)
+    action = "update";
   if (action === "keypair" && req.method === "GET") {
     const nonce = crypto.randomUUID();
     await dbInsertIn(client, "_nonces", { nonce, exp: Date.now() + 60000 });
@@ -582,7 +620,9 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const exp = nonceRows[0]?.exp;
     if (!exp || exp < Date.now())
       return err("Invalid or expired nonce", 401);
-    await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    const nonceUsed = await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    if (Number(nonceUsed.rowsAffected) !== 1)
+      return err("Invalid or expired nonce", 401);
     let valid = false;
     try {
       const key = await importPubKey(pubkey);
@@ -607,8 +647,10 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
       u = { ...u, last_sign_in: now, updated: now };
     }
     const user = makeUser(u);
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr)
+      return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
   if (action === "signup") {
@@ -622,7 +664,13 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const signupHookErr = await fireHook("onSignup", makeUser(u));
     if (signupHookErr)
       return err(signupHookErr, 400);
-    await dbInsertIn(client, "_users", u);
+    try {
+      await dbInsertIn(client, "_users", u);
+    } catch (e) {
+      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
+        return err("User already registered", 400, "Check if user already exists");
+      throw e;
+    }
     return ok({ user: makeUser(u), session: null });
   }
   if (action === "token") {
@@ -652,8 +700,10 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const now = new Date().toISOString();
     await dbUpdateByIdIn(client, "_users", u.id, { last_sign_in: now, updated: now });
     const user = makeUser({ ...u, last_sign_in: now, updated: now });
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr)
+      return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
   if (action === "user") {
@@ -680,7 +730,7 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
       if (emailHookErr)
         return err(emailHookErr, 400);
     }
-    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...B.data || {} }), app_meta: JSON.stringify({ ...JSON.parse(u.app_meta || "{}"), ...B.app_metadata || {} }), updated: now };
+    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...B.data || {} }), app_meta: u.app_meta, updated: now };
     await dbUpdateByIdIn(client, "_users", u.id, merged);
     const updatedUser = makeUser({ ...u, ...merged });
     await fireHook("onUserUpdate", updatedUser, B);
@@ -702,7 +752,7 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
-      await dbInsertIn(client, "_reset_tokens", { token: resetToken, uid: users[0].id, exp: Date.now() + 60 * 60000 });
+      await dbInsertIn(client, "_reset_tokens", { token: await hashToken(resetToken), uid: users[0].id, exp: Date.now() + 60 * 60000 });
       await fireHook("onPasswordReset", email, resetToken);
       if (!hooks.onPasswordReset) {
         const siteUrl = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
@@ -718,13 +768,14 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const type = B.type ?? new URL(req.url).searchParams.get("type");
     const password = B.password;
     if (type === "recovery" && token) {
-      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [token]);
+      const tokenHash = await hashToken(String(token));
+      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [tokenHash]);
       const entry = entries[0];
       if (!entry || entry.exp < Date.now())
         return err("Invalid or expired token", 401);
       if (!password)
         return err("New password required");
-      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [token] });
+      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [tokenHash] });
       const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u)
@@ -793,9 +844,10 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
   const returnMinimal = prefer.includes("return=minimal");
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
+    const tableCols = await tableExistsIn(client, table) ? await getTableColumnsIn(client, table) : undefined;
     let filterArgs;
     try {
-      filterArgs = toFilterArgs(paramsHooked);
+      filterArgs = toFilterArgs(paramsHooked, tableCols);
     } catch (e) {
       return invalidFilter(e);
     }
@@ -817,10 +869,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
         return vecLimit;
       rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
     }
-    let knownCols = rows.length ? new Set(rows.flatMap((r) => Object.keys(r))) : null;
-    if (!knownCols && (paramsHooked.select && paramsHooked.select !== "*" || paramsHooked.order) && await tableExistsIn(client, table)) {
-      knownCols = await getTableColumnsIn(client, table);
-    }
+    const knownCols = rows.length ? new Set(rows.flatMap((r) => Object.keys(r))) : tableCols ?? null;
     if (paramsHooked.select && paramsHooked.select !== "*") {
       const requested = paramsHooked.select.split(",");
       const invalidSyntax = requested.filter((c) => !validId(c) && c !== "_distance");
@@ -832,18 +881,36 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       rows = rows.map((r) => Object.fromEntries(requested.map((c) => [c, r[c]])));
     }
     if (paramsHooked.order) {
-      const [col, dir] = paramsHooked.order.split(".");
-      if (!validId(col) && col !== "_distance")
-        return err(`Invalid column name in order: ${col}`);
-      if (knownCols && !knownCols.has(col) && col !== "_distance")
-        return err(`Unknown column in order: ${col}`);
-      const numCmp = (x, y) => {
+      const keys = paramsHooked.order.split(",").map((k) => k.trim()).filter(Boolean);
+      const parsed = [];
+      for (const k of keys) {
+        const [col, dir] = k.split(".");
+        if (!validId(col) && col !== "_distance")
+          return err(`Invalid column name in order: ${col}`);
+        if (knownCols && !knownCols.has(col) && col !== "_distance")
+          return err(`Unknown column in order: ${col}`);
+        parsed.push([col, dir !== "desc"]);
+      }
+      const cmp = (x, y) => {
+        if (x === y)
+          return 0;
+        if (x == null)
+          return 1;
+        if (y == null)
+          return -1;
         const nx = Number(x), ny = Number(y);
-        if (x !== "" && x != null && y !== "" && y != null && Number.isFinite(nx) && Number.isFinite(ny))
+        if (x !== "" && y !== "" && Number.isFinite(nx) && Number.isFinite(ny))
           return nx - ny;
         return x > y ? 1 : x < y ? -1 : 0;
       };
-      rows.sort((a, b) => dir === "desc" ? numCmp(b[col], a[col]) : numCmp(a[col], b[col]));
+      rows.sort((a, b) => {
+        for (const [col, asc] of parsed) {
+          const d = cmp(a[col], b[col]);
+          if (d)
+            return asc ? d : -d;
+        }
+        return 0;
+      });
     }
     const rawLimit = pageParam(paramsHooked.limit, "limit");
     if (rawLimit instanceof Response)
@@ -853,7 +920,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return rawOffset;
     const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
     const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
-    const page = clean(rows).slice(offset, offset + limit);
+    const page = rows.slice(offset, offset + limit);
     const rangeEnd = page.length ? offset + page.length - 1 : 0;
     const extra = {};
     if (paramsHooked.count === "exact" || prefer.includes("count=exact")) {
@@ -881,25 +948,31 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("Invalid column name after afterInsert hook");
     for (const row of rows)
       await ensureTableIn(client, table, row);
-    const tx = await client.transaction("write").catch(() => null);
-    if (tx) {
-      try {
+    try {
+      const tx = await client.transaction("write").catch(() => null);
+      if (tx) {
+        try {
+          for (const row of rows)
+            await dbInsertIn(client, table, row, tx);
+          await tx.commit();
+        } catch (e) {
+          await tx.rollback().catch(() => {});
+          throw e;
+        }
+      } else {
         for (const row of rows)
-          await dbInsertIn(client, table, row, tx);
-        await tx.commit();
-      } catch (e) {
-        await tx.rollback().catch(() => {});
-        throw e;
+          await dbInsertIn(client, table, row);
       }
-    } else {
-      for (const row of rows)
-        await dbInsertIn(client, table, row);
+    } catch (e) {
+      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
+        return err("Duplicate key value violates unique constraint", 409);
+      throw e;
     }
-    for (const row of clean(rows))
+    for (const row of rows)
       broadcast(table, "INSERT", row, null);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
-    return ok(clean(rows), 201);
+    return ok(rows, 201);
   }
   if (req.method === "PUT" || req.method === "PATCH") {
     let filterArgs;
@@ -912,12 +985,17 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
+    const knownCols = await getTableColumnsIn(client, table);
+    try {
+      filterArgs = toFilterArgs(P, knownCols);
+    } catch (e) {
+      return invalidFilter(e);
+    }
     if (Array.isArray(B) || !isPlainRow(B))
       return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
     if (Object.keys(data).some((k) => !validId(k)))
       return err("Invalid column name");
-    const knownCols = await getTableColumnsIn(client, table);
     const unknownCols = Object.keys(data).filter((k) => k !== "id" && !knownCols.has(k));
     if (unknownCols.length)
       return err(`Unknown column in update: ${unknownCols.join(", ")}`);
@@ -942,10 +1020,10 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
     for (let i = 0;i < updated.length; i++)
-      broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
+      broadcast(table, "UPDATE", updated[i], existing[i]);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
-    return ok(clean(updated));
+    return ok(updated);
   }
   if (req.method === "DELETE") {
     let filterArgs;
@@ -958,16 +1036,23 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
+    try {
+      filterArgs = toFilterArgs(P, await getTableColumnsIn(client, table));
+    } catch (e) {
+      return invalidFilter(e);
+    }
     const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     const preErr = await fireHook("beforeDelete", table, toDelete);
     if (preErr)
       return err(preErr, 400);
     await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
     await fireHook("afterDelete", table, toDelete);
-    for (const row of clean(toDelete))
+    for (const row of toDelete)
       broadcast(table, "DELETE", null, row);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
+    if (prefer.includes("return=representation"))
+      return ok(toDelete);
     return ok([]);
   }
   return err("Method not allowed", 405);
@@ -1067,12 +1152,15 @@ var createEmbedded = async (config = {}) => {
         return json;
       const data = json.data;
       if (_single) {
-        if (!Array.isArray(data) || !data.length)
+        if (!Array.isArray(data) || data.length !== 1)
           return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
         return { data: data[0], error: null };
       }
-      if (_maybe)
+      if (_maybe) {
+        if (Array.isArray(data) && data.length > 1)
+          return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
         return { data: Array.isArray(data) ? data[0] ?? null : data, error: null };
+      }
       return { data, error: null, ...json.count !== undefined ? { count: json.count } : {} };
     };
     const b = {
@@ -1086,7 +1174,10 @@ var createEmbedded = async (config = {}) => {
       like: (c, v) => (q.filters.push(`like.${c}=${v}`), b),
       ilike: (c, v) => (q.filters.push(`ilike.${c}=${v}`), b),
       is: (c, v) => (q.filters.push(`is.${c}=${v}`), b),
-      in: (c, vs) => (q.filters.push(`in.${c}=${vs.join(",")}`), b),
+      in: (c, vs) => (q.filters.push(`in.${c}=${vs.map((v) => {
+        const s = String(v);
+        return /[",()]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      }).join(",")}`), b),
       not: (c, op, v) => (q.filters.push(`not.${c}.${op}=${v}`), b),
       or: (cl) => (q.filters.push(`or=${cl}`), b),
       filter: (c, op, v) => (q.filters.push(`${op}.${c}=${v}`), b),

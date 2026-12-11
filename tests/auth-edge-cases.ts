@@ -359,6 +359,10 @@ async function testSDKAuthFlow() {
   assert(!updateErr, "SDK updateUser succeeds", JSON.stringify(updateErr));
   assert(updateData?.user?.user_metadata?.nickname === "tester", "SDK updateUser stores metadata");
 
+  
+  const { data: metaData } = await client.auth.updateUser({ app_metadata: { role: "admin" } } as any);
+  assert(metaData?.user?.app_metadata?.role !== "admin", "app_metadata is not user-writable");
+
    
   const { error: outErr } = await client.auth.signOut();
   assert(!outErr, "SDK signOut succeeds");

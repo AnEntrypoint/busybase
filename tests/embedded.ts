@@ -120,6 +120,14 @@ section("Modifiers: order, limit, offset, range, count, single, maybeSingle, sel
   const { data: maybeD2 } = await bb.from("items").select().eq("name", "apple").maybeSingle();
   assert(maybeD2?.name === "apple", ".maybeSingle with row returns object");
 
+  await bb.from("items").insert([{ name: "multi", qty: 1 }, { name: "multi", qty: 2 }]);
+  const { data: multiD, error: multiE } = await bb.from("items").select().eq("name", "multi").single();
+  assert(!!multiE && !multiD, ".single with multiple rows returns an error");
+
+  await bb.from("items").insert({ name: "a,b", qty: 7 });
+  const { data: inD } = await bb.from("items").select().in("name", ["a,b"]);
+  assert(inD?.length === 1 && inD[0].name === "a,b", ".in matches a value containing a comma");
+
   const { data: selD } = await bb.from("items").select("name,qty").eq("name", "apple");
   assert(selD?.[0]?.name === "apple" && !("id" in selD[0]), ".select(cols) limits columns");
 }

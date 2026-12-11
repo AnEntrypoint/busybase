@@ -682,12 +682,12 @@
           <tbody>
             <tr><td>Runtime</td><td>Bun (TypeScript, zero transpile)</td></tr>
             <tr><td>Storage</td><td>libSQL (SQLite) — single file, no server process</td></tr>
-            <tr><td>Auth</td><td>Ed25519 keypair (WebCrypto) + email/password (bcrypt via Bun.password)</td></tr>
-            <tr><td>Sessions</td><td>UUID tokens, 7-day expiry, stored in the <code>_sessions</code> table</td></tr>
-            <tr><td>Vector search</td><td>Brute-force cosine similarity — store a <code>vector</code> field, query with <code>.vec(embedding, limit)</code></td></tr>
+            <tr><td>Auth</td><td>Ed25519 keypair (WebCrypto) + email/password (hashing via Bun.password, argon2id)</td></tr>
+            <tr><td>Sessions</td><td>SHA-256 hashes of the tokens, 7-day expiry, stored in the <code>_sessions</code> table</td></tr>
+            <tr><td>Vector search</td><td>Native libSQL <code>vector_distance_cos</code> over a JSON <code>vector</code> column — store a <code>vector</code> field, query with <code>.vec(embedding, limit)</code></td></tr>
             <tr><td>Response shape</td><td><code>&#123; data, error &#125;</code> — Supabase v2 compatible throughout</td></tr>
             <tr><td>Default port</td><td>54321 (same as Supabase local dev)</td></tr>
-            <tr><td>License</td><td>MIT</td></tr>
+            <tr><td>License</td><td>ISC</td></tr>
           </tbody>
         </table>
       </div>
@@ -774,6 +774,16 @@ bunx busybase test
               <td class="env-name">BUSYBASE_PORT</td>
               <td><code>54321</code></td>
               <td>HTTP port the server listens on</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_HOST</td>
+              <td><code>127.0.0.1</code></td>
+              <td>Host/interface the server binds to</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_UNIX_SOCKET</td>
+              <td>—</td>
+              <td>When set, listen on this Unix socket path instead of host/port</td>
             </tr>
             <tr>
               <td class="env-name">BUSYBASE_DIR</td>
@@ -899,9 +909,9 @@ BUSYBASE_SMTP_FROM=noreply@myapp.com</code></pre>
             <tr><td><code>gte.col</code></td><td><code>gte.score=80</code></td><td>Filter: greater than or equal</td></tr>
             <tr><td><code>lt.col</code></td><td><code>lt.price=100</code></td><td>Filter: less than</td></tr>
             <tr><td><code>lte.col</code></td><td><code>lte.price=100</code></td><td>Filter: less than or equal</td></tr>
-            <tr><td><code>like.col</code></td><td><code>like.name=Ali</code></td><td>Filter: LIKE <code>%val%</code></td></tr>
+            <tr><td><code>like.col</code></td><td><code>like.name=%25Ali%25</code></td><td>Filter: LIKE val (use <code>%</code> wildcards)</td></tr>
             <tr><td><code>ilike.col</code></td><td><code>ilike.name=ali</code></td><td>Filter: case-insensitive LIKE</td></tr>
-            <tr><td><code>is.col</code></td><td><code>is.deleted=null</code></td><td>Filter: IS NULL / IS NOT NULL</td></tr>
+            <tr><td><code>is.col</code></td><td><code>is.deleted=null</code></td><td>Filter: IS NULL, IS TRUE or IS FALSE</td></tr>
             <tr><td><code>in.col</code></td><td><code>in.status=active,pending</code></td><td>Filter: value in list</td></tr>
             <tr><td><code>not.col.op</code></td><td><code>not.role.eq=admin</code></td><td>Filter: NOT (col op val)</td></tr>
             <tr><td><code>or</code></td><td><code>or=name.eq.Alice,name.eq.Bob</code></td><td>OR filter clause</td></tr>
@@ -968,8 +978,8 @@ GET /rest/v1/orders?in.status=pending,processing,shipped
 # NOT filter
 GET /rest/v1/users?not.role.eq=banned
 
-# LIKE filter (case-sensitive, matches substring)
-GET /rest/v1/users?like.name=ali
+# LIKE filter (case-sensitive; % and _ are wildcards)
+GET /rest/v1/users?like.name=%ali%
 # matches "Alice", "Alistair", etc.
 
 # IS NULL
@@ -1138,7 +1148,7 @@ await db.auth.signOut();  // invalidates session token on server</code></pre>
     <!-- ── Sessions ── -->
     <div class="doc-section" id="sessions">
       <h2>Sessions</h2>
-      <p>Sessions are UUID tokens stored in the <code>_sessions</code> table. They expire after 7 days.</p>
+      <p>Session tokens are stored as SHA-256 hashes in the <code>_sessions</code> table. They expire after 7 days.</p>
 
 <pre><code class="language-typescript">// ── Get current session (local, no network call) ──
 const { data: { session } } = await db.auth.getSession();
@@ -1361,17 +1371,18 @@ db.removeAllChannels();</code></pre>
         <table>
           <thead><tr><th>Route</th><th>Response</th></tr></thead>
           <tbody>
-            <tr><td><code>GET /studio</code></td><td>Serves the Studio HTML shell</td></tr>
+            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code></td></tr>
             <tr><td><code>GET /studio/*.js</code></td><td>Serves panel JavaScript modules</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
             <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
+            <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio does not require authentication. In production, restrict access via a reverse proxy or firewall.
+        Studio is open by default for zero-config local use. Set <code>BUSYBASE_STUDIO_TOKEN</code> to require a token, and restrict access via a reverse proxy or firewall before exposing it.
       </div>
     </div>
 
@@ -1397,8 +1408,10 @@ const { data: session } = await db.auth.signInWithPassword({
 
       <h3>Configuration</h3>
 <pre><code class="language-typescript">interface EmbeddedConfig {
-  dir?: string;    // Data directory (default: "busybase_data")
-  hooks?: Hooks;   // Hook functions (same interface as BUSYBASE_HOOKS file)
+  dir?: string;     // Data directory (default: "busybase_data")
+  hooks?: Hooks;    // Hook functions (same interface as BUSYBASE_HOOKS file)
+  backend?: string; // Storage backend: "libsql" (default), "plugkit" or a registered one
+  url?: string;     // Override the database URL instead of <dir>/db.sqlite
 }</code></pre>
 
       <h3>Realtime in embedded mode</h3>
@@ -1460,7 +1473,7 @@ const db = await createEmbedded({ hooks });</code></pre>
         </div>
         <div class="hook-body">
           <div class="hook-sig">onSignup?(user: HookUser): any</div>
-          <div class="hook-desc">Called after a new user is created — either via email signup or first keypair sign-in. Return <code>&#123; error &#125;</code> to reject the signup and delete the user.</div>
+          <div class="hook-desc">Called before a new user row is written — either via email signup or first keypair sign-in. Return <code>&#123; error &#125;</code> to reject the signup.</div>
 <pre><code class="language-typescript">export const onSignup = async (user) => {
   await sendWelcomeEmail(user.email);
   await db.from("profiles").insert({ user_id: user.id, plan: "free" });
@@ -1618,9 +1631,9 @@ const db = await createEmbedded({ hooks });</code></pre>
           <span class="hook-category cat-data">data</span>
         </div>
         <div class="hook-body">
-          <div class="hook-sig">afterInsert?(table: string, rows: any[]): any</div>
-          <div class="hook-desc">Pipe hook — called after rows are inserted. Return modified rows to replace what gets stored and returned to the client, or return nothing to pass through.</div>
-<pre><code class="language-typescript">export const afterInsert = async (table, rows) => {
+          <div class="hook-sig">afterInsert?(rows: any[], table: string): any</div>
+          <div class="hook-desc">Pipe hook — transforms the rows before they are written. Return modified rows to replace what gets stored and returned to the client, or return nothing to pass through.</div>
+<pre><code class="language-typescript">export const afterInsert = async (rows, table) => {
   if (table === "orders") {
     await notifyFulfillment(rows);
     // Return rows as-is (or return modified rows)
@@ -1651,9 +1664,9 @@ const db = await createEmbedded({ hooks });</code></pre>
           <span class="hook-category cat-data">data</span>
         </div>
         <div class="hook-body">
-          <div class="hook-sig">afterUpdate?(table: string, rows: any[]): any</div>
-          <div class="hook-desc">Pipe hook — called after rows are updated. Return modified rows to change what's returned to the client.</div>
-<pre><code class="language-typescript">export const afterUpdate = async (table, rows) => {
+          <div class="hook-sig">afterUpdate?(rows: any[], table: string): any</div>
+          <div class="hook-desc">Pipe hook — transforms the rows before they are written. Return modified rows to change what is stored and returned to the client.</div>
+<pre><code class="language-typescript">export const afterUpdate = async (rows, table) => {
   if (table === "users") {
     await invalidateCache(rows.map(r => r.id));
   }
@@ -1698,9 +1711,9 @@ const db = await createEmbedded({ hooks });</code></pre>
           <span class="hook-category cat-data">data</span>
         </div>
         <div class="hook-body">
-          <div class="hook-sig">beforeSelect?(table: string, params: Record&lt;string, string&gt;): any</div>
+          <div class="hook-sig">beforeSelect?(params: Record&lt;string, string&gt;, table: string): any</div>
           <div class="hook-desc">Pipe hook — called before a query executes with the raw query parameters. Return modified params to change the query (e.g. inject user_id filter for row-level security).</div>
-<pre><code class="language-typescript">export const beforeSelect = (table, params) => {
+<pre><code class="language-typescript">export const beforeSelect = (params, table) => {
   // Inject user_id filter for user-owned tables
   const ownedTables = ["notes", "todos", "files"];
   if (ownedTables.includes(table) && currentUserId) {
@@ -1716,9 +1729,9 @@ const db = await createEmbedded({ hooks });</code></pre>
           <span class="hook-category cat-data">data</span>
         </div>
         <div class="hook-body">
-          <div class="hook-sig">afterSelect?(table: string, rows: any[]): any</div>
+          <div class="hook-sig">afterSelect?(rows: any[], table: string): any</div>
           <div class="hook-desc">Pipe hook — called after rows are fetched. Return modified rows to filter/transform what the client receives.</div>
-<pre><code class="language-typescript">export const afterSelect = (table, rows) => {
+<pre><code class="language-typescript">export const afterSelect = (rows, table) => {
   if (table === "products") {
     // Remove internal cost fields
     return rows.map(({ internal_cost, ...r }) => r);
@@ -1808,13 +1821,13 @@ export const canAccess: Hooks["canAccess"] = ({ user, table, method }) => {
 };
 
 export const beforeInsert: Hooks["beforeInsert"] = (table, rows) => {};
-export const afterInsert:  Hooks["afterInsert"]  = (table, rows) => {};
+export const afterInsert:  Hooks["afterInsert"]  = (rows, table) => {};
 export const beforeUpdate: Hooks["beforeUpdate"] = (table, rows, changes) => {};
-export const afterUpdate:  Hooks["afterUpdate"]  = (table, rows) => {};
+export const afterUpdate:  Hooks["afterUpdate"]  = (rows, table) => {};
 export const beforeDelete: Hooks["beforeDelete"] = (table, rows) => {};
 export const afterDelete:  Hooks["afterDelete"]  = (table, rows) => {};
-export const beforeSelect: Hooks["beforeSelect"] = (table, params) => {};
-export const afterSelect:  Hooks["afterSelect"]  = (table, rows) => {};
+export const beforeSelect: Hooks["beforeSelect"] = (params, table) => {};
+export const afterSelect:  Hooks["afterSelect"]  = (rows, table) => {};
 
 export const sendEmail: Hooks["sendEmail"] = async ({ to, subject, html }) => {};
 
@@ -2141,7 +2154,7 @@ export const canAccess = ({ user, table, method }) => {
     return { error: "Authentication required" };
 };
 
-export const beforeSelect = (table, params) => {
+export const beforeSelect = (params, table) => {
   // Users can only see their own rows
   const ownedTables = ["todos", "notes", "files"];
   if (ownedTables.includes(table) && currentUser) {

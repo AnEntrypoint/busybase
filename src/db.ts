@@ -20,7 +20,8 @@ export const err = (msg: string, code = 400, hint = "") =>
   json({ data: null, error: { message: msg, hint, code } }, code);
 
 export const esc = (s: string) => String(s).replace(/'/g, "''");
-export const validId = (s: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
+const INTERNAL_TABLES = new Set(["_users", "_sessions", "_nonces", "_reset_tokens"]);
+export const validId = (s: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && !INTERNAL_TABLES.has(s.toLowerCase()) && !s.toLowerCase().startsWith("sqlite_");
 export const validIdent = (s: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
 export const assertIdent = (s: string, label: string): void => {
   if (!validIdent(s)) throw new TypeError(`Invalid ${label}: ${s}`);
@@ -41,6 +42,7 @@ export const initAuthTablesFor = async (client: Client) => {
   await client.execute(`CREATE TABLE IF NOT EXISTS _sessions (token TEXT, refresh TEXT, uid TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _nonces (nonce TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _reset_tokens (token TEXT, uid TEXT, exp INTEGER)`);
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON _users(email) WHERE email <> '' AND email IS NOT NULL`).catch(() => {});
 };
 
 export const tableExistsIn = async (client: Client, name: string): Promise<boolean> => {
@@ -321,8 +323,29 @@ const cmpExprArgs = (col: string, s: string, v: string, args: unknown[]): string
 
 export interface FilterArgs { sql: string; args: unknown[]; }
 
-export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
-  const skip = new Set(["select", "order", "limit", "offset", "vec", "count"]);
+const parseInList = (s: string): string[] => {
+  const out: string[] = [];
+  let cur = "", quoted = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quoted) {
+      if (ch === '"' && s[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else cur += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") { out.push(cur); cur = ""; }
+    else cur += ch;
+  }
+  out.push(cur);
+  return out;
+};
+
+export const toFilterArgs = (p: Record<string, string>, columns?: Set<string>): FilterArgs => {
+  const checkCol = (col: string): void => {
+    if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
+    if (columns && !columns.has(col)) throw new Error(`Unknown column in filter: ${col}`);
+  };
+  const skip = new Set(["select", "order", "limit", "offset", "vec", "count", "apikey"]);
   const parts: string[] = [];
   const args: unknown[] = [];
   for (const [k, val] of Object.entries(p)) {
@@ -330,18 +353,20 @@ export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
     if (k.includes("\0") || val.includes("\0")) throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
       const col = k.slice(3);
-      if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
-      const vals = val.split(",");
+      checkCol(col);
+      const vals = parseInList(val.replace(/^\(/, "").replace(/\)$/, ""));
       for (const v of vals) args.push(v);
       parts.push(`${qid(col)} IN (${vals.map(() => "?").join(",")})`); continue;
     }
     if (k === "or") {
-      const clauses = decodeURIComponent(val).split(",");
+      const rawClauses = val.startsWith("(") && val.endsWith(")") ? val.slice(1, -1) : val;
+      const clauses = rawClauses.split(",");
       const orParts = clauses.map(clause => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0) return null;
         const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = clause.slice(d2 + 1);
         if (!validId(col)) return null;
+        if (columns && !columns.has(col)) throw new Error(`Unknown column in filter: ${col}`);
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
         return s ? cmpExprArgs(col, s, v, args) : null;
       }).filter(Boolean);
@@ -351,7 +376,7 @@ export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
     if (k.startsWith("not.")) {
       const rest = k.slice(4), dot = rest.indexOf(".");
       const col = dot >= 0 ? rest.slice(0, dot) : rest, op = dot >= 0 ? rest.slice(dot + 1) : "eq";
-      if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
+      checkCol(col);
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
       if (!s) throw new Error(`Invalid operator in filter: ${op}`);
       parts.push(`NOT (${cmpExprArgs(col, s, val, args)})`); continue;
@@ -359,13 +384,15 @@ export const toFilterArgs = (p: Record<string, string>): FilterArgs => {
     const op = k.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is)\./)?.[1];
     if (!op) throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
-    if (!validId(col)) throw new Error(`Invalid column in filter: ${col}`);
+    checkCol(col);
     if (op === "like") { args.push(val); parts.push(`${qid(col)} LIKE ?`); }
     else if (op === "ilike") { args.push(val); parts.push(`LOWER(${qid(col)}) LIKE LOWER(?)`); }
     else if (op === "is") {
       const upper = val.trim().toUpperCase();
-      if (!["NULL", "TRUE", "FALSE"].includes(upper)) throw new Error(`Invalid is filter value: ${val}`);
-      parts.push(`${qid(col)} IS ${upper}`);
+      if (upper === "NULL") parts.push(`${qid(col)} IS NULL`);
+      else if (upper === "TRUE") parts.push(`${qid(col)} IN ('true','1')`);
+      else if (upper === "FALSE") parts.push(`${qid(col)} IN ('false','0')`);
+      else throw new Error(`Invalid is filter value: ${val}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
       parts.push(cmpExprArgs(col, s, val, args));

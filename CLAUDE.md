@@ -44,7 +44,7 @@ No sentinel rows needed — SQLite schema is defined by CREATE TABLE, not by dat
 `.vec(embedding, limit)` scores a JSON-encoded `vector` TEXT column against the query embedding using libSQL's native `vector_distance_cos`/`vector32` (`db.ts`: `vecSearch`), not a JS-level loop. Rows are fetched first (respecting any other filters), then parsed and filtered in JS to those with a syntactically valid vector of matching length — a mismatched length is excluded, never coerced, because `vector_distance_cos` throws for the whole query on a single length mismatch — and the surviving candidates are scored, sorted, and truncated to `limit` in one native SQL round-trip via `json_each`. `cosineDistance`/`parseVector` remain exported as standalone utilities (`parseVector` still used for the pre-filter) but no longer do the actual scoring. `dbInsertIn`/`dbUpdateIn` JSON-encode array/object values automatically, so `insert({ vector: [0.1, 0.2] })` stores valid JSON without the caller stringifying it.
 
 ## Hooks
-Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `beforeInsert`, `afterInsert`, `beforeUpdate`, `afterUpdate`). `pipeHook` treats `undefined`/`null` returns as pass-through and logs thrown errors instead of failing the request. `afterUpdate` transforms are persisted before the response; `afterSelect` transforms are response-only. The hooks file may use named exports, a default export, or a `hooks` export; it is loaded once at startup via `BUSYBASE_HOOKS`. The auth lifecycle hooks `onSignout` (logout), `onUserUpdate` (profile update), and `onIssueSession` (extra session fields are merged, token fields protected) are fired by `auth.ts`.
+Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `afterInsert`, `afterUpdate`). `pipeHook` treats `undefined`/`null` returns as pass-through and logs thrown errors instead of failing the request. `afterUpdate` transforms are persisted before the response; `afterSelect` transforms are response-only. The hooks file may use named exports, a default export, or a `hooks` export; it is loaded once at startup via `BUSYBASE_HOOKS`. The auth lifecycle hooks `onSignout` (logout), `onUserUpdate` (profile update), and `onIssueSession` (extra session fields are merged, token fields protected) are fired by `auth.ts`.
 
 ## GM Integration (optional embedding generation)
 
@@ -70,7 +70,7 @@ BusyBase Studio is a zero-dependency browser UI served directly from the running
 ### Studio Files (studio/)
 - `index.html` — Shell: sidebar nav (Tables/Auth/Realtime/SQL/Settings), dynamically loads panel modules into `#app` via ES module imports. No build step.
 - `tables.js` — Table browser: lists tables via `/studio/api/tables`, shows rows, supports inline cell edit, add row, delete row.
-- `auth.js` — User management: lists users from `/rest/v1/_users`, create user form posting to `/auth/v1/signup`.
+- `auth.js` — User management: lists users from `/studio/api/users`, create user form posting to `/auth/v1/signup`.
 - `realtime.js` — Live event log: WebSocket connection to `/realtime/v1/websocket`, scrolling log of INSERT/UPDATE/DELETE events with timestamp and payload.
 - `sql.js` — Query panel: table dropdown, SQL WHERE clause input, Run button, results table.
 - `settings.js` — Config viewer: fetches `/studio/config`, shows env var table and SDK usage snippet.
@@ -83,6 +83,7 @@ Panels may return a cleanup function from `render(container)`; the shell calls i
 - `GET /studio/*.js` — serves studio JS panel files
 - `GET /studio/config` — returns `{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
 - `GET /studio/api/tables` — returns `{ data: string[] }` of all table names via `tableNames()` from db.ts
+- `GET /studio/api/users` — returns `{ data }` of all `_users` rows with `pw` and `pubkey` stripped (`clean()`); gated like every `/studio*` route
 
 ## GUI
 

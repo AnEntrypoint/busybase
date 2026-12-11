@@ -23,7 +23,9 @@ jobs:
       - name: Run test suite
         run: |
           BUSYBASE_PORT=54329 bun run src/cli.ts serve &
-          for i in $(seq 1 30); do curl -sf http://localhost:54329/healthz >/dev/null && break; sleep 1; done
+          ready=0
+          for i in $(seq 1 30); do if curl -sf http://localhost:54329/healthz >/dev/null; then ready=1; break; fi; sleep 1; done
+          if [ "$ready" != "1" ]; then echo "server did not become ready"; exit 1; fi
           BUSYBASE_URL=http://localhost:54329 bun run src/cli.ts test
           kill %1 2>/dev/null || true
 

@@ -71,6 +71,14 @@
     "libsql-plugkit-client": "^0.0.10",
     "typescript": "5.9.3"
   },
+  "peerDependencies": {
+    "libsql-plugkit-client": "^0.0.10"
+  },
+  "peerDependenciesMeta": {
+    "libsql-plugkit-client": {
+      "optional": true
+    }
+  },
   "trustedDependencies": [
     "libsql-plugkit-client"
   ],

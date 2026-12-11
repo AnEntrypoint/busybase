@@ -180,7 +180,8 @@ var cors = {
 var json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { ...cors, ...extra } });
 var ok = (data, status = 200, extra = {}) => json({ data, error: null }, status, extra);
 var err = (msg, code = 400, hint = "") => json({ data: null, error: { message: msg, hint, code } }, code);
-var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && s !== "_users" && s !== "_sessions";
+var INTERNAL_TABLES = new Set(["_users", "_sessions", "_nonces", "_reset_tokens"]);
+var validId = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) && !INTERNAL_TABLES.has(s.toLowerCase()) && !s.toLowerCase().startsWith("sqlite_");
 var validIdent = (s) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
 var assertIdent = (s, label) => {
   if (!validIdent(s))
@@ -199,6 +200,7 @@ var initAuthTablesFor = async (client) => {
   await client.execute(`CREATE TABLE IF NOT EXISTS _sessions (token TEXT, refresh TEXT, uid TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _nonces (nonce TEXT, exp INTEGER)`);
   await client.execute(`CREATE TABLE IF NOT EXISTS _reset_tokens (token TEXT, uid TEXT, exp INTEGER)`);
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON _users(email) WHERE email <> '' AND email IS NOT NULL`).catch(() => {});
 };
 var tableExistsIn = async (client, name) => {
   const r = await client.execute({ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name=?", args: [name] });
@@ -454,8 +456,38 @@ var cmpExprArgs = (col, s, v, args) => {
   args.push(v);
   return `${qid(col)} ${s} ?`;
 };
-var toFilterArgs = (p) => {
-  const skip = new Set(["select", "order", "limit", "offset", "vec", "count"]);
+var parseInList = (s) => {
+  const out = [];
+  let cur = "", quoted = false;
+  for (let i = 0;i < s.length; i++) {
+    const ch = s[i];
+    if (quoted) {
+      if (ch === '"' && s[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"')
+        quoted = false;
+      else
+        cur += ch;
+    } else if (ch === '"')
+      quoted = true;
+    else if (ch === ",") {
+      out.push(cur);
+      cur = "";
+    } else
+      cur += ch;
+  }
+  out.push(cur);
+  return out;
+};
+var toFilterArgs = (p, columns) => {
+  const checkCol = (col) => {
+    if (!validId(col))
+      throw new Error(`Invalid column in filter: ${col}`);
+    if (columns && !columns.has(col))
+      throw new Error(`Unknown column in filter: ${col}`);
+  };
+  const skip = new Set(["select", "order", "limit", "offset", "vec", "count", "apikey"]);
   const parts = [];
   const args = [];
   for (const [k, val] of Object.entries(p)) {
@@ -465,16 +497,16 @@ var toFilterArgs = (p) => {
       throw new Error("Invalid filter: null byte not allowed");
     if (k.startsWith("in.")) {
       const col = k.slice(3);
-      if (!validId(col))
-        throw new Error(`Invalid column in filter: ${col}`);
-      const vals = val.split(",");
+      checkCol(col);
+      const vals = parseInList(val.replace(/^\(/, "").replace(/\)$/, ""));
       for (const v of vals)
         args.push(v);
       parts.push(`${qid(col)} IN (${vals.map(() => "?").join(",")})`);
       continue;
     }
     if (k === "or") {
-      const clauses = decodeURIComponent(val).split(",");
+      const rawClauses = val.startsWith("(") && val.endsWith(")") ? val.slice(1, -1) : val;
+      const clauses = rawClauses.split(",");
       const orParts = clauses.map((clause) => {
         const d1 = clause.indexOf("."), d2 = clause.indexOf(".", d1 + 1);
         if (d1 < 0 || d2 < 0)
@@ -482,6 +514,8 @@ var toFilterArgs = (p) => {
         const col = clause.slice(0, d1), op = clause.slice(d1 + 1, d2), v = clause.slice(d2 + 1);
         if (!validId(col))
           return null;
+        if (columns && !columns.has(col))
+          throw new Error(`Unknown column in filter: ${col}`);
         const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
         return s ? cmpExprArgs(col, s, v, args) : null;
       }).filter(Boolean);
@@ -493,8 +527,7 @@ var toFilterArgs = (p) => {
     if (k.startsWith("not.")) {
       const rest = k.slice(4), dot = rest.indexOf(".");
       const col = dot >= 0 ? rest.slice(0, dot) : rest, op = dot >= 0 ? rest.slice(dot + 1) : "eq";
-      if (!validId(col))
-        throw new Error(`Invalid column in filter: ${col}`);
+      checkCol(col);
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : op === "lte" ? "<=" : null;
       if (!s)
         throw new Error(`Invalid operator in filter: ${op}`);
@@ -505,8 +538,7 @@ var toFilterArgs = (p) => {
     if (!op)
       throw new Error(`Unsupported query parameter: ${k}`);
     const col = k.slice(op.length + 1);
-    if (!validId(col))
-      throw new Error(`Invalid column in filter: ${col}`);
+    checkCol(col);
     if (op === "like") {
       args.push(val);
       parts.push(`${qid(col)} LIKE ?`);
@@ -515,9 +547,14 @@ var toFilterArgs = (p) => {
       parts.push(`LOWER(${qid(col)}) LIKE LOWER(?)`);
     } else if (op === "is") {
       const upper = val.trim().toUpperCase();
-      if (!["NULL", "TRUE", "FALSE"].includes(upper))
+      if (upper === "NULL")
+        parts.push(`${qid(col)} IS NULL`);
+      else if (upper === "TRUE")
+        parts.push(`${qid(col)} IN ('true','1')`);
+      else if (upper === "FALSE")
+        parts.push(`${qid(col)} IN ('false','0')`);
+      else
         throw new Error(`Invalid is filter value: ${val}`);
-      parts.push(`${qid(col)} IS ${upper}`);
     } else {
       const s = op === "eq" ? "=" : op === "neq" ? "!=" : op === "gt" ? ">" : op === "gte" ? ">=" : op === "lt" ? "<" : "<=";
       parts.push(cmpExprArgs(col, s, val, args));
@@ -636,6 +673,8 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
   if (ip !== null && action !== "token" && RATE_LIMITED_ACTIONS.has(action) && authAttemptsLimiter.limited(`${ip}:${action}`)) {
     return err("Too many requests, please try again later", 429);
   }
+  if (action === "user" && (req.method === "PUT" || req.method === "PATCH") && B && Object.keys(B).length)
+    action = "update";
   if (action === "keypair" && req.method === "GET") {
     const nonce = crypto.randomUUID();
     await dbInsertIn(client, "_nonces", { nonce, exp: Date.now() + 60000 });
@@ -649,7 +688,9 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const exp = nonceRows[0]?.exp;
     if (!exp || exp < Date.now())
       return err("Invalid or expired nonce", 401);
-    await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    const nonceUsed = await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    if (Number(nonceUsed.rowsAffected) !== 1)
+      return err("Invalid or expired nonce", 401);
     let valid = false;
     try {
       const key = await importPubKey(pubkey);
@@ -674,8 +715,10 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
       u = { ...u, last_sign_in: now, updated: now };
     }
     const user = makeUser(u);
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr)
+      return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
   if (action === "signup") {
@@ -689,7 +732,13 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const signupHookErr = await fireHook("onSignup", makeUser(u));
     if (signupHookErr)
       return err(signupHookErr, 400);
-    await dbInsertIn(client, "_users", u);
+    try {
+      await dbInsertIn(client, "_users", u);
+    } catch (e) {
+      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
+        return err("User already registered", 400, "Check if user already exists");
+      throw e;
+    }
     return ok({ user: makeUser(u), session: null });
   }
   if (action === "token") {
@@ -719,8 +768,10 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const now = new Date().toISOString();
     await dbUpdateByIdIn(client, "_users", u.id, { last_sign_in: now, updated: now });
     const user = makeUser({ ...u, last_sign_in: now, updated: now });
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr)
+      return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
   if (action === "user") {
@@ -747,7 +798,7 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
       if (emailHookErr)
         return err(emailHookErr, 400);
     }
-    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...B.data || {} }), app_meta: JSON.stringify({ ...JSON.parse(u.app_meta || "{}"), ...B.app_metadata || {} }), updated: now };
+    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...B.data || {} }), app_meta: u.app_meta, updated: now };
     await dbUpdateByIdIn(client, "_users", u.id, merged);
     const updatedUser = makeUser({ ...u, ...merged });
     await fireHook("onUserUpdate", updatedUser, B);
@@ -769,7 +820,7 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
-      await dbInsertIn(client, "_reset_tokens", { token: resetToken, uid: users[0].id, exp: Date.now() + 60 * 60000 });
+      await dbInsertIn(client, "_reset_tokens", { token: await hashToken(resetToken), uid: users[0].id, exp: Date.now() + 60 * 60000 });
       await fireHook("onPasswordReset", email, resetToken);
       if (!hooks.onPasswordReset) {
         const siteUrl = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
@@ -785,13 +836,14 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
     const type = B.type ?? new URL(req.url).searchParams.get("type");
     const password = B.password;
     if (type === "recovery" && token) {
-      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [token]);
+      const tokenHash = await hashToken(String(token));
+      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [tokenHash]);
       const entry = entries[0];
       if (!entry || entry.exp < Date.now())
         return err("Invalid or expired token", 401);
       if (!password)
         return err("New password required");
-      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [token] });
+      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [tokenHash] });
       const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u)
@@ -835,9 +887,10 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
   const returnMinimal = prefer.includes("return=minimal");
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
+    const tableCols = await tableExistsIn(client, table) ? await getTableColumnsIn(client, table) : undefined;
     let filterArgs;
     try {
-      filterArgs = toFilterArgs(paramsHooked);
+      filterArgs = toFilterArgs(paramsHooked, tableCols);
     } catch (e) {
       return invalidFilter(e);
     }
@@ -859,10 +912,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
         return vecLimit;
       rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
     }
-    let knownCols = rows.length ? new Set(rows.flatMap((r) => Object.keys(r))) : null;
-    if (!knownCols && (paramsHooked.select && paramsHooked.select !== "*" || paramsHooked.order) && await tableExistsIn(client, table)) {
-      knownCols = await getTableColumnsIn(client, table);
-    }
+    const knownCols = rows.length ? new Set(rows.flatMap((r) => Object.keys(r))) : tableCols ?? null;
     if (paramsHooked.select && paramsHooked.select !== "*") {
       const requested = paramsHooked.select.split(",");
       const invalidSyntax = requested.filter((c) => !validId(c) && c !== "_distance");
@@ -874,18 +924,36 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       rows = rows.map((r) => Object.fromEntries(requested.map((c) => [c, r[c]])));
     }
     if (paramsHooked.order) {
-      const [col, dir] = paramsHooked.order.split(".");
-      if (!validId(col) && col !== "_distance")
-        return err(`Invalid column name in order: ${col}`);
-      if (knownCols && !knownCols.has(col) && col !== "_distance")
-        return err(`Unknown column in order: ${col}`);
-      const numCmp = (x, y) => {
+      const keys = paramsHooked.order.split(",").map((k) => k.trim()).filter(Boolean);
+      const parsed = [];
+      for (const k of keys) {
+        const [col, dir] = k.split(".");
+        if (!validId(col) && col !== "_distance")
+          return err(`Invalid column name in order: ${col}`);
+        if (knownCols && !knownCols.has(col) && col !== "_distance")
+          return err(`Unknown column in order: ${col}`);
+        parsed.push([col, dir !== "desc"]);
+      }
+      const cmp = (x, y) => {
+        if (x === y)
+          return 0;
+        if (x == null)
+          return 1;
+        if (y == null)
+          return -1;
         const nx = Number(x), ny = Number(y);
-        if (x !== "" && x != null && y !== "" && y != null && Number.isFinite(nx) && Number.isFinite(ny))
+        if (x !== "" && y !== "" && Number.isFinite(nx) && Number.isFinite(ny))
           return nx - ny;
         return x > y ? 1 : x < y ? -1 : 0;
       };
-      rows.sort((a, b) => dir === "desc" ? numCmp(b[col], a[col]) : numCmp(a[col], b[col]));
+      rows.sort((a, b) => {
+        for (const [col, asc] of parsed) {
+          const d = cmp(a[col], b[col]);
+          if (d)
+            return asc ? d : -d;
+        }
+        return 0;
+      });
     }
     const rawLimit = pageParam(paramsHooked.limit, "limit");
     if (rawLimit instanceof Response)
@@ -895,7 +963,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return rawOffset;
     const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
     const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
-    const page = clean(rows).slice(offset, offset + limit);
+    const page = rows.slice(offset, offset + limit);
     const rangeEnd = page.length ? offset + page.length - 1 : 0;
     const extra = {};
     if (paramsHooked.count === "exact" || prefer.includes("count=exact")) {
@@ -923,25 +991,31 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("Invalid column name after afterInsert hook");
     for (const row of rows)
       await ensureTableIn(client, table, row);
-    const tx = await client.transaction("write").catch(() => null);
-    if (tx) {
-      try {
+    try {
+      const tx = await client.transaction("write").catch(() => null);
+      if (tx) {
+        try {
+          for (const row of rows)
+            await dbInsertIn(client, table, row, tx);
+          await tx.commit();
+        } catch (e) {
+          await tx.rollback().catch(() => {});
+          throw e;
+        }
+      } else {
         for (const row of rows)
-          await dbInsertIn(client, table, row, tx);
-        await tx.commit();
-      } catch (e) {
-        await tx.rollback().catch(() => {});
-        throw e;
+          await dbInsertIn(client, table, row);
       }
-    } else {
-      for (const row of rows)
-        await dbInsertIn(client, table, row);
+    } catch (e) {
+      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
+        return err("Duplicate key value violates unique constraint", 409);
+      throw e;
     }
-    for (const row of clean(rows))
+    for (const row of rows)
       broadcast(table, "INSERT", row, null);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
-    return ok(clean(rows), 201);
+    return ok(rows, 201);
   }
   if (req.method === "PUT" || req.method === "PATCH") {
     let filterArgs;
@@ -954,12 +1028,17 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
+    const knownCols = await getTableColumnsIn(client, table);
+    try {
+      filterArgs = toFilterArgs(P, knownCols);
+    } catch (e) {
+      return invalidFilter(e);
+    }
     if (Array.isArray(B) || !isPlainRow(B))
       return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
     if (Object.keys(data).some((k) => !validId(k)))
       return err("Invalid column name");
-    const knownCols = await getTableColumnsIn(client, table);
     const unknownCols = Object.keys(data).filter((k) => k !== "id" && !knownCols.has(k));
     if (unknownCols.length)
       return err(`Unknown column in update: ${unknownCols.join(", ")}`);
@@ -984,10 +1063,10 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
     for (let i = 0;i < updated.length; i++)
-      broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
+      broadcast(table, "UPDATE", updated[i], existing[i]);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
-    return ok(clean(updated));
+    return ok(updated);
   }
   if (req.method === "DELETE") {
     let filterArgs;
@@ -1000,21 +1079,3614 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("No filter provided");
     if (!await openTblIn(client, table))
       return err("Table not found", 404);
+    try {
+      filterArgs = toFilterArgs(P, await getTableColumnsIn(client, table));
+    } catch (e) {
+      return invalidFilter(e);
+    }
     const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     const preErr = await fireHook("beforeDelete", table, toDelete);
     if (preErr)
       return err(preErr, 400);
     await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
     await fireHook("afterDelete", table, toDelete);
-    for (const row of clean(toDelete))
+    for (const row of toDelete)
       broadcast(table, "DELETE", null, row);
     if (returnMinimal)
       return new Response(null, { status: 204, headers: cors });
+    if (prefer.includes("return=representation"))
+      return ok(toDelete);
     return ok([]);
   }
   return err("Method not allowed", 405);
 };
 var handleRestDefault = (table, req, P, B, ip = "unknown") => handleRest(db, table, req, P, B, broadcastChange, ip);
+
+// studio/index.html
+var studio_default = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BusyBase Studio</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f8fafc; color: #1e293b; display: flex; height: 100vh; overflow: hidden; }
+    #sidebar { width: 220px; background: #1e293b; color: #e2e8f0; display: flex; flex-direction: column; padding: 0; flex-shrink: 0; }
+    #sidebar-header { padding: 20px 16px 16px; border-bottom: 1px solid #334155; }
+    #sidebar-header .logo { font-size: 18px; font-weight: 700; color: #fff; }
+    #sidebar-header .sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+    #nav { padding: 12px 8px; flex: 1; }
+    .nav-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; color: #94a3b8; margin-bottom: 2px; transition: background 0.15s, color 0.15s; user-select: none; }
+    .nav-item:hover { background: #334155; color: #e2e8f0; }
+    .nav-item.active { background: #6366f1; color: #fff; }
+    .nav-icon { font-size: 16px; width: 20px; text-align: center; }
+    #main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    #topbar { padding: 16px 24px; border-bottom: 1px solid #e2e8f0; background: #fff; display: flex; align-items: center; gap: 12px; }
+    #topbar-title { font-size: 16px; font-weight: 600; }
+    #app { flex: 1; padding: 24px; overflow: auto; }
+    #loading { color: #6b7280; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <div id="sidebar-header">
+      <div class="logo">BusyBase</div>
+      <div class="sub">Studio</div>
+    </div>
+    <nav id="nav">
+      <div class="nav-item active" data-panel="tables" role="button" tabindex="0" aria-current="page"><span class="nav-icon">&#9783;</span>Tables</div>
+      <div class="nav-item" data-panel="auth" role="button" tabindex="0"><span class="nav-icon">&#128100;</span>Auth</div>
+      <div class="nav-item" data-panel="realtime" role="button" tabindex="0"><span class="nav-icon">&#9889;</span>Realtime</div>
+      <div class="nav-item" data-panel="sql" role="button" tabindex="0"><span class="nav-icon">&#128269;</span>SQL</div>
+      <div class="nav-item" data-panel="settings" role="button" tabindex="0"><span class="nav-icon">&#9881;</span>Settings</div>
+    </nav>
+  </div>
+  <div id="main">
+    <div id="topbar">
+      <div id="topbar-title">Tables</div>
+    </div>
+    <div id="app"><div id="loading">Loading...</div></div>
+  </div>
+
+  <script type="module">
+    const panels = { tables: 'Tables', auth: 'Auth', realtime: 'Realtime', sql: 'SQL', settings: 'Settings' };
+    let currentPanel = 'tables';
+    let moduleCache = {};
+    let disposePanel = null;
+
+    const app = document.getElementById('app');
+    const topbarTitle = document.getElementById('topbar-title');
+
+    async function loadPanel(name) {
+      if (disposePanel) { try { disposePanel(); } catch {} disposePanel = null; }
+      topbarTitle.textContent = panels[name];
+      app.innerHTML = '<div id="loading">Loading...</div>';
+      try {
+        if (!moduleCache[name]) {
+          moduleCache[name] = await import(\`./\${name}.js\`);
+        }
+        app.innerHTML = '';
+        const cleanup = await moduleCache[name].render(app);
+        if (typeof cleanup === 'function') disposePanel = cleanup;
+      } catch (e) {
+        const errBox = document.createElement('div');
+        errBox.style.color = '#ef4444';
+        errBox.textContent = \`Error loading panel: \${e.message}\`;
+        app.replaceChildren(errBox);
+      }
+    }
+
+    document.querySelectorAll('.nav-item').forEach(el => {
+      const activate = () => {
+        document.querySelectorAll('.nav-item').forEach(n => { n.classList.remove('active'); n.removeAttribute('aria-current'); });
+        el.classList.add('active');
+        el.setAttribute('aria-current', 'page');
+        currentPanel = el.dataset.panel;
+        loadPanel(currentPanel);
+      };
+      el.addEventListener('click', activate);
+      el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
+    });
+
+    loadPanel(currentPanel);
+  </script>
+</body>
+</html>
+`;
+
+// studio/auth.js
+var auth_default = `import { esc, apiJson } from './util.js';
+
+export async function render(container) {
+  let users = [], email = '', password = '', message = '';
+
+  const loadUsers = async () => {
+    try {
+      const r = await fetch('/studio/api/users');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
+      users = j.data || [];
+    } catch (e) { users = []; message = \`Failed to load users: \${e.message}\`; }
+  };
+
+  const draw = () => {
+    container.innerHTML = \`
+      <div>
+        <div style="font-size:20px;font-weight:700;margin-bottom:16px">Users</div>
+        \${message ? \`<div style="padding:8px 12px;background:\${message.startsWith('Error')?'#fee2e2':'#d1fae5'};border-radius:6px;margin-bottom:12px;font-size:13px">\${esc(message)}</div>\` : ''}
+        <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:24px">
+          <thead><tr style="background:#f9fafb">
+            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">ID</th>
+            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Email</th>
+            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Role</th>
+            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Created</th>
+          </tr></thead>
+          <tbody>
+            \${users.length === 0 ? '<tr><td colspan="4" style="padding:12px 8px;color:#6b7280;border:1px solid #e5e7eb">No users found</td></tr>' :
+              users.map(u => \`<tr>
+                <td style="padding:8px;border:1px solid #e5e7eb;font-family:monospace;font-size:11px">\${esc(u.id)}</td>
+                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.email)}</td>
+                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.role||'authenticated')}</td>
+                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.created)}</td>
+              </tr>\`).join('')}
+          </tbody>
+        </table>
+
+        <div style="padding:16px;background:#f9fafb;border-radius:8px;max-width:400px">
+          <div style="font-weight:600;margin-bottom:12px">Create User</div>
+          <div style="margin-bottom:8px">
+            <label style="display:block;font-size:13px;margin-bottom:4px">Email</label>
+            <input id="auth-email" type="email" value="\${esc(email)}" placeholder="user@example.com"
+              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
+          </div>
+          <div style="margin-bottom:12px">
+            <label style="display:block;font-size:13px;margin-bottom:4px">Password</label>
+            <input id="auth-password" type="password" value="\${esc(password)}" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
+              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
+          </div>
+          <button id="auth-submit"
+            style="padding:8px 16px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px">
+            Create User
+          </button>
+        </div>
+      </div>\`;
+
+    container.querySelector('#auth-email').addEventListener('input', e => { email = e.target.value; });
+    container.querySelector('#auth-password').addEventListener('input', e => { password = e.target.value; });
+    container.querySelector('#auth-submit').addEventListener('click', async () => {
+      if (!email || !password) { message = 'Error: Email and password required'; draw(); return; }
+      const { status, body: j } = await apiJson('/auth/v1/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      if (j.error) { message = \`Error: \${j.error.message}\`; draw(); return; }
+      if (status >= 400) { message = \`Error: HTTP \${status}\`; draw(); return; }
+      message = \`Created user: \${email}\`; email = ''; password = '';
+      await loadUsers(); draw();
+    });
+  };
+
+  await loadUsers();
+  draw();
+}
+`;
+
+// studio/realtime.js
+var realtime_default = `import { esc } from './util.js';
+
+export function render(container) {
+  let ws = null, events = [], connected = false;
+
+  const draw = () => {
+    const scroller = container.querySelector('#rt-events');
+    const scrollTop = scroller ? scroller.scrollTop : 0;
+    container.innerHTML = \`
+      <div style="height:100%;display:flex;flex-direction:column">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
+          <div style="font-size:20px;font-weight:700">Realtime Events</div>
+          <span style="padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;background:\${connected?'#d1fae5':'#fee2e2'};color:\${connected?'#065f46':'#991b1b'}">
+            \${connected ? 'Connected' : 'Disconnected'}
+          </span>
+          <button id="rt-clear" style="margin-left:auto;padding:4px 12px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px">Clear</button>
+          <button id="rt-toggle" style="padding:4px 12px;background:\${connected?'#fee2e2':'#d1fae5'};border:1px solid \${connected?'#fca5a5':'#6ee7b7'};border-radius:6px;cursor:pointer;font-size:13px">
+            \${connected ? 'Disconnect' : 'Connect'}
+          </button>
+          <input id="rt-table" placeholder="table name" aria-label="Table name to subscribe" style="padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px" />
+          <button id="rt-subscribe" style="padding:4px 12px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px">Subscribe</button>
+        </div>
+        <div id="rt-events" style="flex:1;overflow:auto;background:#0f172a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px">
+          \${events.length === 0 ? '<div style="color:#475569">Waiting for events...</div>' :
+            events.map(e => \`<div style="margin-bottom:6px;color:#e2e8f0">
+              <span style="color:#64748b">\${e.ts}</span>
+              <span style="color:\${e.type==='INSERT'?'#34d399':e.type==='UPDATE'?'#fbbf24':e.type==='DELETE'?'#f87171':'#a78bfa'};margin:0 6px">\${e.type}</span>
+              <span style="color:#7dd3fc">\${esc(e.table||'*')}</span>
+              <span style="color:#94a3b8;margin-left:6px">\${esc(JSON.stringify(e.payload))}</span>
+            </div>\`).join('')}
+        </div>
+      </div>\`;
+
+    const restored = container.querySelector('#rt-events');
+    if (restored) restored.scrollTop = scrollTop;
+    container.querySelector('#rt-clear').addEventListener('click', () => { events = []; draw(); });
+    container.querySelector('#rt-toggle').addEventListener('click', () => {
+      if (connected) disconnect(); else connect();
+    });
+    container.querySelector('#rt-subscribe')?.addEventListener('click', () => {
+      const input = container.querySelector('#rt-table');
+      const t = input?.value.trim();
+      if (!t || !ws) return;
+      ws.send(JSON.stringify({ type: 'subscribe', table: t }));
+      input.value = '';
+    });
+  };
+
+  const subscribeToTables = async () => {
+    const r = await fetch('/studio/api/tables');
+    if (!r.ok) return;
+    const j = await r.json();
+    const tables = (j.data || []).filter(t => !t.startsWith('_'));
+    if (!ws) return;
+    for (const t of tables) { if (!ws) return; ws.send(JSON.stringify({ type: 'subscribe', table: t })); }
+  };
+
+  const connect = () => {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(\`\${proto}//\${location.host}/realtime/v1/websocket\`);
+    ws.onopen = () => {
+      connected = true;
+      subscribeToTables();
+      draw();
+    };
+    ws.onmessage = e => {
+      try {
+        const msg = JSON.parse(e.data);
+        events.unshift({
+          ts: new Date().toLocaleTimeString(),
+          type: msg.eventType || msg.event,
+          table: msg.table || '',
+          payload: msg.new || msg.old || msg
+        });
+        if (events.length > 200) events = events.slice(0, 200);
+        draw();
+      } catch {}
+    };
+    ws.onclose = () => { connected = false; ws = null; draw(); };
+    ws.onerror = () => { connected = false; draw(); };
+  };
+
+  const disconnect = () => { if (ws) { ws.close(); ws = null; } connected = false; draw(); };
+
+  draw();
+  connect();
+  return () => disconnect();
+}
+`;
+
+// studio/settings.js
+var settings_default = `import { esc } from './util.js';
+
+export async function render(container) {
+  let config = null, error = null;
+
+  const r = await fetch('/studio/config');
+  if (r.ok) { const j = await r.json(); config = j.data || j; }
+  else { error = 'Failed to load config'; }
+
+  const origin = location.origin;
+
+  container.innerHTML = \`
+    <div>
+      <div style="font-size:20px;font-weight:700;margin-bottom:16px">Settings</div>
+      \${error ? \`<div style="color:#ef4444;margin-bottom:12px">\${esc(error)}</div>\` : ''}
+      \${config ? \`
+        <div style="margin-bottom:24px">
+          <div style="font-weight:600;margin-bottom:8px">Server Configuration</div>
+          <table style="border-collapse:collapse;font-size:13px;min-width:400px">
+            <thead><tr style="background:#f9fafb">
+              <th style="text-align:left;padding:8px 12px;border:1px solid #e5e7eb">Key</th>
+              <th style="text-align:left;padding:8px 12px;border:1px solid #e5e7eb">Value</th>
+            </tr></thead>
+            <tbody>
+              \${Object.entries(config).map(([k,v]) => \`<tr>
+                <td style="padding:8px 12px;border:1px solid #e5e7eb;font-family:monospace;font-weight:600">\${esc(k)}</td>
+                <td style="padding:8px 12px;border:1px solid #e5e7eb;font-family:monospace">\${esc(v)}</td>
+              </tr>\`).join('')}
+            </tbody>
+          </table>
+        </div>
+      \` : ''}
+
+      <div style="margin-bottom:24px">
+        <div style="font-weight:600;margin-bottom:8px">SDK Quick Start</div>
+        <pre style="background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;font-size:12px;overflow:auto"><code>import { createClient } from 'busybase';
+
+const db = createClient('\${origin}', 'your-anon-key');
+
+// Email auth
+const { data: { user } } = await db.auth.signUp({ email: 'user@example.com', password: 'password' });
+const { data: { session } } = await db.auth.signInWithPassword({ email: 'user@example.com', password: 'password' });
+
+// CRUD
+const { data } = await db.from('todos').select('*');
+await db.from('todos').insert({ id: crypto.randomUUID(), title: 'Hello' });
+await db.from('todos').update({ title: 'Updated' }).eq('id', '...');
+await db.from('todos').delete().eq('id', '...');
+
+// Realtime
+db.channel('changes')
+  .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'todos' }, row => console.log('New:', row))
+  .subscribe();</code></pre>
+      </div>
+
+      <div>
+        <div style="font-weight:600;margin-bottom:8px">Embedded Mode</div>
+        <pre style="background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;font-size:12px;overflow:auto"><code>import { createEmbedded } from 'busybase/embedded';
+
+const db = await createEmbedded({ dir: './data' });
+const { data } = await db.from('items').select('*');</code></pre>
+      </div>
+    </div>\`;
+}
+`;
+
+// studio/sql.js
+var sql_default = `import { esc } from './util.js';
+
+export async function render(container) {
+  let tables = [], selected = '', filter = '', rows = [], cols = [], error = null, loading = false;
+
+  const loadTables = async () => {
+    const r = await fetch('/studio/api/tables');
+    if (!r.ok) return;
+    const j = await r.json();
+    tables = (j.data || []).filter(t => !t.startsWith('_'));
+    if (tables.length > 0 && !selected) selected = tables[0];
+  };
+
+  const runQuery = async () => {
+    if (!selected) return;
+    loading = true; error = null; draw();
+    const rawFilter = filter.trim().replace(/^\\?/, '');
+    const url = rawFilter ? \`/rest/v1/\${encodeURIComponent(selected)}?\${rawFilter}\` : \`/rest/v1/\${encodeURIComponent(selected)}\`;
+    const r = await fetch(encodeURI(url));
+    const j = await r.json().catch(() => ({}));
+    if (j.error) { error = j.error.message; rows = []; cols = []; }
+    else if (!r.ok) { error = \`HTTP \${r.status}\`; rows = []; cols = []; }
+    else {
+      rows = j.data || [];
+      cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
+    }
+    loading = false; draw();
+  };
+
+  const draw = () => {
+    container.innerHTML = \`
+      <div>
+        <div style="font-size:20px;font-weight:700;margin-bottom:16px">Query</div>
+        <div style="display:flex;gap:8px;margin-bottom:12px;align-items:flex-end">
+          <div>
+            <label style="display:block;font-size:12px;color:#6b7280;margin-bottom:4px">Table</label>
+            <select id="sql-table" style="padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;min-width:160px">
+              \${tables.map(t => \`<option value="\${esc(t)}" \${t===selected?'selected':''}>\${esc(t)}</option>\`).join('')}
+            </select>
+          </div>
+          <div style="flex:1">
+            <label style="display:block;font-size:12px;color:#6b7280;margin-bottom:4px">Filter (e.g. eq.name=Alice)</label>
+            <input id="sql-filter" value="\${esc(filter)}" placeholder="eq.status=active"
+              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
+          </div>
+          <button id="sql-run" style="padding:8px 20px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px;white-space:nowrap">
+            \${loading ? 'Running...' : 'Run'}
+          </button>
+        </div>
+        \${error ? \`<div style="padding:8px 12px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:12px;font-size:13px">Error: \${esc(error)}</div>\` : ''}
+        \${rows.length === 0 && !error ? '<div style="color:#6b7280;font-size:13px">No results. Select a table and click Run.</div>' : ''}
+        \${rows.length > 0 ? \`
+          <div style="overflow:auto">
+            <div style="font-size:12px;color:#6b7280;margin-bottom:6px">\${rows.length} row\${rows.length===1?'':'s'}</div>
+            <table style="width:100%;border-collapse:collapse;font-size:12px">
+              <thead><tr style="background:#f9fafb">
+                \${cols.map(c => \`<th style="text-align:left;padding:6px 8px;border:1px solid #e5e7eb;white-space:nowrap">\${esc(c)}</th>\`).join('')}
+              </tr></thead>
+              <tbody>
+                \${rows.map(row => \`<tr>\${cols.map(c => \`<td style="padding:6px 8px;border:1px solid #e5e7eb;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\${esc(row[c])}</td>\`).join('')}</tr>\`).join('')}
+              </tbody>
+            </table>
+          </div>
+        \` : ''}
+      </div>\`;
+
+    container.querySelector('#sql-table')?.addEventListener('change', e => { selected = e.target.value; });
+    container.querySelector('#sql-filter')?.addEventListener('input', e => { filter = e.target.value; });
+    container.querySelector('#sql-filter')?.addEventListener('keydown', e => { if (e.key === 'Enter') runQuery(); });
+    container.querySelector('#sql-run')?.addEventListener('click', runQuery);
+  };
+
+  await loadTables();
+  draw();
+}
+`;
+
+// studio/tables.js
+var tables_default = `import { esc } from './util.js';
+
+const BASE = '/rest/v1';
+
+async function fetchTables() {
+  const r = await fetch('/studio/api/tables');
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
+  return (j.data || []).filter(t => !t.startsWith('_'));
+}
+
+async function fetchRows(table) {
+  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?count=exact&limit=1000\`);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
+  return j.data || [];
+}
+
+async function deleteRow(table, id) {
+  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?eq.id=\${encodeURIComponent(id)}\`, { method: 'DELETE' });
+  const j = await r.json().catch(() => ({}));
+  return j.error ? j.error.message : null;
+}
+
+async function addRow(table, row) {
+  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}\`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(row)
+  });
+  const j = await r.json().catch(() => ({}));
+  return j.error ? j.error.message : null;
+}
+
+async function updateRow(table, id, key, value) {
+  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?eq.id=\${encodeURIComponent(id)}\`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ [key]: value })
+  });
+  const j = await r.json().catch(() => ({}));
+  return j.error ? j.error.message : null;
+}
+
+export async function render(container) {
+  let tables = [], selected = null, rows = [], editCell = null, newRow = {}, message = '';
+
+  const refresh = async () => {
+    if (!selected) return;
+    try { rows = await fetchRows(selected); }
+    catch (e) { message = \`Failed to load rows: \${e.message}\`; rows = []; }
+  };
+
+  const draw = () => {
+    const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
+    container.innerHTML = \`
+      <div style="display:flex;gap:12px;height:100%">
+        <div style="width:180px;border-right:1px solid #e5e7eb;padding-right:12px">
+          <div style="font-weight:600;margin-bottom:8px">Tables</div>
+          \${tables.map(t => \`<div data-table="\${esc(t)}" style="cursor:pointer;padding:4px 8px;border-radius:6px;background:\${t===selected?'#6366f1':'transparent'};color:\${t===selected?'#fff':'inherit'}">\${esc(t)}</div>\`).join('')}
+        </div>
+        <div style="flex:1;overflow:auto">
+          \${!selected ? '<div style="color:#6b7280">Select a table</div>' + (message ? \`<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">\${esc(message)}</div>\` : '') : \`
+            <div style="font-weight:600;margin-bottom:8px">\${esc(selected)} <span style="font-size:12px;color:#6b7280">(\${rows.length} rows)</span></div>
+            \${message ? \`<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">\${esc(message)}</div>\` : ''}
+            \${rows.length === 0 ? '<div style="color:#6b7280">No rows</div>' : \`
+              <table style="width:100%;border-collapse:collapse;font-size:13px">
+                <thead><tr style="background:#f9fafb">\${cols.map(c=>\`<th style="text-align:left;padding:6px 8px;border:1px solid #e5e7eb">\${esc(c)}</th>\`).join('')}<th style="border:1px solid #e5e7eb">Actions</th></tr></thead>
+                <tbody>\${rows.map(row => \`<tr>\${cols.map(c => {
+                  const isEdit = editCell && editCell.id === row.id && editCell.col === c;
+                  return \`<td style="padding:4px 8px;border:1px solid #e5e7eb" data-row="\${esc(row.id)}" data-col="\${esc(c)}">
+                    \${isEdit ? \`<input value="\${esc(row[c])}" data-save="\${esc(row.id)}" data-key="\${esc(c)}" style="width:100%;border:1px solid #6366f1;border-radius:3px;padding:2px 4px" />\` : \`<span data-edit="\${esc(row.id)}" data-editcol="\${esc(c)}" style="cursor:pointer">\${esc(row[c])}</span>\`}
+                  </td>\`;
+                }).join('')}<td style="padding:4px 8px;border:1px solid #e5e7eb"><button data-del="\${esc(row.id)}" style="color:#ef4444;background:none;border:none;cursor:pointer">Delete</button></td></tr>\`).join('')}</tbody>
+              </table>
+            \`}
+            <div style="margin-top:16px;padding:12px;background:#f9fafb;border-radius:8px">
+              <div style="font-weight:600;margin-bottom:8px">Add Row</div>
+              \${cols.filter(c=>c!=='id'&&c!=='vector').map(c=>\`<input placeholder="\${esc(c)}" data-newkey="\${esc(c)}" value="\${esc(newRow[c]||'')}" style="margin:4px;padding:6px 8px;border:1px solid #e5e7eb;border-radius:6px" />\`).join('')}
+              <button data-addrow="1" style="margin:4px;padding:6px 12px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer">Add</button>
+            </div>
+          \`}
+        </div>
+      </div>\`;
+
+    container.querySelectorAll('[data-table]').forEach(el => el.addEventListener('click', async () => {
+      selected = el.dataset.table; editCell = null; newRow = {}; message = ''; await refresh(); draw();
+    }));
+    container.querySelectorAll('[data-del]').forEach(el => el.addEventListener('click', async () => {
+      message = await deleteRow(selected, el.dataset.del) || '';
+      await refresh(); draw();
+    }));
+    container.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', () => {
+      editCell = { id: el.dataset.edit, col: el.dataset.editcol }; draw();
+    }));
+    container.querySelectorAll('[data-save]').forEach(inp => {
+      let saving = false;
+      const save = async () => {
+        if (saving) return;
+        saving = true;
+        message = await updateRow(selected, inp.dataset.save, inp.dataset.key, inp.value) || '';
+        await refresh(); editCell = null; draw();
+      };
+      inp.addEventListener('blur', save);
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Enter') save();
+        if (e.key === 'Escape') { saving = true; editCell = null; inp.blur(); draw(); }
+      });
+    });
+    container.querySelectorAll('[data-newkey]').forEach(inp => inp.addEventListener('input', () => { newRow[inp.dataset.newkey] = inp.value; }));
+    container.querySelector('[data-addrow]')?.addEventListener('click', async () => {
+      if (!selected) return;
+      message = await addRow(selected, { id: crypto.randomUUID(), ...newRow }) || '';
+      await refresh(); if (!message) newRow = {}; draw();
+    });
+  };
+
+  try {
+    tables = await fetchTables();
+    if (tables.length && !selected) { selected = tables[0]; await refresh(); }
+  } catch (e) { message = \`Failed to load tables: \${e.message}\`; }
+  draw();
+}
+`;
+
+// studio/util.js
+var util_default = `export function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+export async function apiJson(url, opts) {
+  const r = await fetch(url, opts);
+  const body = await r.json().catch(() => ({}));
+  return { status: r.status, ok: r.ok, body };
+}
+`;
+
+// src/gui.html
+var gui_default = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>BusyBase</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/anentrypoint-design@1.0.34/dist/247420.css"/>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif}
+  .bb-nav-item{padding:.5rem 1rem;cursor:pointer;border-radius:.375rem;margin:.1rem .5rem;font-size:.875rem}
+  .bb-nav-item:hover{background:rgba(127,127,127,.12)}
+  .bb-nav-item.active{background:var(--ds-accent,#6366f1);color:#fff}
+  .bb-cell-edit{outline:none;background:transparent;width:100%;font-size:.85rem;padding:2px 4px}
+  .bb-toasts{position:fixed;bottom:1.5rem;right:1.5rem;z-index:999;display:flex;flex-direction:column;gap:.5rem;max-width:320px}
+  pre{background:#1e1e2e;color:#cdd6f4;padding:1rem;border-radius:.5rem;overflow:auto;font-size:.8rem;max-height:300px}
+  .bb-editable-table{width:100%;border-collapse:collapse;font-size:.85rem}
+  .bb-editable-table th,.bb-editable-table td{padding:.4rem .6rem;white-space:nowrap;text-align:left;border-bottom:1px solid rgba(127,127,127,.15)}
+  .bb-data-layout{display:flex;gap:1rem;height:100%}
+  .bb-data-side{width:12rem;flex-shrink:0}
+  @media (max-width:640px){.bb-data-layout{flex-direction:column;height:auto}.bb-data-side{width:auto}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { h, webjsx, mount, components, initTheme } from "https://cdn.jsdelivr.net/npm/anentrypoint-design@1.0.34/dist/247420.js";
+const { Btn, TextField, Alert, Panel, Topbar, Side, AppShell } = components;
+
+const S = {
+  tab: "data",
+  tables: [],
+  activeTable: null,
+  rows: [],
+  schema: [],
+  toasts: [],
+  loading: false,
+  sql: "",
+  sqlResult: null,
+  logs: [],
+  editCell: null,
+  newRow: {},
+  newFieldName: "",
+  totalRows: 0,
+  loadError: "",
+  newTableName: "",
+  filter: "",
+  session: null,
+  loginEmail: "", loginPass: "", loginError: "",
+};
+
+const BASE = location.origin;
+let render;
+
+const api = async (path, opts = {}) => {
+  const headers = { "Content-Type": "application/json", apikey: "local", ...(S.session ? { Authorization: \`Bearer \${S.session.access_token}\` } : {}) };
+  try {
+    const r = await fetch(BASE + path, { ...opts, headers: { ...headers, ...opts.headers } });
+    const text = await r.text().catch(() => "");
+    let j;
+    try { j = text ? JSON.parse(text) : { data: null, error: null }; }
+    catch { j = { data: null, error: { message: text || \`HTTP \${r.status}\` } }; }
+    log(\`\${opts.method || "GET"} \${path}\`, j);
+    return j;
+  } catch(e) { log("ERROR", e.message); return { error: { message: e.message } }; }
+};
+
+const toast = (msg, kind = "info") => {
+  const id = Date.now();
+  S.toasts.push({ id, msg, kind });
+  render();
+  setTimeout(() => { S.toasts = S.toasts.filter(t => t.id !== id); render(); }, 3000);
+};
+
+const redact = (v) => {
+  if (Array.isArray(v)) return v.map(redact);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, val]) => [k, (k === "access_token" || k === "refresh_token") ? "[redacted]" : redact(val)]));
+  return v;
+};
+
+const log = (label, data) => {
+  S.logs.unshift({ ts: new Date().toLocaleTimeString(), label, data: JSON.stringify(redact(data), null, 2) });
+  if (S.logs.length > 50) S.logs.pop();
+};
+
+const saveSession = (s) => {
+  S.session = s;
+  try {
+    if (s) localStorage.setItem("_bb_gui_session", JSON.stringify(s));
+    else localStorage.removeItem("_bb_gui_session");
+  } catch {}
+};
+
+const unionKeys = (rows) => [...new Set(rows.flatMap(r => Object.keys(r)))];
+
+const load = async (table, append = false) => {
+  S.activeTable = table; S.loading = true; S.loadError = ""; if (!append) { S.newRow = {}; S.editCell = null; } render();
+  const offset = append ? S.rows.length : 0;
+  const r = await api(\`/rest/v1/\${encodeURIComponent(table)}?count=exact&limit=1000&offset=\${offset}\`);
+  S.loading = false;
+  if (r.error) { S.loadError = r.error.message || "Failed to load rows"; if (!append) { S.rows = []; S.schema = []; S.totalRows = 0; } render(); return; }
+  const page = Array.isArray(r.data) ? r.data : [];
+  S.rows = append ? [...S.rows, ...page] : page;
+  S.totalRows = typeof r.count === "number" ? r.count : S.rows.length;
+  S.schema = unionKeys(S.rows);
+  render();
+};
+
+const loadTables = async () => {
+  let stored = [];
+  try { stored = JSON.parse(localStorage.getItem("_bb_gui_tables") || "[]"); } catch { stored = []; }
+  if (!Array.isArray(stored)) stored = [];
+  const r = await api("/studio/api/tables");
+  if (Array.isArray(r.data)) {
+    const server = r.data.filter(t => !String(t).startsWith("_"));
+    S.tables = [...stored.filter(t => server.includes(t)), ...server.filter(t => !stored.includes(t))];
+    saveTables();
+  } else {
+    S.tables = stored;
+  }
+  render();
+};
+
+const saveTables = () => localStorage.setItem("_bb_gui_tables", JSON.stringify(S.tables));
+
+const addTable = async (rawName) => {
+  const name = String(rawName || "").trim();
+  if (!name) return;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === "_users" || name === "_sessions") { toast(\`Invalid table name: \${name}\`, "danger"); return; }
+  if (S.tables.includes(name)) { toast("Table already listed", "warning"); return; }
+  S.tables.push(name); saveTables();
+  await load(name);
+};
+
+const removeTable = (name) => {
+  S.tables = S.tables.filter(t => t !== name);
+  if (S.activeTable === name) { S.activeTable = S.tables[0] || null; S.rows = []; S.schema = []; }
+  saveTables(); render();
+};
+
+const tryLogin = async () => {
+  const r = await api("/auth/v1/token", { method: "POST", body: JSON.stringify({ email: S.loginEmail, password: S.loginPass }) });
+  if (r.error) { S.loginError = r.error.message; render(); return; }
+  saveSession(r.data?.session || null);
+  S.loginPass = "";
+  S.loginError = ""; render();
+};
+
+const tryKeypairLogin = async () => {
+  if (localStorage.getItem("_bb_privkey") && localStorage.getItem("_bb_pubkey")) {
+    if (await tryRestoreKeypair()) return;
+    S.loginError = "Saved keypair sign-in failed \u2014 your existing keys were not overwritten"; render(); return;
+  }
+  const kpRaw = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const [pub, priv] = await Promise.all([
+    crypto.subtle.exportKey("raw", kpRaw.publicKey),
+    crypto.subtle.exportKey("pkcs8", kpRaw.privateKey),
+  ]);
+  const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const pubkey = b64(pub), privkey = b64(priv);
+  localStorage.setItem("_bb_pubkey", pubkey); localStorage.setItem("_bb_privkey", privkey);
+  const nr = await api("/auth/v1/keypair");
+  const nonce = nr.data?.nonce;
+  const sig = b64(await crypto.subtle.sign("Ed25519", kpRaw.privateKey, new TextEncoder().encode(nonce)));
+  const r = await api("/auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature: sig }) });
+  if (r.error) { S.loginError = r.error.message; render(); return; }
+  saveSession(r.data?.session || null); S.loginError = ""; render();
+};
+
+const tryRestoreKeypair = async () => {
+  try {
+    const pubkey = localStorage.getItem("_bb_pubkey"), privkey = localStorage.getItem("_bb_privkey");
+    if (!pubkey || !privkey) return false;
+    const nr = await api("/auth/v1/keypair");
+    const nonce = nr.data?.nonce;
+    if (!nonce) return false;
+    const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+    const privCrypto = await crypto.subtle.importKey("pkcs8", unb64(privkey), { name: "Ed25519" }, false, ["sign"]);
+    const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+    const sig = b64(await crypto.subtle.sign("Ed25519", privCrypto, new TextEncoder().encode(nonce)));
+    const r = await api("/auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature: sig }) });
+    if (r.data?.session) { saveSession(r.data.session); render(); return true; }
+  } catch {}
+  return false;
+};
+
+const boot = async () => {
+  try {
+    const raw = localStorage.getItem("_bb_gui_session");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now())) {
+        S.session = saved;
+        const u = await api("/auth/v1/user");
+        if (u.data?.user) saveSession({ ...saved, user: u.data.user });
+        else saveSession(null);
+      }
+    }
+  } catch {}
+  if (!S.session) await tryRestoreKeypair();
+  render();
+};
+
+const DataTab = () => {
+  const cols = S.schema.filter(c => c !== "vector");
+  const filtered = S.filter
+    ? S.rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(S.filter.toLowerCase())))
+    : S.rows;
+
+  const insertRow = async () => {
+    if (!S.activeTable || !Object.keys(S.newRow).length) return;
+    const r = await api(\`/rest/v1/\${encodeURIComponent(S.activeTable)}\`, { method: "POST", body: JSON.stringify(S.newRow) });
+    if (r.error) { toast(r.error.message, "danger"); return; }
+    S.newRow = {}; toast("Inserted"); await load(S.activeTable);
+  };
+
+  const deleteRow = async (row) => {
+    if (row.id == null) { toast("Row has no id; cannot delete by id", "danger"); return; }
+    const r = await api(\`/rest/v1/\${encodeURIComponent(S.activeTable)}?eq.id=\${encodeURIComponent(row.id)}\`, { method: "DELETE" });
+    if (r.error) { toast(r.error.message || "Delete failed", "danger"); return; }
+    toast("Deleted"); await load(S.activeTable);
+  };
+
+  const saveCell = async (row, col, val) => {
+    if (row.id == null) { toast("Row has no id; cannot edit by id", "danger"); S.editCell = null; render(); return; }
+    const r = await api(\`/rest/v1/\${encodeURIComponent(S.activeTable)}?eq.id=\${encodeURIComponent(row.id)}\`, { method: "PATCH", body: JSON.stringify({ [col]: val }) });
+    S.editCell = null;
+    if (r.error) { toast(r.error.message || "Save failed", "danger"); render(); return; }
+    toast("Saved"); await load(S.activeTable);
+  };
+
+  return h("div", { class: "bb-data-layout" },
+    h("div", { class: "bb-data-side" },
+      h("div", { style: "display:flex;gap:.5rem;margin-bottom:.75rem" },
+        TextField({ value: S.newTableName, placeholder: "table name", key: "new-tbl",
+          onInput: v => { S.newTableName = v; } }),
+        Btn({ variant: "primary", size: "sm", onClick: () => { addTable(S.newTableName); S.newTableName = ""; render(); }, children: "+" }),
+      ),
+      S.tables.map(t => h("div", { key: t, class: \`bb-nav-item \${t === S.activeTable ? "active" : ""}\`, role: "button", tabindex: "0",
+          "aria-label": \`Open table \${t}\`,
+          style: "display:flex;justify-content:space-between;align-items:center",
+          onclick: () => load(t),
+          onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); load(t); } } },
+        h("span", null, t),
+        h("span", { style: "font-size:.75rem;opacity:.5", role: "button", tabindex: "0", "aria-label": \`Forget table \${t} (local list only)\`,
+          onclick: e => { e.stopPropagation(); removeTable(t); },
+          onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); removeTable(t); } } }, "x")
+      ))
+    ),
+    h("div", { style: "flex:1;overflow:auto" },
+      !S.activeTable
+        ? h("div", { key: "empty-state", style: "opacity:.6;margin-top:2rem;text-align:center" }, "Add a table name to get started")
+        : h("div", { key: "table-view" },
+            h("div", { style: "display:flex;gap:.5rem;margin-bottom:.75rem;align-items:center" },
+              TextField({ value: S.filter, placeholder: "filter loaded rows...", key: "filter",
+                onInput: v => { S.filter = v; render(); } }),
+              Btn({ variant: "ghost", size: "sm", onClick: () => load(S.activeTable), children: "Refresh" }),
+              h("span", { style: "font-size:.85rem;opacity:.7" }, \`\${filtered.length} of \${S.totalRows} rows\`),
+              S.rows.length < S.totalRows && Btn({ variant: "ghost", size: "sm", onClick: () => load(S.activeTable, true), children: "Load more" }),
+            ),
+            S.loadError && Alert({ kind: "danger", children: S.loadError }),
+            h("div", { style: "display:flex;gap:.5rem;margin-bottom:.75rem;align-items:center" },
+              TextField({ value: S.newFieldName, placeholder: "new field name", key: "new-field",
+                onInput: v => { S.newFieldName = v; } }),
+              Btn({ variant: "ghost", size: "sm", onClick: () => {
+                const f = String(S.newFieldName || "").trim();
+                if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(f)) { toast("Invalid field name", "danger"); return; }
+                if (!S.schema.includes(f)) S.schema = [...S.schema, f];
+                if (!(f in S.newRow)) S.newRow[f] = "";
+                S.newFieldName = ""; render();
+              }, children: "Add field" }),
+              h("span", { style: "font-size:.8rem;opacity:.6" }, "Needed to insert the first row of an empty table"),
+            ),
+            S.loading
+              ? h("div", { style: "padding:2rem;text-align:center" }, "Loading...")
+              : h("div", { style: "overflow-x:auto" },
+                  h("table", { class: "bb-editable-table" },
+                    h("thead", null, h("tr", null,
+                      ...cols.map(c => h("th", { key: c }, c)),
+                      h("th", null, "")
+                    )),
+                    h("tbody", null,
+                      h("tr", null,
+                        ...cols.map(c => h("td", { key: c },
+                          h("input", { class: "bb-cell-edit", placeholder: c, value: S.newRow[c] || "",
+                            oninput: e => { S.newRow[c] = e.target.value; } })
+                        )),
+                        h("td", null, Btn({ variant: "primary", size: "sm", onClick: insertRow, children: "Add" }))
+                      ),
+                      ...filtered.map((row, rowIdx) => h("tr", { key: row.id ?? \`row-\${rowIdx}\` },
+                        ...cols.map(col => {
+                          const editing = S.editCell?.row === row.id && S.editCell?.col === col;
+                          return h("td", { key: col, ondblclick: () => { S.editCell = { row: row.id, col }; render(); } },
+                            editing
+                              ? h("input", { class: "bb-cell-edit", value: row[col] ?? "", "aria-label": \`Edit \${col}\`,
+                                  onblur: e => { if (e.target.dataset.cancelled) { S.editCell = null; render(); return; } saveCell(row, col, e.target.value); },
+                                  onkeydown: e => { if (e.key === "Enter") saveCell(row, col, e.target.value); if (e.key === "Escape") { e.target.dataset.cancelled = "1"; e.target.blur(); } },
+                                  ref: el => el?.focus() })
+                              : h("span", null, String(row[col] ?? ""))
+                          );
+                        }),
+                        h("td", null, row.id == null
+                          ? h("span", { style: "opacity:.5", title: "Row has no id and cannot be deleted by id" }, "no id")
+                          : Btn({ variant: "danger", size: "sm", onClick: () => deleteRow(row), children: "Delete" }))
+                      ))
+                    )
+                  )
+                )
+          )
+    )
+  );
+};
+
+const AuthTab = () => {
+  const exportKey = async () => {
+    const pk = localStorage.getItem("_bb_privkey"), pub = localStorage.getItem("_bb_pubkey");
+    if (!pk) { toast("No keypair found", "warning"); return; }
+    const text = JSON.stringify({ privkey: pk, pubkey: pub });
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Keypair copied to clipboard");
+    } catch {
+      prompt("Copy your keypair:", text);
+    }
+  };
+
+  const importKey = async () => {
+    const raw = prompt("Paste keypair JSON:");
+    if (!raw) return;
+    try {
+      const { privkey, pubkey } = JSON.parse(raw);
+      if (!privkey || !pubkey) throw new Error("missing keys");
+      localStorage.setItem("_bb_privkey", privkey); localStorage.setItem("_bb_pubkey", pubkey);
+      const restored = await tryRestoreKeypair();
+      toast(restored ? "Keypair restored" : "Keypair saved but sign-in failed", restored ? "info" : "danger");
+    } catch { toast("Invalid keypair", "danger"); }
+  };
+
+  return h("div", { style: "max-width:32rem" },
+    S.session
+      ? h("div", { style: "display:flex;flex-direction:column;gap:1rem" },
+          Alert({ kind: "success", children: "Signed in as: " + (S.session.user?.email || S.session.user?.id || "anonymous") }),
+          Panel({ title: "Session", children:
+            h("div", null,
+              h("pre", null, JSON.stringify(S.session.user, null, 2)),
+              h("div", { style: "display:flex;gap:.5rem" },
+                Btn({ variant: "default", size: "sm", onClick: exportKey, children: "Export keypair" }),
+                Btn({ variant: "ghost", size: "sm", onClick: importKey, children: "Import keypair" }),
+                Btn({ variant: "danger", size: "sm", onClick: async () => {
+                  await api("/auth/v1/logout", { method: "POST" });
+                  saveSession(null); render();
+                }, children: "Sign out" }),
+              )
+            )
+          })
+        )
+      : h("div", { style: "display:flex;flex-direction:column;gap:1rem" },
+          Panel({ title: "Anonymous (keypair)", children:
+            h("div", null,
+              h("p", { style: "font-size:.85rem;opacity:.7" }, "No signup required. Your keypair is your identity."),
+              h("div", { style: "display:flex;gap:.5rem" },
+                Btn({ variant: "primary", onClick: async () => { await tryKeypairLogin(); loadTables(); }, children: "Sign in anonymously" }),
+                Btn({ variant: "ghost", onClick: importKey, children: "Restore from key" }),
+              )
+            )
+          }),
+          Panel({ title: "Email / Password", children:
+            h("div", { style: "display:flex;flex-direction:column;gap:.5rem" },
+              S.loginError && Alert({ kind: "danger", children: S.loginError }),
+              TextField({ label: "Email", type: "email", value: S.loginEmail,
+                onInput: v => { S.loginEmail = v; } }),
+              TextField({ label: "Password", type: "password", value: S.loginPass,
+                onInput: v => { S.loginPass = v; } }),
+              h("div", { style: "display:flex;gap:.5rem" },
+                Btn({ variant: "primary", onClick: tryLogin, children: "Sign in" }),
+                Btn({ variant: "ghost", onClick: async () => {
+                  const r = await api("/auth/v1/signup", { method: "POST", body: JSON.stringify({ email: S.loginEmail, password: S.loginPass }) });
+                  if (r.error) { S.loginError = r.error.message; render(); } else { S.loginError = ""; toast("Account created \u2014 sign in"); render(); }
+                }, children: "Sign up" }),
+              )
+            )
+          })
+        )
+  );
+};
+
+const ApiTab = () => {
+  const examples = [
+    ["GET all rows", () => S.activeTable ? \`GET /rest/v1/\${S.activeTable}\` : "GET /rest/v1/mytable"],
+    ["Filter eq",   () => \`GET /rest/v1/\${S.activeTable || "mytable"}?eq.id=1\`],
+    ["Insert",      () => \`POST /rest/v1/\${S.activeTable || "mytable"}\\n\${JSON.stringify({ name: "Alice", score: 10 }, null, 2)}\`],
+    ["Update",      () => \`PATCH /rest/v1/\${S.activeTable || "mytable"}?eq.id=1\\n\${JSON.stringify({ name: "Bob" }, null, 2)}\`],
+    ["Delete",      () => \`DELETE /rest/v1/\${S.activeTable || "mytable"}?eq.id=1\`],
+    ["Sign up",     () => \`POST /auth/v1/signup\\n\${JSON.stringify({ email: "user@example.com", password: "secret" }, null, 2)}\`],
+    ["Sign in",     () => \`POST /auth/v1/token\\n\${JSON.stringify({ email: "user@example.com", password: "secret" }, null, 2)}\`],
+    ["Get user",    () => \`GET /auth/v1/user\`],
+    ["Keypair nonce", () => \`GET /auth/v1/keypair\`],
+    ["Vector search", () => \`GET /rest/v1/\${S.activeTable || "embeddings"}?vec=[1,0,0,0]&limit=5\`],
+  ];
+
+  const run = async () => {
+    const lines = S.sql.trim().split("\\n");
+    const [method, path] = (lines[0] || "").trim().split(/\\s+/);
+    if (!method || !path) { toast("Enter a request line like: GET /rest/v1/todos", "danger"); return; }
+    const body = lines.slice(1).join("\\n").trim();
+    const opts = { method };
+    if (body) { try { opts.body = JSON.stringify(JSON.parse(body)); } catch { opts.body = body; } }
+    const r = await api(path, opts);
+    S.sqlResult = r; render();
+  };
+
+  return h("div", { style: "display:flex;flex-direction:column;gap:1rem;max-width:42rem" },
+    h("div", { style: "display:flex;flex-wrap:wrap;gap:.5rem" },
+      ...examples.map(([label, fn]) => Btn({ key: label, variant: "ghost", size: "sm",
+        onClick: () => { S.sql = fn(); S.sqlResult = null; render(); }, children: label }))
+    ),
+    h("textarea", { style: "font-family:monospace;font-size:.85rem;height:8rem;width:100%;box-sizing:border-box;padding:.5rem", placeholder: "METHOD /path\\n{body json}", value: S.sql,
+      oninput: e => { S.sql = e.target.value; } }),
+    Btn({ variant: "primary", onClick: run, children: "Run" }),
+    S.sqlResult && h("pre", null, JSON.stringify(S.sqlResult, null, 2))
+  );
+};
+
+const LogsTab = () =>
+  h("div", { style: "display:flex;flex-direction:column;gap:.5rem" },
+    h("div", { style: "margin-bottom:.5rem" },
+      Btn({ variant: "ghost", size: "sm", onClick: () => { S.logs = []; render(); }, children: "Clear" })
+    ),
+    ...S.logs.map((l, i) => Panel({ key: i, title: \`\${l.ts} \u2014 \${l.label}\`, children:
+      h("pre", { style: "max-height:10rem" }, l.data)
+    }))
+  );
+
+const TABS = [
+  ["data", "Data", DataTab],
+  ["auth", "Auth", AuthTab],
+  ["api", "API Explorer", ApiTab],
+  ["logs", "Logs", LogsTab],
+];
+
+const App = () => AppShell({
+  topbar: Topbar({
+    brand: "BusyBase",
+    items: TABS.map(([id, label]) => [label, \`#\${id}\`]),
+    active: TABS.find(([id]) => id === S.tab)?.[1] || "",
+    onNav: (label) => { const found = TABS.find(([, l]) => l === label); if (found) { S.tab = found[0]; render(); } },
+  }),
+  side: Side({
+    sections: [{
+      group: "Views",
+      items: TABS.map(([id, label]) => ({
+        label, active: id === S.tab,
+        onClick: (e) => { e.preventDefault(); S.tab = id; render(); },
+        href: \`#\${id}\`,
+      })),
+    }],
+  }),
+  main: h("div", null,
+    (TABS.find(([id]) => id === S.tab)?.[2] || DataTab)(),
+    h("div", { class: "bb-toasts" },
+      ...S.toasts.map(t => Alert({ key: t.id, kind: t.kind, children: t.msg }))
+    )
+  ),
+  status: S.session ? h("span", null, S.session.user?.email || "anonymous") : null,
+});
+
+initTheme();
+render = mount(document.getElementById("app"), () => App());
+loadTables();
+boot();
+</script>
+</body>
+</html>
+`;
+
+// docs/docs.html
+var docs_default = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BusyBase Documentation</title>
+<meta name="description" content="Full documentation for BusyBase \u2014 REST API, Auth, Vector Search, Hooks, SDK, CLI, and Self-hosting.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/typescript.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/bash.min.js"></script>
+<style>
+  :root {
+    --bg: #0d0d14;
+    --bg2: #12121e;
+    --bg3: #1a1a2a;
+    --bg4: #22223a;
+    --border: #2a2a42;
+    --accent: #7c6af7;
+    --accent2: #a78bfa;
+    --accent3: #38bdf8;
+    --green: #34d399;
+    --red: #f87171;
+    --yellow: #fbbf24;
+    --text: #e2e8f0;
+    --muted: #8892a4;
+    --sidebar-w: 280px;
+    --radius: 10px;
+    --radius-sm: 6px;
+    --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+    --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #fafafa;
+    --bg2: #ffffff;
+    --bg3: #f1f5f9;
+    --bg4: #e2e8f0;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #64748b;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.7;
+    font-size: 15px;
+  }
+
+  /* \u2500\u2500 Top bar \u2500\u2500 */
+  .topbar {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: 56px;
+    background: rgba(13,13,20,0.9);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border);
+    z-index: 200;
+    display: flex;
+    align-items: center;
+    padding: 0 1.5rem;
+    gap: 1.5rem;
+  }
+  [data-theme="light"] .topbar { background: rgba(250,250,250,0.9); }
+  .topbar-logo {
+    font-family: var(--font-mono);
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--accent2);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .topbar-logo span { color: var(--accent3); }
+  .topbar-sep { height: 20px; width: 1px; background: var(--border); }
+  .topbar-title {
+    font-size: 0.85rem;
+    color: var(--muted);
+    flex: 1;
+  }
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .topbar-link {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 0.85rem;
+    transition: color 0.2s;
+  }
+  .topbar-link:hover { color: var(--text); }
+  .theme-btn {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    width: 34px; height: 34px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    font-size: 0.9rem;
+    transition: all 0.2s;
+  }
+  .theme-btn:hover { background: var(--bg4); }
+  .menu-btn {
+    display: none;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    width: 34px; height: 34px;
+    align-items: center; justify-content: center;
+    cursor: pointer;
+    font-size: 1.1rem;
+  }
+
+  /* \u2500\u2500 Layout \u2500\u2500 */
+  .layout {
+    display: flex;
+    margin-top: 56px;
+    min-height: calc(100vh - 56px);
+  }
+
+  /* \u2500\u2500 Sidebar \u2500\u2500 */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    position: fixed;
+    top: 56px;
+    left: 0;
+    bottom: 0;
+    overflow-y: auto;
+    border-right: 1px solid var(--border);
+    background: var(--bg2);
+    padding: 1.5rem 0;
+    transition: transform 0.25s;
+    z-index: 150;
+  }
+  .sidebar::-webkit-scrollbar { width: 4px; }
+  .sidebar::-webkit-scrollbar-track { background: transparent; }
+  .sidebar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+  .sidebar-section {
+    margin-bottom: 1.5rem;
+    padding: 0 1rem;
+  }
+  .sidebar-section-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    padding: 0 0.5rem;
+    margin-bottom: 0.4rem;
+  }
+  .sidebar-items { list-style: none; }
+  .sidebar-items li a {
+    display: block;
+    padding: 0.35rem 0.75rem;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    font-size: 0.875rem;
+    color: var(--muted);
+    transition: all 0.15s;
+    border-left: 2px solid transparent;
+  }
+  .sidebar-items li a:hover {
+    background: var(--bg3);
+    color: var(--text);
+  }
+  .sidebar-items li a.active {
+    background: rgba(124,106,247,0.1);
+    color: var(--accent2);
+    border-left-color: var(--accent);
+  }
+
+  /* \u2500\u2500 Main content \u2500\u2500 */
+  .main {
+    flex: 1;
+    margin-left: var(--sidebar-w);
+    min-width: 0;
+    padding: 3rem 4rem 6rem;
+    max-width: 900px;
+  }
+
+  /* \u2500\u2500 Sections \u2500\u2500 */
+  .doc-section {
+    margin-bottom: 5rem;
+    scroll-margin-top: 80px;
+  }
+  h1.doc-title {
+    font-size: 2.4rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin-bottom: 0.75rem;
+    color: var(--text);
+    line-height: 1.2;
+  }
+  .doc-intro {
+    font-size: 1.05rem;
+    color: var(--muted);
+    margin-bottom: 2.5rem;
+    max-width: 600px;
+    line-height: 1.75;
+  }
+  h2 {
+    font-size: 1.6rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    margin: 2.5rem 0 1rem;
+    color: var(--text);
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--border);
+    scroll-margin-top: 80px;
+  }
+  h3 {
+    font-size: 1.15rem;
+    font-weight: 600;
+    margin: 2rem 0 0.75rem;
+    color: var(--text);
+    scroll-margin-top: 80px;
+  }
+  h4 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--accent2);
+    margin: 1.5rem 0 0.5rem;
+    font-family: var(--font-mono);
+    scroll-margin-top: 80px;
+  }
+  p { margin-bottom: 1rem; color: var(--text); }
+  p:last-child { margin-bottom: 0; }
+
+  a { color: var(--accent2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.15em 0.4em;
+    color: var(--accent2);
+  }
+
+  /* Override highlight.js code blocks */
+  pre {
+    margin: 1rem 0 1.5rem;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    position: relative;
+  }
+  pre code {
+    font-size: 0.875rem !important;
+    line-height: 1.75 !important;
+    border: none;
+    background: none;
+    padding: 1.5rem !important;
+    display: block;
+    overflow-x: auto;
+    color: inherit;
+  }
+  .hljs { background: #1a1a2e !important; }
+  [data-theme="light"] .hljs { background: #f8f8ff !important; }
+  .copy-btn {
+    position: absolute;
+    top: 0.6rem; right: 0.6rem;
+    background: var(--bg4);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    border-radius: 4px;
+    padding: 0.25rem 0.6rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+    font-family: var(--font-mono);
+    transition: all 0.2s;
+    z-index: 1;
+  }
+  .copy-btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .copy-btn.copied { background: var(--green); color: #fff; border-color: var(--green); }
+
+  /* \u2500\u2500 Callouts \u2500\u2500 */
+  .callout {
+    border-radius: var(--radius);
+    padding: 1rem 1.25rem;
+    margin: 1.5rem 0;
+    border-left: 3px solid;
+    font-size: 0.9rem;
+  }
+  .callout-title {
+    font-weight: 700;
+    margin-bottom: 0.25rem;
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .callout.info { background: rgba(56,189,248,0.07); border-color: var(--accent3); }
+  .callout.info .callout-title { color: var(--accent3); }
+  .callout.tip { background: rgba(52,211,153,0.07); border-color: var(--green); }
+  .callout.tip .callout-title { color: var(--green); }
+  .callout.warn { background: rgba(251,191,36,0.07); border-color: var(--yellow); }
+  .callout.warn .callout-title { color: var(--yellow); }
+  .callout.danger { background: rgba(248,113,113,0.07); border-color: var(--red); }
+  .callout.danger .callout-title { color: var(--red); }
+
+  /* \u2500\u2500 Tables \u2500\u2500 */
+  .table-wrap { overflow-x: auto; margin: 1rem 0 1.5rem; border-radius: var(--radius); border: 1px solid var(--border); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+  th {
+    background: var(--bg3);
+    padding: 0.75rem 1rem;
+    text-align: left;
+    font-weight: 600;
+    color: var(--muted);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td { padding: 0.75rem 1rem; border-bottom: 1px solid rgba(42,42,66,0.4); vertical-align: top; }
+  [data-theme="light"] td { border-bottom-color: rgba(203,213,225,0.5); }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(124,106,247,0.03); }
+  td code { font-size: 0.82em; }
+
+  /* \u2500\u2500 Param blocks \u2500\u2500 */
+  .param-block {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    margin: 1rem 0 1.5rem;
+  }
+  .param-row {
+    display: grid;
+    grid-template-columns: 200px 120px 1fr;
+    gap: 1rem;
+    padding: 0.75rem 1.25rem;
+    border-bottom: 1px solid var(--border);
+    align-items: baseline;
+    font-size: 0.875rem;
+  }
+  .param-row:last-child { border-bottom: none; }
+  .param-name { font-family: var(--font-mono); color: var(--accent2); }
+  .param-type { font-family: var(--font-mono); color: var(--accent3); font-size: 0.8rem; }
+  .param-desc { color: var(--muted); }
+  .param-header {
+    display: grid;
+    grid-template-columns: 200px 120px 1fr;
+    gap: 1rem;
+    padding: 0.5rem 1.25rem;
+    background: var(--bg3);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--muted);
+  }
+  .badge-req {
+    display: inline-block;
+    font-size: 0.65rem;
+    padding: 0.1rem 0.4rem;
+    background: rgba(248,113,113,0.15);
+    color: var(--red);
+    border-radius: 3px;
+    font-weight: 700;
+    vertical-align: middle;
+    margin-left: 0.3rem;
+  }
+  .badge-opt {
+    display: inline-block;
+    font-size: 0.65rem;
+    padding: 0.1rem 0.4rem;
+    background: rgba(52,211,153,0.1);
+    color: var(--green);
+    border-radius: 3px;
+    font-weight: 700;
+    vertical-align: middle;
+    margin-left: 0.3rem;
+  }
+
+  /* \u2500\u2500 Hook cards \u2500\u2500 */
+  .hook-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 1.5rem;
+    overflow: hidden;
+    transition: border-color 0.2s;
+  }
+  .hook-card:hover { border-color: rgba(124,106,247,0.4); }
+  .hook-header {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg3);
+  }
+  .hook-name {
+    font-family: var(--font-mono);
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--accent2);
+  }
+  .hook-category {
+    font-size: 0.72rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 100px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+  }
+  .cat-auth { background: rgba(124,106,247,0.15); color: var(--accent2); }
+  .cat-data { background: rgba(56,189,248,0.12); color: var(--accent3); }
+  .cat-req  { background: rgba(52,211,153,0.12); color: var(--green); }
+  .cat-email { background: rgba(251,191,36,0.12); color: var(--yellow); }
+  .cat-session { background: rgba(248,113,113,0.12); color: var(--red); }
+  .hook-body { padding: 1.25rem; }
+  .hook-sig {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--muted);
+    background: var(--bg);
+    border-radius: var(--radius-sm);
+    padding: 0.6rem 0.9rem;
+    margin-bottom: 0.75rem;
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .hook-desc { font-size: 0.9rem; color: var(--muted); margin-bottom: 0.5rem; }
+  .hook-return { font-size: 0.85rem; color: var(--muted); }
+  .hook-return strong { color: var(--text); }
+
+  /* \u2500\u2500 Method badges \u2500\u2500 */
+  .method {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.2rem 0.5rem;
+    border-radius: 4px;
+    margin-right: 0.4rem;
+  }
+  .get    { background: rgba(52,211,153,0.15); color: var(--green); }
+  .post   { background: rgba(56,189,248,0.15); color: var(--accent3); }
+  .patch  { background: rgba(251,191,36,0.15); color: var(--yellow); }
+  .put    { background: rgba(124,106,247,0.15); color: var(--accent2); }
+  .delete { background: rgba(248,113,113,0.15); color: var(--red); }
+
+  /* \u2500\u2500 Endpoint rows \u2500\u2500 */
+  .endpoint {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 1rem 1.25rem;
+    margin-bottom: 0.75rem;
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .endpoint-path { color: var(--text); font-weight: 600; }
+  .endpoint-desc { color: var(--muted); font-family: var(--font-sans); font-size: 0.85rem; margin-left: auto; }
+
+  /* \u2500\u2500 Env var table \u2500\u2500 */
+  .env-name {
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    color: var(--accent3);
+    white-space: nowrap;
+  }
+
+  /* \u2500\u2500 CLI command blocks \u2500\u2500 */
+  .cli-cmd {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    margin-bottom: 1.5rem;
+  }
+  .cli-cmd-line {
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 0.6rem 1rem;
+    color: var(--text);
+  }
+  .cli-prompt { color: var(--green); margin-right: 0.5rem; }
+
+  /* \u2500\u2500 Responsive \u2500\u2500 */
+  @media (max-width: 900px) {
+    .sidebar { transform: translateX(-100%); }
+    .sidebar.open { transform: translateX(0); }
+    .main { margin-left: 0; padding: 2rem 1.5rem 4rem; }
+    .menu-btn { display: flex !important; }
+    .param-row { grid-template-columns: 1fr; gap: 0.25rem; }
+    .param-header { display: none; }
+  }
+  @media (max-width: 600px) {
+    h1.doc-title { font-size: 1.8rem; }
+    h2 { font-size: 1.3rem; }
+    .main { padding: 1.5rem 1rem 4rem; }
+  }
+
+  /* \u2500\u2500 Progress indicator \u2500\u2500 */
+  #reading-progress {
+    position: fixed;
+    top: 56px; left: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent), var(--accent3));
+    z-index: 300;
+    transition: width 0.1s;
+    width: 0%;
+  }
+
+  /* \u2500\u2500 Back to top \u2500\u2500 */
+  .back-top {
+    position: fixed;
+    bottom: 2rem; right: 2rem;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 50%;
+    width: 40px; height: 40px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    font-size: 1.1rem;
+    box-shadow: 0 4px 20px rgba(124,106,247,0.4);
+    transition: all 0.2s;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 100;
+  }
+  .back-top.visible { opacity: 1; pointer-events: all; }
+  .back-top:hover { background: var(--accent2); transform: translateY(-2px); }
+
+  /* overlay for mobile sidebar */
+  .overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.5);
+    z-index: 140;
+  }
+  .overlay.open { display: block; }
+
+  ul, ol { padding-left: 1.5rem; margin-bottom: 1rem; }
+  li { margin-bottom: 0.25rem; }
+</style>
+</head>
+<body>
+
+<div id="reading-progress"></div>
+
+<!-- Top bar -->
+<header class="topbar">
+  <button class="menu-btn" onclick="toggleSidebar()" aria-label="Menu">\u2630</button>
+  <a href="index.html" class="topbar-logo">Busy<span>Base</span></a>
+  <div class="topbar-sep"></div>
+  <span class="topbar-title">Documentation</span>
+  <div class="topbar-actions">
+    <a href="index.html" class="topbar-link">Home</a>
+    <a href="https://github.com/AnEntrypoint/busybase" class="topbar-link" target="_blank" rel="noopener">GitHub</a>
+    <button class="theme-btn" onclick="toggleTheme()" aria-label="Toggle theme" title="Toggle light/dark mode">\u2600</button>
+  </div>
+</header>
+
+<div class="overlay" id="overlay" onclick="toggleSidebar()"></div>
+
+<div class="layout">
+
+  <!-- Sidebar -->
+  <nav class="sidebar" id="sidebar">
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">Getting Started</div>
+      <ul class="sidebar-items">
+        <li><a href="#intro">Introduction</a></li>
+        <li><a href="#install">Installation</a></li>
+        <li><a href="#quickstart">Quick Start</a></li>
+        <li><a href="#configuration">Configuration</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">API Reference</div>
+      <ul class="sidebar-items">
+        <li><a href="#rest-api">REST API</a></li>
+        <li><a href="#filters">Filters &amp; Operators</a></li>
+        <li><a href="#auth-api">Auth Endpoints</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">Auth</div>
+      <ul class="sidebar-items">
+        <li><a href="#keypair-auth">Keypair Auth (Ed25519)</a></li>
+        <li><a href="#email-auth">Email / Password</a></li>
+        <li><a href="#sessions">Sessions</a></li>
+        <li><a href="#password-reset">Password Reset</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">Features</div>
+      <ul class="sidebar-items">
+        <li><a href="#vector-search">Vector Search</a></li>
+        <li><a href="#realtime">Realtime (WebSocket)</a></li>
+        <li><a href="#studio">Studio UI</a></li>
+        <li><a href="#embedded">Embedded Mode</a></li>
+        <li><a href="#hooks">Hooks System</a></li>
+        <li><a href="#email-smtp">Email / SMTP</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">SDK</div>
+      <ul class="sidebar-items">
+        <li><a href="#sdk">SDK Reference</a></li>
+        <li><a href="#sdk-auth">auth.*</a></li>
+        <li><a href="#sdk-from">from().*</a></li>
+        <li><a href="#sdk-filters">Filters</a></li>
+        <li><a href="#sdk-modifiers">Modifiers</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">CLI</div>
+      <ul class="sidebar-items">
+        <li><a href="#cli">CLI Reference</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">Self-Hosting</div>
+      <ul class="sidebar-items">
+        <li><a href="#self-hosting">Deployment</a></li>
+        <li><a href="#binary">Standalone Binary</a></li>
+      </ul>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="sidebar-section-label">Examples</div>
+      <ul class="sidebar-items">
+        <li><a href="#examples">Code Examples</a></li>
+      </ul>
+    </div>
+
+  </nav>
+
+  <!-- Main content -->
+  <main class="main">
+
+    <!-- \u2500\u2500 Introduction \u2500\u2500 -->
+    <div class="doc-section" id="intro">
+      <h1 class="doc-title">BusyBase Docs</h1>
+      <p class="doc-intro">
+        BusyBase is a minimal, self-hosted backend built on <strong>Bun</strong> and <strong>libSQL</strong> (SQLite).
+        It provides a Supabase JS v2-compatible API, Ed25519 keypair authentication, vector search,
+        and a pluggable hooks system \u2014 with zero config, no Docker, and no external database process.
+      </p>
+
+      <div class="callout tip">
+        <div class="callout-title">Drop-in Supabase compatibility</div>
+        BusyBase mirrors the Supabase JS client v2 API. Change your URL and most existing Supabase code will work unchanged.
+      </div>
+
+      <h3>Key facts</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Property</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td>Runtime</td><td>Bun (TypeScript, zero transpile)</td></tr>
+            <tr><td>Storage</td><td>libSQL (SQLite) \u2014 single file, no server process</td></tr>
+            <tr><td>Auth</td><td>Ed25519 keypair (WebCrypto) + email/password (hashing via Bun.password, argon2id)</td></tr>
+            <tr><td>Sessions</td><td>SHA-256 hashes of the tokens, 7-day expiry, stored in the <code>_sessions</code> table</td></tr>
+            <tr><td>Vector search</td><td>Native libSQL <code>vector_distance_cos</code> over a JSON <code>vector</code> column \u2014 store a <code>vector</code> field, query with <code>.vec(embedding, limit)</code></td></tr>
+            <tr><td>Response shape</td><td><code>&#123; data, error &#125;</code> \u2014 Supabase v2 compatible throughout</td></tr>
+            <tr><td>Default port</td><td>54321 (same as Supabase local dev)</td></tr>
+            <tr><td>License</td><td>ISC</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Installation \u2500\u2500 -->
+    <div class="doc-section" id="install">
+      <h2>Installation</h2>
+
+      <h3>Run with Bun (recommended)</h3>
+<pre><code class="language-bash"># Run directly without installing
+bunx busybase serve
+
+# Or install globally
+bun install -g busybase
+busybase serve</code></pre>
+
+      <h3>Download a standalone binary</h3>
+      <p>Pre-built binaries are available for every release \u2014 no Bun or Node.js required:</p>
+<pre><code class="language-bash"># Linux x64
+curl -L https://github.com/AnEntrypoint/busybase/releases/latest/download/busybase-linux-x64 -o busybase
+chmod +x busybase && ./busybase serve
+
+# macOS ARM64
+curl -L https://github.com/AnEntrypoint/busybase/releases/latest/download/busybase-macos-arm64 -o busybase
+chmod +x busybase && ./busybase serve
+
+# Windows x64
+# Download busybase-windows-x64.exe from Releases</code></pre>
+
+      <h3>SDK install</h3>
+<pre><code class="language-bash"># npm / bun / yarn / pnpm
+bun add busybase
+npm install busybase</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Quick Start \u2500\u2500 -->
+    <div class="doc-section" id="quickstart">
+      <h2>Quick Start</h2>
+
+<pre><code class="language-bash"># 1. Start the server
+bunx busybase serve
+# \u2192 BusyBase: http://localhost:54321</code></pre>
+
+<pre><code class="language-typescript">// 2. Connect and use (SDK)
+import BB from "busybase";
+
+const db = BB("http://localhost:54321", "local");
+
+// Auto sign-in with keypair (anonymous, no email needed)
+const { data: { user, session } } = await db.auth.keypair.signIn();
+
+// Insert data (table created automatically)
+await db.from("todos").insert({ title: "Learn BusyBase", done: false });
+
+// Query
+const { data: todos } = await db.from("todos").select("*").eq("done", false);
+console.log(todos); // [{ id: "...", title: "Learn BusyBase", done: "false" }]
+
+// Vector search
+await db.from("docs").insert([
+  { text: "Bun is fast", vector: [0.9, 0.1] },
+  { text: "SQLite rocks", vector: [0.1, 0.9] },
+]);
+const { data: results } = await db.from("docs").select("*").vec([0.85, 0.15], 1);
+// results[0].text === "Bun is fast"</code></pre>
+
+<pre><code class="language-bash"># 3. Test everything works
+bunx busybase test
+# \u2192 50+ passed, 0 failed</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Configuration \u2500\u2500 -->
+    <div class="doc-section" id="configuration">
+      <h2>Configuration</h2>
+      <p>BusyBase is configured entirely through environment variables \u2014 no config files required.</p>
+
+      <h3>Server environment variables</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="env-name">BUSYBASE_PORT</td>
+              <td><code>54321</code></td>
+              <td>HTTP port the server listens on</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_HOST</td>
+              <td><code>127.0.0.1</code></td>
+              <td>Host/interface the server binds to</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_UNIX_SOCKET</td>
+              <td>\u2014</td>
+              <td>When set, listen on this Unix socket path instead of host/port</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_DIR</td>
+              <td><code>busybase_data</code></td>
+              <td>Directory where the SQLite database file is stored</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_URL</td>
+              <td><code>http://localhost:54321</code></td>
+              <td>Public URL \u2014 used in password reset email links</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_HOOKS</td>
+              <td>\u2014</td>
+              <td>Path to your hooks file (e.g. <code>./hooks.ts</code>)</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_CORS_ORIGIN</td>
+              <td><code>*</code></td>
+              <td>CORS <code>Access-Control-Allow-Origin</code> header value</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_STUDIO_TOKEN</td>
+              <td>\u2014</td>
+              <td>When set, gates all <code>/studio*</code> routes behind a token check (<code>?token=</code> query param or <code>Authorization: Bearer</code> header)</td>
+            </tr>
+            <tr>
+              <td class="env-name">BUSYBASE_MAX_BODY_SIZE</td>
+              <td><code>10485760</code> (10MB)</td>
+              <td>Max request body size in bytes</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>SMTP email variables</h3>
+      <p>Set these to enable built-in email sending for password resets. All are optional \u2014 if not set, emails are logged to stdout only.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td class="env-name">BUSYBASE_SMTP_HOST</td><td>\u2014</td><td>SMTP server hostname (e.g. <code>smtp.sendgrid.net</code>)</td></tr>
+            <tr><td class="env-name">BUSYBASE_SMTP_PORT</td><td><code>587</code></td><td>SMTP port (587 = STARTTLS, 465 = SSL)</td></tr>
+            <tr><td class="env-name">BUSYBASE_SMTP_USER</td><td>\u2014</td><td>SMTP username / login</td></tr>
+            <tr><td class="env-name">BUSYBASE_SMTP_PASS</td><td>\u2014</td><td>SMTP password</td></tr>
+            <tr><td class="env-name">BUSYBASE_SMTP_FROM</td><td><em>SMTP_USER</em></td><td>From address (defaults to BUSYBASE_SMTP_USER)</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>CLI environment variables</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td class="env-name">BUSYBASE_URL</td><td><code>http://localhost:54321</code></td><td>Server URL for CLI commands</td></tr>
+            <tr><td class="env-name">BUSYBASE_KEY</td><td><code>local</code></td><td>API key sent in <code>apikey</code> / <code>Authorization</code> headers</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Example .env</h3>
+<pre><code class="language-bash">BUSYBASE_PORT=8080
+BUSYBASE_DIR=/var/data/busybase
+BUSYBASE_URL=https://api.myapp.com
+BUSYBASE_HOOKS=./hooks.ts
+
+# SMTP
+BUSYBASE_SMTP_HOST=smtp.resend.com
+BUSYBASE_SMTP_PORT=587
+BUSYBASE_SMTP_USER=resend
+BUSYBASE_SMTP_PASS=re_secret_key
+BUSYBASE_SMTP_FROM=noreply@myapp.com</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 REST API \u2500\u2500 -->
+    <div class="doc-section" id="rest-api">
+      <h2>REST API</h2>
+      <p>BusyBase exposes a PostgREST-compatible REST API under <code>/rest/v1/</code>. All responses use the <code>&#123; data, error &#125;</code> shape.</p>
+
+      <h3>Database endpoints</h3>
+
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="endpoint-path">/rest/v1/:table</span>
+        <span class="endpoint-desc">Query rows</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/rest/v1/:table</span>
+        <span class="endpoint-desc">Insert row(s)</span>
+      </div>
+      <div class="endpoint">
+        <span class="method patch">PATCH</span>
+        <span class="endpoint-path">/rest/v1/:table?eq.col=val</span>
+        <span class="endpoint-desc">Update rows matching filter</span>
+      </div>
+      <div class="endpoint">
+        <span class="method put">PUT</span>
+        <span class="endpoint-path">/rest/v1/:table?eq.col=val</span>
+        <span class="endpoint-desc">Update rows (alias for PATCH)</span>
+      </div>
+      <div class="endpoint">
+        <span class="method delete">DELETE</span>
+        <span class="endpoint-path">/rest/v1/:table?eq.col=val</span>
+        <span class="endpoint-desc">Delete rows matching filter</span>
+      </div>
+
+      <h3>Query parameters</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Parameter</th><th>Example</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>select</code></td><td><code>select=id,title</code></td><td>Comma-separated column list (default: <code>*</code>)</td></tr>
+            <tr><td><code>order</code></td><td><code>order=created.desc</code></td><td>Sort column + direction (<code>asc</code> or <code>desc</code>)</td></tr>
+            <tr><td><code>limit</code></td><td><code>limit=20</code></td><td>Max rows to return (default: 1000)</td></tr>
+            <tr><td><code>offset</code></td><td><code>offset=40</code></td><td>Skip N rows</td></tr>
+            <tr><td><code>count</code></td><td><code>count=exact</code></td><td>Include <code>count</code> in response + <code>Content-Range</code> header</td></tr>
+            <tr><td><code>vec</code></td><td><code>vec=[0.9,0.1]</code></td><td>Vector search \u2014 JSON array, returns sorted by <code>_distance</code></td></tr>
+            <tr><td><code>eq.col</code></td><td><code>eq.done=false</code></td><td>Filter: column equals value</td></tr>
+            <tr><td><code>neq.col</code></td><td><code>neq.status=draft</code></td><td>Filter: not equal</td></tr>
+            <tr><td><code>gt.col</code></td><td><code>gt.score=80</code></td><td>Filter: greater than</td></tr>
+            <tr><td><code>gte.col</code></td><td><code>gte.score=80</code></td><td>Filter: greater than or equal</td></tr>
+            <tr><td><code>lt.col</code></td><td><code>lt.price=100</code></td><td>Filter: less than</td></tr>
+            <tr><td><code>lte.col</code></td><td><code>lte.price=100</code></td><td>Filter: less than or equal</td></tr>
+            <tr><td><code>like.col</code></td><td><code>like.name=%25Ali%25</code></td><td>Filter: LIKE val (use <code>%</code> wildcards)</td></tr>
+            <tr><td><code>ilike.col</code></td><td><code>ilike.name=ali</code></td><td>Filter: case-insensitive LIKE</td></tr>
+            <tr><td><code>is.col</code></td><td><code>is.deleted=null</code></td><td>Filter: IS NULL, IS TRUE or IS FALSE</td></tr>
+            <tr><td><code>in.col</code></td><td><code>in.status=active,pending</code></td><td>Filter: value in list</td></tr>
+            <tr><td><code>not.col.op</code></td><td><code>not.role.eq=admin</code></td><td>Filter: NOT (col op val)</td></tr>
+            <tr><td><code>or</code></td><td><code>or=name.eq.Alice,name.eq.Bob</code></td><td>OR filter clause</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Request headers</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Header</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>Authorization: Bearer &lt;token&gt;</code></td><td>Session token for authenticated requests</td></tr>
+            <tr><td><code>apikey: &lt;key&gt;</code></td><td>API key (passed through, not validated by default)</td></tr>
+            <tr><td><code>Prefer: return=minimal</code></td><td>Return <code>204 No Content</code> instead of inserted/updated data</td></tr>
+            <tr><td><code>Prefer: count=exact</code></td><td>Include total count in response and <code>Content-Range</code> header</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Raw HTTP examples</h3>
+<pre><code class="language-bash"># Insert
+curl -X POST http://localhost:54321/rest/v1/todos \\
+  -H "Content-Type: application/json" \\
+  -d '{"title":"Buy milk","done":false}'
+
+# Query with filter
+curl "http://localhost:54321/rest/v1/todos?eq.done=false&order=title.asc&limit=10"
+
+# Update
+curl -X PATCH "http://localhost:54321/rest/v1/todos?eq.title=Buy%20milk" \\
+  -H "Content-Type: application/json" \\
+  -d '{"done":true}'
+
+# Delete
+curl -X DELETE "http://localhost:54321/rest/v1/todos?eq.done=true"
+
+# Vector search
+curl "http://localhost:54321/rest/v1/docs?vec=[0.9,0.1,0.0]&limit=5"
+
+# With count
+curl "http://localhost:54321/rest/v1/todos?count=exact"
+# Response headers include: Content-Range: 0-9/42
+# Response body: { data: [...], error: null, count: 42 }</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Filters reference \u2500\u2500 -->
+    <div class="doc-section" id="filters">
+      <h2>Filters &amp; Operators</h2>
+      <p>Filters are applied as query parameters. Multiple filters are ANDed together. The <code>or</code> parameter creates OR clauses within a request.</p>
+
+<pre><code class="language-bash"># Single filter
+GET /rest/v1/users?eq.role=admin
+
+# Multiple filters (AND)
+GET /rest/v1/products?gt.price=10&lte.price=100&eq.active=true
+
+# OR filter
+GET /rest/v1/users?or=role.eq.admin,role.eq.moderator
+
+# IN filter
+GET /rest/v1/orders?in.status=pending,processing,shipped
+
+# NOT filter
+GET /rest/v1/users?not.role.eq=banned
+
+# LIKE filter (case-sensitive; % and _ are wildcards)
+GET /rest/v1/users?like.name=%ali%
+# matches "Alice", "Alistair", etc.
+
+# IS NULL
+GET /rest/v1/posts?is.deleted_at=null</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Auth API \u2500\u2500 -->
+    <div class="doc-section" id="auth-api">
+      <h2>Auth Endpoints</h2>
+
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="endpoint-path">/auth/v1/keypair</span>
+        <span class="endpoint-desc">Get a nonce for keypair sign-in</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/keypair</span>
+        <span class="endpoint-desc">Verify Ed25519 signature, get/create user + session</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/signup</span>
+        <span class="endpoint-desc">Register with email + password</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/token</span>
+        <span class="endpoint-desc">Sign in with email + password</span>
+      </div>
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="endpoint-path">/auth/v1/user</span>
+        <span class="endpoint-desc">Get current user (requires Bearer token)</span>
+      </div>
+      <div class="endpoint">
+        <span class="method patch">PATCH</span>
+        <span class="endpoint-path">/auth/v1/update</span>
+        <span class="endpoint-desc">Update email, password, or metadata</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/logout</span>
+        <span class="endpoint-desc">Invalidate session token</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/recover</span>
+        <span class="endpoint-desc">Request password reset email</span>
+      </div>
+      <div class="endpoint">
+        <span class="method post">POST</span>
+        <span class="endpoint-path">/auth/v1/verify</span>
+        <span class="endpoint-desc">Verify reset token + set new password</span>
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Keypair Auth \u2500\u2500 -->
+    <div class="doc-section" id="keypair-auth">
+      <h2>Keypair Auth (Ed25519)</h2>
+      <p>BusyBase's primary auth flow is <strong>anonymous-first keypair auth</strong> using Ed25519 via the WebCrypto API. Users get a persistent cryptographic identity without any sign-up form.</p>
+
+      <div class="callout info">
+        <div class="callout-title">How it works</div>
+        On first call, BusyBase generates an Ed25519 keypair in the browser/runtime, stores it in <code>localStorage</code> (browser) or memory (server), signs a server-issued nonce, and receives a session. The same keypair always maps to the same user ID \u2014 across devices, after restoring from backup.
+      </div>
+
+      <h3>Flow diagram</h3>
+      <ol>
+        <li>Client calls <code>GET /auth/v1/keypair</code> \u2192 receives a one-time nonce (60s TTL)</li>
+        <li>Client signs the nonce with its Ed25519 private key</li>
+        <li>Client posts <code>&#123; pubkey, nonce, signature &#125;</code> to <code>POST /auth/v1/keypair</code></li>
+        <li>Server verifies signature with <code>crypto.subtle.verify("Ed25519", ...)</code></li>
+        <li>Server finds or creates user by pubkey, issues 7-day session</li>
+        <li>User can later add an email/password to their account</li>
+      </ol>
+
+<pre><code class="language-typescript">import BB from "busybase";
+const db = BB("http://localhost:54321", "local");
+
+// \u2500\u2500 Anonymous sign-in (auto-generates keypair on first call) \u2500\u2500
+const { data, error } = await db.auth.keypair.signIn();
+console.log(data.user.id);          // persistent UUID
+console.log(data.session.access_token);
+
+// \u2500\u2500 Backup your keypair \u2500\u2500
+const keys = db.auth.keypair.export();
+// Save keys.privkey + keys.pubkey somewhere safe
+
+// \u2500\u2500 Restore on a new device \u2500\u2500
+const { data: restored } = await db.auth.keypair.restore(
+  keys.privkey,
+  keys.pubkey
+);
+// restored.user.id === original user.id \u2713
+
+// \u2500\u2500 Generate a fresh keypair manually \u2500\u2500
+const kp = await db.auth.keypair.generate();
+// kp.privkey, kp.pubkey (base64)
+
+// \u2500\u2500 Remove local keys (soft logout \u2014 can restore later) \u2500\u2500
+db.auth.keypair.forget();</code></pre>
+
+      <h3>Upgrading to email/password</h3>
+      <p>After signing in with a keypair, users can add an email and password to their account without losing their data:</p>
+<pre><code class="language-typescript">// Must be signed in with keypair first
+await db.auth.updateUser({
+  email: "user@example.com",
+  password: "securepassword",
+  data: { name: "Alice" }
+});
+// Same user.id, now has email too</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Email Auth \u2500\u2500 -->
+    <div class="doc-section" id="email-auth">
+      <h2>Email / Password Auth</h2>
+
+<pre><code class="language-typescript">// \u2500\u2500 Sign up \u2500\u2500
+const { data, error } = await db.auth.signUp({
+  email: "user@example.com",
+  password: "mypassword",
+  options: {
+    data: { name: "Alice", plan: "free" }  // stored as user_metadata
+  }
+});
+// data.user.id, data.user.email, data.user.user_metadata
+
+// \u2500\u2500 Sign in \u2500\u2500
+const { data: { user, session } } = await db.auth.signInWithPassword({
+  email: "user@example.com",
+  password: "mypassword"
+});
+// session.access_token \u2014 use in Authorization header
+// session.expires_in === 604800 (7 days)
+
+// \u2500\u2500 Get current user \u2500\u2500
+const { data: { user } } = await db.auth.getUser();
+
+// \u2500\u2500 Update user \u2500\u2500
+await db.auth.updateUser({
+  email: "new@example.com",   // triggers onEmailChange hook
+  password: "newpassword",
+  data: { name: "Alice B." }  // merged into user_metadata
+});
+
+// \u2500\u2500 Sign out \u2500\u2500
+await db.auth.signOut();  // invalidates session token on server</code></pre>
+
+      <h3>User object shape</h3>
+<pre><code class="language-typescript">interface User {
+  id: string;                        // UUID
+  email: string | null;
+  role: "authenticated";
+  user_metadata: Record&lt;string, any&gt;; // from signup options.data
+  app_metadata: Record&lt;string, any&gt;;  // admin-managed metadata
+  identities: [];
+  aud: "authenticated";
+  created_at: string;                 // ISO 8601
+  updated_at: string;
+  last_sign_in_at: string;
+  email_confirmed_at: string | null;
+}</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Sessions \u2500\u2500 -->
+    <div class="doc-section" id="sessions">
+      <h2>Sessions</h2>
+      <p>Session tokens are stored as SHA-256 hashes in the <code>_sessions</code> table. They expire after 7 days.</p>
+
+<pre><code class="language-typescript">// \u2500\u2500 Get current session (local, no network call) \u2500\u2500
+const { data: { session } } = await db.auth.getSession();
+// session.access_token
+// session.refresh_token
+// session.expires_in  === 604800
+// session.expires_at  === Unix timestamp
+// session.token_type  === "bearer"
+
+// \u2500\u2500 Auth state listener \u2500\u2500
+const { data: { subscription } } = db.auth.onAuthStateChange((event, session) => {
+  console.log(event);  // "INITIAL_SESSION" | "SIGNED_IN" | "SIGNED_OUT" | "USER_UPDATED"
+  console.log(session?.access_token);
+});
+
+// Unsubscribe
+subscription.unsubscribe();
+
+// \u2500\u2500 Manually set session (e.g. from server-side rendering) \u2500\u2500
+await db.auth.setSession({
+  access_token: "...",
+  refresh_token: "..."
+});</code></pre>
+
+      <div class="callout info">
+        <div class="callout-title">Authorization header</div>
+        All REST API requests requiring auth must include <code>Authorization: Bearer &lt;access_token&gt;</code>. The SDK sets this automatically after sign-in.
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Password Reset \u2500\u2500 -->
+    <div class="doc-section" id="password-reset">
+      <h2>Password Reset</h2>
+      <p>BusyBase supports email-based password reset. A signed reset token is sent via SMTP (or your custom <code>sendEmail</code> hook). Reset tokens expire in 1 hour.</p>
+
+<pre><code class="language-bash"># 1. Request reset (POST /auth/v1/recover)
+curl -X POST http://localhost:54321/auth/v1/recover \\
+  -H "Content-Type: application/json" \\
+  -d '{"email":"user@example.com"}'
+# Always returns { data: {}, error: null } (no email leak)</code></pre>
+
+<pre><code class="language-bash"># 2. User clicks link: GET /auth/v1/verify?token=&lt;TOKEN&gt;&type=recovery
+# On your page, collect new password, then:
+
+# 3. Verify token + set new password (POST /auth/v1/verify)
+curl -X POST http://localhost:54321/auth/v1/verify \\
+  -H "Content-Type: application/json" \\
+  -d '{"token":"&lt;TOKEN&gt;","type":"recovery","password":"newpassword"}'
+# Returns { data: { user, session }, error: null }</code></pre>
+
+      <div class="callout tip">
+        <div class="callout-title">Custom reset email</div>
+        Use the <a href="#hooks"><code>onPasswordReset</code></a> hook to customize the reset email, or the <code>sendEmail</code> hook to use a different email provider entirely.
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Vector Search \u2500\u2500 -->
+    <div class="doc-section" id="vector-search">
+      <h2>Vector Search</h2>
+      <p>Every table can store a <code>vector</code> field alongside regular data. BusyBase scores candidate rows with libSQL's native <code>vector_distance_cos</code> to find similar rows \u2014 there is no ANN index, so cost scales with the number of rows matching your other filters. Rows without a vector (or whose vector length doesn't match the query embedding) are excluded from results, never padded with a sentinel.</p>
+
+      <h3>Insert with vectors</h3>
+<pre><code class="language-typescript">// Insert rows with a "vector" field
+await db.from("articles").insert([
+  { title: "Cats",   topic: "pets",  vector: [0.9, 0.1, 0.0, 0.0] },
+  { title: "Dogs",   topic: "pets",  vector: [0.1, 0.9, 0.0, 0.0] },
+  { title: "Python", topic: "code",  vector: [0.0, 0.0, 0.9, 0.1] },
+  { title: "Rust",   topic: "code",  vector: [0.0, 0.0, 0.1, 0.9] },
+]);
+
+// Mixed tables are fine \u2014 non-vector rows just won't appear in .vec() results
+await db.from("articles").insert({ title: "No vector here", body: "..." });</code></pre>
+
+      <h3>Vector search</h3>
+<pre><code class="language-typescript">// .vec(embedding, limit) \u2014 sorted by cosine similarity
+const { data } = await db.from("articles").select("*").vec([0.85, 0.15, 0.0, 0.0], 3);
+// data[0].title === "Cats"       (_distance ~0.01)
+// data[1].title === "Dogs"       (_distance ~0.15)
+// data[2].title === "Python"     (_distance ~0.95)
+
+// Each result includes _distance \u2014 lower = more similar
+console.log(data[0]._distance);  // number</code></pre>
+
+      <h3>Combine with filters</h3>
+<pre><code class="language-typescript">// Vector search with topic filter
+const { data } = await db.from("articles")
+  .select("title,topic")
+  .vec([0.85, 0.15, 0.0, 0.0], 5)
+  .eq("topic", "pets");
+// Only returns pet-related articles, sorted by similarity</code></pre>
+
+      <h3>Using real embeddings (OpenAI)</h3>
+<pre><code class="language-typescript">import OpenAI from "openai";
+const openai = new OpenAI();
+
+// Generate and store embedding
+const text = "How to train a golden retriever";
+const resp = await openai.embeddings.create({
+  model: "text-embedding-3-small",
+  input: text,
+});
+const embedding = resp.data[0].embedding; // 1536-dimensional float array
+
+await db.from("knowledge").insert({
+  text,
+  source: "guide.pdf",
+  vector: embedding,
+});
+
+// Search by semantic similarity
+const query = "tips for dog training";
+const qResp = await openai.embeddings.create({
+  model: "text-embedding-3-small",
+  input: query,
+});
+const { data: results } = await db.from("knowledge")
+  .select("text,source")
+  .vec(qResp.data[0].embedding, 5);
+// results[0] is the most semantically similar document</code></pre>
+
+      <h3>REST API for vector search</h3>
+<pre><code class="language-bash"># GET /rest/v1/:table?vec=[...]&limit=5
+curl "http://localhost:54321/rest/v1/articles?vec=%5B0.9%2C0.1%2C0.0%2C0.0%5D&limit=3"
+# Returns sorted by _distance ascending</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Realtime (WebSocket) \u2500\u2500 -->
+    <div class="doc-section" id="realtime">
+      <h2>Realtime (WebSocket)</h2>
+      <p>BusyBase supports real-time subscriptions over WebSocket, compatible with the Supabase <code>channel()</code> API pattern. Clients receive <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> events as they happen.</p>
+
+      <div class="callout tip">
+        <div class="callout-title">Supabase-compatible</div>
+        The SDK's <code>channel().on().subscribe()</code> API mirrors Supabase's realtime interface. Switch your URL and existing realtime code works.
+      </div>
+
+      <h3>WebSocket endpoint</h3>
+      <p>Connect to <code>ws://localhost:54321/realtime/v1/websocket</code>. Send JSON messages to subscribe/unsubscribe:</p>
+<pre><code class="language-typescript">// Raw WebSocket usage
+const ws = new WebSocket("ws://localhost:54321/realtime/v1/websocket");
+
+// Subscribe to a table
+ws.send(JSON.stringify({ type: "subscribe", table: "todos" }));
+
+// Receive events
+ws.onmessage = (e) => {
+  const msg = JSON.parse(e.data);
+  // msg.eventType: "INSERT" | "UPDATE" | "DELETE"
+  // msg.table: "todos"
+  // msg.new: { id, title, done, ... } | null
+  // msg.old: { id, title, done, ... } | null
+  console.log(msg.eventType, msg.new, msg.old);
+};
+
+// Unsubscribe
+ws.send(JSON.stringify({ type: "unsubscribe", table: "todos" }));</code></pre>
+
+      <h3>SDK channel API</h3>
+<pre><code class="language-typescript">import { createClient } from "busybase";
+const db = createClient("http://localhost:54321", "local");
+
+// Subscribe to all changes on "todos"
+const channel = db.channel("my-channel")
+  .on("postgres_changes", { event: "*", schema: "public", table: "todos" },
+    (payload) => {
+      console.log(payload.eventType); // INSERT, UPDATE, or DELETE
+      console.log(payload.new);       // new row (null on DELETE)
+      console.log(payload.old);       // old row (null on INSERT)
+    })
+  .subscribe((status) => {
+    console.log("Channel status:", status); // "SUBSCRIBED"
+  });
+
+// Filter by event type
+db.channel("inserts-only")
+  .on("postgres_changes", { event: "INSERT", schema: "public", table: "todos" },
+    (payload) => console.log("New todo:", payload.new))
+  .subscribe();
+
+// Cleanup
+channel.unsubscribe();
+db.removeAllChannels();</code></pre>
+
+      <h3>Event payload shape</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>event</code></td><td>string</td><td>Same as eventType</td></tr>
+            <tr><td><code>eventType</code></td><td>"INSERT" | "UPDATE" | "DELETE"</td><td>The type of change</td></tr>
+            <tr><td><code>table</code></td><td>string</td><td>Table that changed</td></tr>
+            <tr><td><code>new</code></td><td>object | null</td><td>New row data (null on DELETE)</td></tr>
+            <tr><td><code>old</code></td><td>object | null</td><td>Previous row data (null on INSERT)</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Studio UI \u2500\u2500 -->
+    <div class="doc-section" id="studio">
+      <h2>Studio UI</h2>
+      <p>BusyBase includes a zero-dependency browser UI served directly from the running server. Access it at <code>http://localhost:54321/studio</code>.</p>
+
+      <h3>Panels</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Panel</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Tables</strong></td><td>Browse all tables, view rows, inline edit cells, add/delete rows</td></tr>
+            <tr><td><strong>Auth</strong></td><td>List users from <code>_users</code>, create new users via signup form</td></tr>
+            <tr><td><strong>Realtime</strong></td><td>Live event log \u2014 see INSERT/UPDATE/DELETE events in real time via WebSocket</td></tr>
+            <tr><td><strong>SQL</strong></td><td>Query panel with table dropdown and filter syntax input</td></tr>
+            <tr><td><strong>Settings</strong></td><td>View current config (env vars, no secrets exposed) and SDK usage snippet</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Studio API routes</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Route</th><th>Response</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code></td></tr>
+            <tr><td><code>GET /studio/*.js</code></td><td>Serves panel JavaScript modules</td></tr>
+            <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
+            <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
+            <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warning">
+        <div class="callout-title">Security note</div>
+        Studio is open by default for zero-config local use. Set <code>BUSYBASE_STUDIO_TOKEN</code> to require a token, and restrict access via a reverse proxy or firewall before exposing it.
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Embedded Mode \u2500\u2500 -->
+    <div class="doc-section" id="embedded">
+      <h2>Embedded Mode</h2>
+      <p>BusyBase can run entirely in-process with no HTTP server. Use <code>createEmbedded()</code> for zero-config local usage \u2014 same API as the HTTP SDK but operating directly on libSQL.</p>
+
+      <h3>Setup</h3>
+<pre><code class="language-typescript">import { createEmbedded } from "busybase/embedded";
+
+const db = await createEmbedded({ dir: "./my-data" });
+
+// Same API as the HTTP client:
+await db.from("todos").insert({ title: "Buy milk", done: false });
+const { data } = await db.from("todos").select("*").eq("done", false);
+
+// Auth works too:
+await db.auth.signUp({ email: "user@test.com", password: "pass123" });
+const { data: session } = await db.auth.signInWithPassword({
+  email: "user@test.com", password: "pass123"
+});</code></pre>
+
+      <h3>Configuration</h3>
+<pre><code class="language-typescript">interface EmbeddedConfig {
+  dir?: string;     // Data directory (default: "busybase_data")
+  hooks?: Hooks;    // Hook functions (same interface as BUSYBASE_HOOKS file)
+  backend?: string; // Storage backend: "libsql" (default), "plugkit" or a registered one
+  url?: string;     // Override the database URL instead of <dir>/db.sqlite
+}</code></pre>
+
+      <h3>Realtime in embedded mode</h3>
+      <p>Realtime events fire via Node.js <code>EventEmitter</code> instead of WebSocket:</p>
+<pre><code class="language-typescript">const db = await createEmbedded();
+
+db.channel("my-channel")
+  .on("postgres_changes", { event: "*", schema: "public", table: "todos" },
+    (payload) => console.log(payload.eventType, payload.new))
+  .subscribe((status) => console.log(status)); // "SUBSCRIBED"
+
+await db.from("todos").insert({ title: "Test" });
+// Logs: INSERT { id: "...", title: "Test" }</code></pre>
+
+      <h3>Hooks in embedded mode</h3>
+<pre><code class="language-typescript">import type { Hooks } from "busybase/hooks";
+
+const hooks: Hooks = {
+  beforeInsert: (table, rows) => {
+    if (table === "protected") return { error: "Cannot insert into protected table" };
+  },
+  canAccess: ({ user, table, method }) => {
+    if (!user && table !== "public") return { error: "Auth required" };
+  }
+};
+
+const db = await createEmbedded({ hooks });</code></pre>
+
+      <div class="callout tip">
+        <div class="callout-title">When to use embedded mode</div>
+        Use embedded mode for CLI tools, desktop apps, serverless functions, or any context where running a separate HTTP server is unnecessary. The same data directory can be shared between embedded and server modes (but not simultaneously).
+      </div>
+    </div>
+
+    <!-- \u2500\u2500 Hooks System \u2500\u2500 -->
+    <div class="doc-section" id="hooks">
+      <h2>Hooks System</h2>
+      <p>BusyBase loads a hooks file at startup. Point <code>BUSYBASE_HOOKS</code> to a TypeScript (or JS) file that exports hook functions. Every hook is optional.</p>
+
+<pre><code class="language-bash">BUSYBASE_HOOKS=./hooks.ts bunx busybase serve</code></pre>
+
+      <div class="callout info">
+        <div class="callout-title">Return values</div>
+        <ul style="margin:0.5rem 0 0;padding-left:1.25rem;">
+          <li>Return <strong>nothing / <code>void</code></strong> \u2192 operation proceeds normally</li>
+          <li>Return <strong><code>&#123; error: "message" &#125;</code></strong> or <strong><code>false</code></strong> \u2192 operation aborted, error returned to client</li>
+          <li>Return <strong>a value</strong> from pipe hooks (<code>beforeSelect</code>, <code>afterSelect</code>, <code>afterInsert</code>, <code>afterUpdate</code>) \u2192 value replaces the original rows/params</li>
+          <li>Throw an error \u2192 error message returned to client</li>
+        </ul>
+      </div>
+
+      <h3>All hooks</h3>
+
+      <!-- Auth hooks -->
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onSignup</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onSignup?(user: HookUser): any</div>
+          <div class="hook-desc">Called before a new user row is written \u2014 either via email signup or first keypair sign-in. Return <code>&#123; error &#125;</code> to reject the signup.</div>
+<pre><code class="language-typescript">export const onSignup = async (user) => {
+  await sendWelcomeEmail(user.email);
+  await db.from("profiles").insert({ user_id: user.id, plan: "free" });
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onSignin</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onSignin?(user: HookUser): any</div>
+          <div class="hook-desc">Called after a successful sign-in (email/password or keypair). Return <code>&#123; error &#125;</code> to reject the sign-in.</div>
+<pre><code class="language-typescript">export const onSignin = async (user) => {
+  console.log(\`[audit] user signed in: \${user.id}\`);
+  // Update login count, check ban status, etc.
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onSignout</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onSignout?(user: HookUser): any</div>
+          <div class="hook-desc">Called when a user signs out. The session has already been deleted from the database at this point.</div>
+<pre><code class="language-typescript">export const onSignout = async (user) => {
+  console.log(\`[audit] user signed out: \${user.id}\`);
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onEmailChange</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onEmailChange?(user: HookUser, newEmail: string): any</div>
+          <div class="hook-desc">Called when a user updates their email address. Return <code>&#123; error &#125;</code> to reject the change. <code>user</code> still has the old email.</div>
+<pre><code class="language-typescript">export const onEmailChange = async (user, newEmail) => {
+  if (newEmail.endsWith("@banned.com"))
+    return { error: "Email domain not allowed" };
+  // Send verification email, etc.
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onPasswordReset</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onPasswordReset?(email: string, token: string): any</div>
+          <div class="hook-desc">Called when a password reset is requested. If this hook is defined, BusyBase will NOT send the built-in SMTP email \u2014 you're responsible for sending the email. Use <code>token</code> to build your reset link.</div>
+<pre><code class="language-typescript">export const onPasswordReset = async (email, token) => {
+  const url = \`https://myapp.com/reset?token=\${token}\`;
+  await resend.emails.send({
+    from: "noreply@myapp.com",
+    to: email,
+    subject: "Reset your password",
+    html: \`&lt;a href="\${url}"&gt;Click to reset&lt;/a&gt; \u2014 expires in 1 hour.\`,
+  });
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onUserUpdate</span>
+          <span class="hook-category cat-auth">auth</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onUserUpdate?(user: HookUser, changes: Record&lt;string, any&gt;): any</div>
+          <div class="hook-desc">Called when user metadata is updated via <code>PATCH /auth/v1/update</code>.</div>
+<pre><code class="language-typescript">export const onUserUpdate = async (user, changes) => {
+  await analytics.track("user_updated", { userId: user.id, ...changes });
+};</code></pre>
+        </div>
+      </div>
+
+      <!-- Request middleware -->
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onRequest</span>
+          <span class="hook-category cat-req">middleware</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onRequest?(req: Request): Response | void | Promise&lt;Response | void&gt;</div>
+          <div class="hook-desc">Global request middleware \u2014 runs before every request. Return a <code>Response</code> to short-circuit (bypass the rest of BusyBase). Return nothing to let the request proceed normally.</div>
+<pre><code class="language-typescript">export const onRequest = async (req) => {
+  const origin = req.headers.get("Origin") || "";
+  if (!origin.includes("myapp.com") && req.method !== "OPTIONS")
+    return new Response("Forbidden", { status: 403 });
+
+  // Rate limiting, logging, auth checks, etc.
+  console.log(\`[req] \${req.method} \${new URL(req.url).pathname}\`);
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">canAccess</span>
+          <span class="hook-category cat-req">access control</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">canAccess?(opts: &#123; user: HookUser | null; table: string; method: string &#125;): any</div>
+          <div class="hook-desc">Row-level access control \u2014 called before every <code>/rest/v1/</code> request. <code>user</code> is <code>null</code> for unauthenticated requests. Return <code>&#123; error &#125;</code> or <code>false</code> to deny. Return nothing to allow.</div>
+<pre><code class="language-typescript">export const canAccess = ({ user, table, method }) => {
+  // Require auth for all writes
+  if (!user && method !== "GET")
+    return { error: "Authentication required" };
+
+  // Only admins can access _admin tables
+  if (table.startsWith("_admin") && user?.role !== "admin")
+    return { error: "Admin access required" };
+
+  // Users can only access their own data
+  // (combine with beforeSelect to add user_id filter)
+};</code></pre>
+        </div>
+      </div>
+
+      <!-- Data hooks -->
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">beforeInsert</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">beforeInsert?(table: string, rows: any[]): any</div>
+          <div class="hook-desc">Called before rows are inserted. Mutate <code>rows</code> directly to transform data, or return <code>&#123; error &#125;</code> to abort.</div>
+<pre><code class="language-typescript">export const beforeInsert = (table, rows) => {
+  if (table === "comments") {
+    rows.forEach(r => {
+      r.created_at = new Date().toISOString();
+      r.content = sanitize(r.content);  // XSS prevention
+    });
+  }
+  if (table === "orders" && rows.some(r => r.amount < 0))
+    return { error: "Amount must be positive" };
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">afterInsert</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">afterInsert?(rows: any[], table: string): any</div>
+          <div class="hook-desc">Pipe hook \u2014 transforms the rows before they are written. Return modified rows to replace what gets stored and returned to the client, or return nothing to pass through.</div>
+<pre><code class="language-typescript">export const afterInsert = async (rows, table) => {
+  if (table === "orders") {
+    await notifyFulfillment(rows);
+    // Return rows as-is (or return modified rows)
+  }
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">beforeUpdate</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">beforeUpdate?(table: string, rows: any[], changes: any): any</div>
+          <div class="hook-desc">Called before rows are updated. <code>rows</code> is the existing data, <code>changes</code> is the incoming patch. Return <code>&#123; error &#125;</code> to abort.</div>
+<pre><code class="language-typescript">export const beforeUpdate = (table, rows, changes) => {
+  if (table === "posts" && changes.published && rows.some(r => !r.title))
+    return { error: "Cannot publish post without a title" };
+  changes.updated_at = new Date().toISOString();
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">afterUpdate</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">afterUpdate?(rows: any[], table: string): any</div>
+          <div class="hook-desc">Pipe hook \u2014 transforms the rows before they are written. Return modified rows to change what is stored and returned to the client.</div>
+<pre><code class="language-typescript">export const afterUpdate = async (rows, table) => {
+  if (table === "users") {
+    await invalidateCache(rows.map(r => r.id));
+  }
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">beforeDelete</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">beforeDelete?(table: string, rows: any[]): any</div>
+          <div class="hook-desc">Called before rows are deleted. <code>rows</code> contains the rows about to be deleted. Return <code>&#123; error &#125;</code> to abort.</div>
+<pre><code class="language-typescript">export const beforeDelete = (table, rows) => {
+  if (table === "users" && rows.some(r => r.role === "admin"))
+    return { error: "Cannot delete admin users" };
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">afterDelete</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">afterDelete?(table: string, rows: any[]): any</div>
+          <div class="hook-desc">Called after rows are deleted. <code>rows</code> contains the deleted rows for cleanup/audit.</div>
+<pre><code class="language-typescript">export const afterDelete = async (table, rows) => {
+  if (table === "uploads") {
+    await Promise.all(rows.map(r => storage.delete(r.file_key)));
+  }
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">beforeSelect</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">beforeSelect?(params: Record&lt;string, string&gt;, table: string): any</div>
+          <div class="hook-desc">Pipe hook \u2014 called before a query executes with the raw query parameters. Return modified params to change the query (e.g. inject user_id filter for row-level security).</div>
+<pre><code class="language-typescript">export const beforeSelect = (params, table) => {
+  // Inject user_id filter for user-owned tables
+  const ownedTables = ["notes", "todos", "files"];
+  if (ownedTables.includes(table) && currentUserId) {
+    return { ...params, "eq.user_id": currentUserId };
+  }
+};</code></pre>
+        </div>
+      </div>
+
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">afterSelect</span>
+          <span class="hook-category cat-data">data</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">afterSelect?(rows: any[], table: string): any</div>
+          <div class="hook-desc">Pipe hook \u2014 called after rows are fetched. Return modified rows to filter/transform what the client receives.</div>
+<pre><code class="language-typescript">export const afterSelect = (rows, table) => {
+  if (table === "products") {
+    // Remove internal cost fields
+    return rows.map(({ internal_cost, ...r }) => r);
+  }
+};</code></pre>
+        </div>
+      </div>
+
+      <!-- Email hook -->
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">sendEmail</span>
+          <span class="hook-category cat-email">email</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">sendEmail?(opts: &#123; to: string; subject: string; html: string; text?: string &#125;): any</div>
+          <div class="hook-desc">Override BusyBase's built-in SMTP email transport entirely. If defined, this hook is called for ALL emails (password resets, etc.) instead of the SMTP implementation. Use any email provider you want.</div>
+<pre><code class="language-typescript">import { Resend } from "resend";
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+export const sendEmail = async ({ to, subject, html }) => {
+  await resend.emails.send({
+    from: "BusyBase &lt;noreply@myapp.com&gt;",
+    to, subject, html,
+  });
+};</code></pre>
+        </div>
+      </div>
+
+      <!-- Session hook -->
+      <div class="hook-card">
+        <div class="hook-header">
+          <span class="hook-name">onIssueSession</span>
+          <span class="hook-category cat-session">session</span>
+        </div>
+        <div class="hook-body">
+          <div class="hook-sig">onIssueSession?(user: HookUser): Record&lt;string, any&gt; | void | Promise&lt;Record&lt;string, any&gt; | void&gt;</div>
+          <div class="hook-desc">Called when a new session is created. Return an object to merge custom claims into the session payload.</div>
+<pre><code class="language-typescript">export const onIssueSession = async (user) => {
+  const profile = await getProfile(user.id);
+  return {
+    plan: profile.plan,
+    org_id: profile.org_id,
+  };
+};</code></pre>
+        </div>
+      </div>
+
+      <h3>HookUser type</h3>
+<pre><code class="language-typescript">interface HookUser {
+  id: string;
+  email: string | null;
+  role: string;
+  user_metadata: Record&lt;string, any&gt;;
+  app_metadata: Record&lt;string, any&gt;;
+  created_at: string;
+}</code></pre>
+
+      <h3>Full hooks.ts template</h3>
+<pre><code class="language-typescript">// hooks.ts \u2014 set BUSYBASE_HOOKS=./hooks.ts
+import type { Hooks } from "busybase/hooks";
+
+export const onSignup: Hooks["onSignup"] = async (user) => {
+  console.log("New user:", user.id);
+};
+
+export const onSignin: Hooks["onSignin"] = async (user) => {};
+
+export const onSignout: Hooks["onSignout"] = async (user) => {};
+
+export const onEmailChange: Hooks["onEmailChange"] = async (user, newEmail) => {
+  // return { error: "..." } to reject
+};
+
+export const onPasswordReset: Hooks["onPasswordReset"] = async (email, token) => {
+  // Send your own email \u2014 if defined, built-in SMTP is skipped
+};
+
+export const onUserUpdate: Hooks["onUserUpdate"] = async (user, changes) => {};
+
+export const onRequest: Hooks["onRequest"] = async (req) => {
+  // Return a Response to short-circuit, or nothing to continue
+};
+
+export const canAccess: Hooks["canAccess"] = ({ user, table, method }) => {
+  // Return { error: "..." } or false to deny
+};
+
+export const beforeInsert: Hooks["beforeInsert"] = (table, rows) => {};
+export const afterInsert:  Hooks["afterInsert"]  = (rows, table) => {};
+export const beforeUpdate: Hooks["beforeUpdate"] = (table, rows, changes) => {};
+export const afterUpdate:  Hooks["afterUpdate"]  = (rows, table) => {};
+export const beforeDelete: Hooks["beforeDelete"] = (table, rows) => {};
+export const afterDelete:  Hooks["afterDelete"]  = (table, rows) => {};
+export const beforeSelect: Hooks["beforeSelect"] = (params, table) => {};
+export const afterSelect:  Hooks["afterSelect"]  = (rows, table) => {};
+
+export const sendEmail: Hooks["sendEmail"] = async ({ to, subject, html }) => {};
+
+export const onIssueSession: Hooks["onIssueSession"] = async (user) => {};</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Email / SMTP \u2500\u2500 -->
+    <div class="doc-section" id="email-smtp">
+      <h2>Email / SMTP</h2>
+      <p>BusyBase includes a built-in SMTP client (using Bun TCP, zero dependencies) for sending password reset emails. Configure it with environment variables.</p>
+
+<pre><code class="language-bash">BUSYBASE_SMTP_HOST=smtp.resend.com
+BUSYBASE_SMTP_PORT=587
+BUSYBASE_SMTP_USER=resend
+BUSYBASE_SMTP_PASS=re_your_secret_key
+BUSYBASE_SMTP_FROM=noreply@myapp.com</code></pre>
+
+      <div class="callout tip">
+        <div class="callout-title">Prefer a third-party provider?</div>
+        Use the <code>sendEmail</code> hook to route emails through Resend, SendGrid, AWS SES, Postmark, or any other provider. The hook completely replaces the SMTP transport.
+      </div>
+
+      <p>If no SMTP is configured and no <code>sendEmail</code> hook is set, BusyBase logs the email to stdout:</p>
+<pre><code class="language-bash">[BusyBase] No email transport configured. Would send to user@example.com: Reset your password</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 SDK Reference \u2500\u2500 -->
+    <div class="doc-section" id="sdk">
+      <h2>SDK Reference</h2>
+      <p>The BusyBase SDK mirrors the Supabase JS client v2 API. Import and initialize:</p>
+
+<pre><code class="language-typescript">import BB from "busybase";
+// or: import { createClient } from "busybase";
+// or: const BB = require("busybase");
+
+const db = BB("http://localhost:54321", "your-api-key");
+// db.from(table)
+// db.auth</code></pre>
+
+      <p>All methods return <code>Promise&lt;&#123; data: T | null, error: Error | null &#125;&gt;</code>.</p>
+    </div>
+
+    <div class="doc-section" id="sdk-auth">
+      <h2>auth.*</h2>
+
+      <h4>auth.keypair.signIn(privkeyB64?)</h4>
+      <p>Sign in anonymously with a keypair. On first call (no stored keypair), generates a new Ed25519 keypair, persists it in <code>localStorage</code> (browser) or memory (server), and creates a new user. Subsequent calls reuse the stored keypair.</p>
+      <p>Pass a <code>privkeyB64</code> string to sign in with a specific private key (must have been previously stored with its pubkey).</p>
+
+      <h4>auth.keypair.restore(privkey, pubkey)</h4>
+      <p>Restore from a saved backup. Sets the keypair in storage and calls <code>signIn</code>. Returns the same user as the original keypair.</p>
+
+      <h4>auth.keypair.generate()</h4>
+      <p>Generate a new Ed25519 keypair without signing in. Returns <code>&#123; privkey: string, pubkey: string &#125;</code> (base64 encoded).</p>
+
+      <h4>auth.keypair.export()</h4>
+      <p>Returns the current keypair from storage: <code>&#123; privkey: string | null, pubkey: string | null &#125;</code>. Save these for account recovery.</p>
+
+      <h4>auth.keypair.forget()</h4>
+      <p>Remove the keypair from local storage. The account still exists on the server \u2014 restore it later with <code>auth.keypair.restore()</code>.</p>
+
+      <h4>auth.signUp(&#123; email, password, options? &#125;)</h4>
+      <p>Register a new user with email + password. <code>options.data</code> is stored as <code>user_metadata</code>. Returns <code>&#123; data: &#123; user, session: null &#125;, error &#125;</code> \u2014 no auto sign-in.</p>
+
+      <h4>auth.signInWithPassword(&#123; email, password &#125;)</h4>
+      <p>Sign in with email + password. Returns <code>&#123; data: &#123; user, session &#125;, error &#125;</code>.</p>
+
+      <h4>auth.signOut()</h4>
+      <p>Sign out and invalidate the current session token on the server.</p>
+
+      <h4>auth.getUser()</h4>
+      <p>Fetch the current user from the server (requires valid session token). Returns <code>&#123; data: &#123; user &#125;, error &#125;</code>.</p>
+
+      <h4>auth.getSession()</h4>
+      <p>Return the current in-memory session object (no network call). Returns <code>&#123; data: &#123; session &#125;, error: null &#125;</code>.</p>
+
+      <h4>auth.updateUser(&#123; email?, password?, data? &#125;)</h4>
+      <p>Update the current user's email, password, or metadata. <code>data</code> is merged (not replaced) into <code>user_metadata</code>.</p>
+
+      <h4>auth.setSession(&#123; access_token, refresh_token &#125;)</h4>
+      <p>Manually set the session (e.g. from SSR). The SDK will use this token for all subsequent requests.</p>
+
+      <h4>auth.onAuthStateChange(callback)</h4>
+      <p>Subscribe to auth state changes. The callback fires immediately with <code>INITIAL_SESSION</code>, then on sign-in, sign-out, and user updates. Returns <code>&#123; data: &#123; subscription: &#123; unsubscribe() &#125; &#125; &#125;</code>.</p>
+
+<pre><code class="language-typescript">const { data: { subscription } } = db.auth.onAuthStateChange((event, session) => {
+  // event: "INITIAL_SESSION" | "SIGNED_IN" | "SIGNED_OUT" | "USER_UPDATED"
+});
+subscription.unsubscribe();</code></pre>
+    </div>
+
+    <div class="doc-section" id="sdk-from">
+      <h2>from().*</h2>
+
+      <h4>from(table).select(columns?)</h4>
+      <p>Start a SELECT query. <code>columns</code> is a comma-separated string (default: <code>"*"</code>). Chain filters and modifiers, then <code>await</code> to execute.</p>
+<pre><code class="language-typescript">const { data } = await db.from("todos").select("id,title,done");</code></pre>
+
+      <h4>from(table).insert(data)</h4>
+      <p>Insert one or more rows. <code>data</code> can be an object or array. <code>id</code> is auto-generated as a UUID if not provided. Tables are created automatically on first insert.</p>
+<pre><code class="language-typescript">const { data } = await db.from("todos").insert({ title: "Buy milk" });
+await db.from("todos").insert([{ title: "A" }, { title: "B" }]);</code></pre>
+
+      <h4>from(table).update(data)</h4>
+      <p>Update rows matching a filter. Must chain at least one filter method. Returns updated rows.</p>
+<pre><code class="language-typescript">const { data } = await db.from("todos").update({ done: true }).eq("id", "abc");</code></pre>
+
+      <h4>from(table).upsert(data)</h4>
+      <p>Checks for an existing row by <code>id</code> and issues an update or insert accordingly (application-level upsert; SQLite's native <code>INSERT ... ON CONFLICT</code> is not used).</p>
+
+      <h4>from(table).delete()</h4>
+      <p>Delete rows matching a filter. Must chain at least one filter method.</p>
+<pre><code class="language-typescript">await db.from("todos").delete().eq("done", true);</code></pre>
+    </div>
+
+    <div class="doc-section" id="sdk-filters">
+      <h2>Filters</h2>
+      <p>Chain filter methods onto any query. Multiple filters are ANDed together.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Method</th><th>SQL equivalent</th><th>Example</th></tr></thead>
+          <tbody>
+            <tr><td><code>.eq(col, val)</code></td><td><code>col = val</code></td><td><code>.eq("done", false)</code></td></tr>
+            <tr><td><code>.neq(col, val)</code></td><td><code>col != val</code></td><td><code>.neq("status", "draft")</code></td></tr>
+            <tr><td><code>.gt(col, val)</code></td><td><code>col > val</code></td><td><code>.gt("score", 80)</code></td></tr>
+            <tr><td><code>.gte(col, val)</code></td><td><code>col >= val</code></td><td><code>.gte("score", 80)</code></td></tr>
+            <tr><td><code>.lt(col, val)</code></td><td><code>col &lt; val</code></td><td><code>.lt("price", 100)</code></td></tr>
+            <tr><td><code>.lte(col, val)</code></td><td><code>col &lt;= val</code></td><td><code>.lte("price", 100)</code></td></tr>
+            <tr><td><code>.like(col, val)</code></td><td><code>col LIKE '%val%'</code></td><td><code>.like("name", "ali")</code></td></tr>
+            <tr><td><code>.ilike(col, val)</code></td><td><code>col LIKE '%val%'</code> (case-insensitive)</td><td><code>.ilike("name", "ali")</code></td></tr>
+            <tr><td><code>.is(col, val)</code></td><td><code>col IS val</code></td><td><code>.is("deleted", null)</code></td></tr>
+            <tr><td><code>.in(col, vals[])</code></td><td><code>col IN (a, b, c)</code></td><td><code>.in("status", ["active","pending"])</code></td></tr>
+            <tr><td><code>.not(col, op, val)</code></td><td><code>NOT col op val</code></td><td><code>.not("role", "eq", "admin")</code></td></tr>
+            <tr><td><code>.or(clause)</code></td><td><code>col1 = a OR col2 = b</code></td><td><code>.or("role.eq.admin,role.eq.mod")</code></td></tr>
+            <tr><td><code>.filter(col, op, val)</code></td><td>generic filter</td><td><code>.filter("score", "gt", 50)</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="doc-section" id="sdk-modifiers">
+      <h2>Modifiers</h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Method</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>.order(col, &#123; ascending &#125;)</code></td><td>Sort results. <code>ascending</code> defaults to <code>true</code>.</td></tr>
+            <tr><td><code>.limit(n)</code></td><td>Return at most <code>n</code> rows (default: 1000)</td></tr>
+            <tr><td><code>.offset(n)</code></td><td>Skip <code>n</code> rows</td></tr>
+            <tr><td><code>.range(from, to)</code></td><td>Return rows from index <code>from</code> to <code>to</code> inclusive</td></tr>
+            <tr><td><code>.count("exact")</code></td><td>Include <code>count</code> in response and <code>Content-Range</code> header</td></tr>
+            <tr><td><code>.single()</code></td><td>Expect exactly one row \u2014 returns object (not array). Error if 0 or multiple rows.</td></tr>
+            <tr><td><code>.maybeSingle()</code></td><td>Return first row as object, or <code>null</code> if no rows. No error on empty.</td></tr>
+            <tr><td><code>.select(cols)</code></td><td>Override column selection on a query chain</td></tr>
+            <tr><td><code>.vec(embedding, limit)</code></td><td>Vector similarity search \u2014 returns rows sorted by <code>_distance</code> ascending</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+<pre><code class="language-typescript">// Pagination example
+const PAGE_SIZE = 20;
+const page = 2;
+const { data, count } = await db.from("posts")
+  .select("id,title,created_at")
+  .eq("published", true)
+  .order("created_at", { ascending: false })
+  .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1)
+  .count("exact");
+// count = total rows matching filter
+// data = 20 rows for page 2</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 CLI Reference \u2500\u2500 -->
+    <div class="doc-section" id="cli">
+      <h2>CLI Reference</h2>
+      <p>The BusyBase CLI uses the same SDK client for all operations \u2014 making it a first-class test runner and operational tool.</p>
+
+      <h3>busybase serve</h3>
+      <p>Start the HTTP server. Reads <code>BUSYBASE_PORT</code>, <code>BUSYBASE_DIR</code>, <code>BUSYBASE_HOOKS</code>.</p>
+<pre><code class="language-bash">busybase serve
+BUSYBASE_PORT=8080 BUSYBASE_DIR=./data BUSYBASE_HOOKS=./hooks.ts busybase serve</code></pre>
+
+      <h3>busybase test</h3>
+      <p>Run the full SDK end-to-end test suite against a live server. Tests all auth flows, CRUD, filters, modifiers, vector search, and HTTP compatibility headers.</p>
+<pre><code class="language-bash">busybase test
+BUSYBASE_URL=http://localhost:54321 busybase test</code></pre>
+
+      <h3>busybase signup &lt;email&gt; &lt;password&gt;</h3>
+<pre><code class="language-bash">busybase signup user@example.com mypassword
+# \u2192 { data: { user: {...}, session: null }, error: null }</code></pre>
+
+      <h3>busybase signin &lt;email&gt; &lt;password&gt;</h3>
+<pre><code class="language-bash">busybase signin user@example.com mypassword
+# \u2192 { data: { user: {...}, session: { access_token: "..." } }, error: null }</code></pre>
+
+      <h3>busybase user</h3>
+<pre><code class="language-bash">busybase user
+# \u2192 { data: { user: {...} }, error: null }</code></pre>
+
+      <h3>busybase insert &lt;table&gt; &lt;json&gt;</h3>
+<pre><code class="language-bash">busybase insert todos '{"title":"Buy milk","done":false}'
+busybase insert todos '[{"title":"A"},{"title":"B"}]'</code></pre>
+
+      <h3>busybase query &lt;table&gt; [col=val ...]</h3>
+<pre><code class="language-bash">busybase query todos
+busybase query todos done=false
+busybase query todos done=false status=active</code></pre>
+
+      <h3>busybase update &lt;table&gt; &lt;json&gt; [col=val ...]</h3>
+<pre><code class="language-bash">busybase update todos '{"done":true}' title=Buy\\ milk</code></pre>
+
+      <h3>busybase delete &lt;table&gt; &lt;col=val&gt; ...</h3>
+<pre><code class="language-bash">busybase delete todos done=true
+busybase delete todos title=Buy\\ milk</code></pre>
+
+      <h3>busybase vec &lt;table&gt; &lt;json-vec&gt; [limit]</h3>
+<pre><code class="language-bash">busybase vec articles '[0.9,0.1,0.0,0.0]' 5
+# \u2192 sorted by _distance, top 5 results</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Self-hosting \u2500\u2500 -->
+    <div class="doc-section" id="self-hosting">
+      <h2>Self-Hosting</h2>
+
+      <h3>Requirements</h3>
+      <ul>
+        <li>Bun v1.0+ (for running from source)</li>
+        <li>Or: no requirements (standalone binary)</li>
+        <li>~50MB disk for the binary</li>
+        <li>Data directory writable by the process</li>
+      </ul>
+
+      <h3>Production with Bun</h3>
+<pre><code class="language-bash"># Run in production
+BUSYBASE_PORT=8080 \\
+BUSYBASE_DIR=/var/data/busybase \\
+BUSYBASE_URL=https://api.myapp.com \\
+BUSYBASE_HOOKS=./hooks.ts \\
+bunx busybase serve</code></pre>
+
+      <h3>systemd service</h3>
+<pre><code class="language-bash"># /etc/systemd/system/busybase.service
+[Unit]
+Description=BusyBase
+After=network.target
+
+[Service]
+Type=simple
+User=busybase
+WorkingDirectory=/opt/busybase
+ExecStart=/usr/local/bin/busybase-linux-x64 serve
+Restart=on-failure
+Environment=BUSYBASE_PORT=8080
+Environment=BUSYBASE_DIR=/var/data/busybase
+Environment=BUSYBASE_URL=https://api.myapp.com
+Environment=BUSYBASE_HOOKS=/opt/busybase/hooks.ts
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+<pre><code class="language-bash">systemctl enable busybase && systemctl start busybase</code></pre>
+
+      <h3>Reverse proxy (nginx)</h3>
+<pre><code class="language-bash">server {
+    listen 443 ssl;
+    server_name api.myapp.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}</code></pre>
+
+      <h3>Backup</h3>
+      <p>BusyBase data is plain files in <code>BUSYBASE_DIR</code>. Back it up with:</p>
+<pre><code class="language-bash">cp -r /var/data/busybase /backup/busybase-$(date +%Y%m%d)
+# Or use rsync, rclone, etc.</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Standalone Binary \u2500\u2500 -->
+    <div class="doc-section" id="binary">
+      <h2>Standalone Binary</h2>
+      <p>Every push to <code>main</code> builds self-contained executables via GitHub Actions + <code>bun build --compile</code>. No runtime, no Node.js, no Bun needed on the target machine.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Platform</th><th>Binary</th></tr></thead>
+          <tbody>
+            <tr><td>Linux x64</td><td><code>busybase-linux-x64</code></td></tr>
+            <tr><td>macOS ARM64 (Apple Silicon)</td><td><code>busybase-macos-arm64</code></td></tr>
+            <tr><td>Windows x64</td><td><code>busybase-windows-x64.exe</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>Download from <a href="https://github.com/AnEntrypoint/busybase/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
+
+<pre><code class="language-bash"># Quick deploy on a fresh Linux server
+wget https://github.com/AnEntrypoint/busybase/releases/latest/download/busybase-linux-x64
+chmod +x busybase-linux-x64
+BUSYBASE_PORT=8080 ./busybase-linux-x64 serve</code></pre>
+    </div>
+
+    <!-- \u2500\u2500 Examples \u2500\u2500 -->
+    <div class="doc-section" id="examples">
+      <h2>Examples</h2>
+
+      <h3>Row-level security with hooks</h3>
+<pre><code class="language-typescript">// hooks.ts
+let currentUser: any = null;
+
+export const onRequest = async (req) => {
+  // Parse user from token for use in other hooks
+  const token = req.headers.get("Authorization")?.split(" ")[1];
+  if (token) currentUser = await getUserFromToken(token);
+  else currentUser = null;
+};
+
+export const canAccess = ({ user, table, method }) => {
+  if (!user && method !== "GET")
+    return { error: "Authentication required" };
+};
+
+export const beforeSelect = (params, table) => {
+  // Users can only see their own rows
+  const ownedTables = ["todos", "notes", "files"];
+  if (ownedTables.includes(table) && currentUser) {
+    return { ...params, "eq.user_id": currentUser.id };
+  }
+};
+
+export const beforeInsert = (table, rows) => {
+  // Auto-set user_id on insert
+  const ownedTables = ["todos", "notes", "files"];
+  if (ownedTables.includes(table) && currentUser) {
+    rows.forEach(r => r.user_id = currentUser.id);
+  }
+};</code></pre>
+
+      <h3>Semantic search API</h3>
+<pre><code class="language-typescript">import BB from "busybase";
+import OpenAI from "openai";
+
+const db = BB("http://localhost:54321", "local");
+const openai = new OpenAI();
+
+// Index documents
+async function indexDoc(text: string, metadata: object) {
+  const { data } = await openai.embeddings.create({
+    model: "text-embedding-3-small", input: text
+  });
+  await db.from("docs").insert({
+    text,
+    ...metadata,
+    vector: data[0].embedding,
+  });
+}
+
+// Search
+async function search(query: string, limit = 5) {
+  const { data: embed } = await openai.embeddings.create({
+    model: "text-embedding-3-small", input: query
+  });
+  const { data } = await db.from("docs")
+    .select("text,title,url")
+    .vec(embed[0].embedding, limit);
+  return data;
+}
+
+// Usage
+await indexDoc("Bun is a fast JavaScript runtime", { title: "About Bun", url: "/bun" });
+const results = await search("fast JS runtimes");
+// results[0].title === "About Bun"</code></pre>
+
+      <h3>Supabase migration</h3>
+<pre><code class="language-typescript">// Before (Supabase)
+import { createClient } from "@supabase/supabase-js";
+const db = createClient("https://xxx.supabase.co", "your-anon-key");
+
+// After (BusyBase) \u2014 one line change
+import { createClient } from "busybase";
+const db = createClient("http://localhost:54321", "local");
+
+// Everything else stays the same:
+const { data, error } = await db.from("todos").select("*").eq("done", false);
+await db.auth.signInWithPassword({ email, password });</code></pre>
+
+      <h3>Express-style middleware with onRequest</h3>
+<pre><code class="language-typescript">// hooks.ts
+const rateLimit = new Map&lt;string, number[]&gt;();
+
+export const onRequest = async (req) => {
+  const ip = req.headers.get("x-forwarded-for") || "unknown";
+  const now = Date.now();
+  const window = 60_000; // 1 minute
+  const limit = 100;     // requests per minute
+
+  const times = (rateLimit.get(ip) || []).filter(t => now - t &lt; window);
+  times.push(now);
+  rateLimit.set(ip, times);
+
+  if (times.length > limit) {
+    return new Response(
+      JSON.stringify({ data: null, error: { message: "Rate limit exceeded" } }),
+      { status: 429, headers: { "Content-Type": "application/json" } }
+    );
+  }
+};</code></pre>
+    </div>
+
+  </main>
+</div>
+
+<!-- Back to top -->
+<button class="back-top" id="backTop" onclick="window.scrollTo({top:0,behavior:'smooth'})" aria-label="Back to top">\u2191</button>
+
+<script>
+// \u2500\u2500 Highlight.js init \u2500\u2500
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('pre code').forEach(el => {
+    hljs.highlightElement(el);
+
+    // Add copy button to each pre
+    const pre = el.closest('pre');
+    if (pre) {
+      const btn = document.createElement('button');
+      btn.className = 'copy-btn';
+      btn.textContent = 'copy';
+      btn.onclick = () => {
+        navigator.clipboard.writeText(el.innerText).then(() => {
+          btn.textContent = 'copied!';
+          btn.classList.add('copied');
+          setTimeout(() => { btn.textContent = 'copy'; btn.classList.remove('copied'); }, 2000);
+        });
+      };
+      pre.appendChild(btn);
+    }
+  });
+});
+
+// \u2500\u2500 Theme toggle \u2500\u2500
+const themeBtn = document.querySelector('.theme-btn');
+function toggleTheme() {
+  const html = document.documentElement;
+  const isLight = html.getAttribute('data-theme') === 'light';
+  html.setAttribute('data-theme', isLight ? '' : 'light');
+  themeBtn.textContent = isLight ? '\u2600' : '\uD83C\uDF19';
+  localStorage.setItem('bb-theme', isLight ? 'dark' : 'light');
+}
+// Restore saved theme
+const saved = localStorage.getItem('bb-theme');
+if (saved === 'light') { document.documentElement.setAttribute('data-theme', 'light'); themeBtn.textContent = '\uD83C\uDF19'; }
+
+// \u2500\u2500 Mobile sidebar \u2500\u2500
+function toggleSidebar() {
+  const sidebar = document.getElementById('sidebar');
+  const overlay = document.getElementById('overlay');
+  sidebar.classList.toggle('open');
+  overlay.classList.toggle('open');
+}
+
+// \u2500\u2500 Active section highlight \u2500\u2500
+const sections = document.querySelectorAll('.doc-section');
+const navLinks = document.querySelectorAll('.sidebar-items a');
+
+const observer = new IntersectionObserver((entries) => {
+  entries.forEach(entry => {
+    if (entry.isIntersecting) {
+      navLinks.forEach(l => l.classList.remove('active'));
+      const link = document.querySelector(\`.sidebar-items a[href="#\${entry.target.id}"]\`);
+      if (link) link.classList.add('active');
+    }
+  });
+}, { rootMargin: '-56px 0px -60% 0px', threshold: 0 });
+
+sections.forEach(s => observer.observe(s));
+
+// \u2500\u2500 Reading progress \u2500\u2500
+const progress = document.getElementById('reading-progress');
+window.addEventListener('scroll', () => {
+  const total = document.body.scrollHeight - window.innerHeight;
+  progress.style.width = (window.scrollY / total * 100) + '%';
+
+  // Back to top
+  document.getElementById('backTop').classList.toggle('visible', window.scrollY > 400);
+});
+
+// \u2500\u2500 Close sidebar on mobile link click \u2500\u2500
+navLinks.forEach(link => {
+  link.addEventListener('click', () => {
+    document.getElementById('sidebar').classList.remove('open');
+    document.getElementById('overlay').classList.remove('open');
+  });
+});
+</script>
+</body>
+</html>
+`;
+
+// docs/index.html
+var docs_default2 = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BusyBase \u2014 Zero-Config Supabase Alternative</title>
+<meta name="description" content="Minimal self-hosted backend built on Bun + libSQL (SQLite). Drop-in Supabase JS v2 API, keypair auth, vector search. No Docker.">
+<style>
+:root{--bg:#0a0a0f;--bg2:#11111a;--border:#2a2a40;--acc:#7c6af7;--acc2:#a78bfa;--green:#34d399;--text:#e2e8f0;--muted:#8892a4;--mono:'JetBrains Mono',monospace}
+*{box-sizing:border-box;margin:0;padding:0}html{scroll-behavior:smooth}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
+nav{position:fixed;top:0;left:0;right:0;z-index:99;background:rgba(10,10,15,.9);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);padding:0 2rem;height:56px;display:flex;align-items:center;justify-content:space-between}
+.logo{font-family:var(--mono);font-size:1rem;font-weight:700;color:var(--acc2);text-decoration:none}
+.nav-links{display:flex;gap:1.5rem;list-style:none}.nav-links a{color:var(--muted);text-decoration:none;font-size:.875rem;transition:color .2s}.nav-links a:hover{color:var(--text)}
+.cta-btn{background:var(--acc);color:#fff!important;padding:.35rem 1rem;border-radius:6px;font-weight:600!important}
+.hero{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:6rem 2rem 4rem;background:radial-gradient(ellipse 80% 50% at 50% -10%,rgba(124,106,247,.15),transparent)}
+h1{font-size:clamp(2.2rem,5vw,4rem);font-weight:800;letter-spacing:-.03em;line-height:1.1;margin-bottom:1.2rem;background:linear-gradient(135deg,#fff 30%,var(--acc2) 65%,#38bdf8 90%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.sub{color:var(--muted);font-size:clamp(.95rem,1.8vw,1.2rem);max-width:580px;margin-bottom:2rem}.sub strong{color:var(--text)}
+.cmd{font-family:var(--mono);background:var(--bg2);border:1px solid var(--border);color:var(--acc2);padding:.7rem 1.5rem;border-radius:8px;font-size:.95rem;margin-bottom:2rem;display:inline-block}
+.btns{display:flex;gap:.75rem;flex-wrap:wrap;justify-content:center}
+.btn{display:inline-flex;align-items:center;gap:.4rem;padding:.7rem 1.5rem;border-radius:7px;font-size:.9rem;font-weight:600;text-decoration:none;transition:all .2s;border:1px solid var(--border)}
+.btn-p{background:var(--acc);color:#fff;border-color:var(--acc);box-shadow:0 0 24px rgba(124,106,247,.3)}.btn-p:hover{box-shadow:0 0 40px rgba(124,106,247,.5)}
+.btn-s{background:var(--bg2);color:var(--text)}.btn-s:hover{border-color:var(--acc);color:var(--acc2)}
+hr{border:none;border-top:1px solid var(--border)}
+section{padding:5rem 2rem;max-width:1100px;margin:0 auto}
+.label{font-family:var(--mono);font-size:.72rem;font-weight:700;color:var(--acc);text-transform:uppercase;letter-spacing:.1em;margin-bottom:.6rem}
+h2{font-size:clamp(1.6rem,3vw,2.4rem);font-weight:800;margin-bottom:.75rem}
+.desc{color:var(--muted);max-width:520px;margin-bottom:2.5rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.25rem}
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:1.5rem;transition:all .25s}
+.card:hover{border-color:rgba(124,106,247,.4);transform:translateY(-2px);box-shadow:0 8px 32px rgba(0,0,0,.4)}
+.card-icon{font-size:1.8rem;margin-bottom:.75rem}.card-title{font-weight:700;margin-bottom:.4rem}.card-desc{font-size:.875rem;color:var(--muted)}
+.tag{display:inline-block;margin-top:.6rem;font-family:var(--mono);font-size:.68rem;color:var(--acc);background:rgba(124,106,247,.1);border:1px solid rgba(124,106,247,.2);padding:.15rem .5rem;border-radius:4px}
+.tbl-wrap{overflow-x:auto;border-radius:10px;border:1px solid var(--border)}
+table{width:100%;border-collapse:collapse;font-size:.875rem}
+th{background:var(--bg2);padding:.875rem 1.1rem;text-align:left;font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border-bottom:1px solid var(--border)}
+th:first-child{color:var(--text)}
+td{padding:.8rem 1.1rem;border-bottom:1px solid rgba(42,42,64,.5)}
+td:not(:first-child){text-align:center}tr:hover td{background:rgba(124,106,247,.025)}
+.ok{color:var(--green)}.no{color:#f38ba8}.half{color:#f9e2af}
+pre{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:1.5rem;font-family:var(--mono);font-size:.82rem;line-height:1.7;color:#cdd6f4;overflow-x:auto}
+.cta{text-align:center;padding:5rem 2rem;border-top:1px solid var(--border);border-bottom:1px solid var(--border);background:linear-gradient(180deg,transparent,rgba(124,106,247,.04),transparent)}
+footer{padding:2.5rem 2rem;max-width:1100px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
+.fl{font-family:var(--mono);color:var(--muted);font-size:.9rem}
+.footer-links{display:flex;gap:1.25rem;list-style:none;flex-wrap:wrap}
+.footer-links a{color:var(--muted);text-decoration:none;font-size:.85rem}.footer-links a:hover{color:var(--text)}
+@media(max-width:680px){.nav-links{display:none}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" class="logo">BusyBase</a>
+  <ul class="nav-links">
+    <li><a href="#features">Features</a></li><li><a href="#quickstart">Quick Start</a></li>
+    <li><a href="#auth">Auth</a></li><li><a href="#vectors">Vectors</a></li><li><a href="#realtime">Realtime</a></li>
+    <li><a href="#compare">Compare</a></li><li><a href="docs.html">Docs</a></li>
+    <li><a href="https://github.com/AnEntrypoint/busybase" target="_blank" class="cta-btn">GitHub</a></li>
+  </ul>
+</nav>
+<div class="hero">
+  <h1>BusyBase<br>Zero-Config Backend</h1>
+  <p class="sub">A <strong>minimal, self-hosted backend</strong> built on Bun + libSQL. Drop-in Supabase JS v2 API, Ed25519 keypair auth, vector search \u2014 no Docker, no Postgres.</p>
+  <div class="cmd">npx busybase serve</div>
+  <div class="btns">
+    <a href="#quickstart" class="btn btn-p">Get Started</a>
+    <a href="docs.html" class="btn btn-s">Documentation</a>
+    <a href="https://github.com/AnEntrypoint/busybase" class="btn btn-s" target="_blank">GitHub</a>
+  </div>
+</div>
+<hr><section id="features">
+  <div class="label">Why BusyBase</div>
+  <h2>Everything you need. Nothing you don't.</h2>
+  <p class="desc">Supabase ergonomics without Postgres, Docker, and microservices.</p>
+  <div class="grid">
+    <div class="card"><div class="card-icon">&#9889;</div><div class="card-title">Bun-native</div><div class="card-desc">Sub-millisecond startup, native TypeScript, no transpile step.</div><span class="tag">bun serve</span></div>
+    <div class="card"><div class="card-icon">&#128268;</div><div class="card-title">Drop-in Supabase SDK</div><div class="card-desc">Same .from().select().eq() API. One-line URL change to migrate.</div><span class="tag">Supabase JS v2</span></div>
+    <div class="card"><div class="card-icon">&#128273;</div><div class="card-title">Keypair Auth</div><div class="card-desc">Anonymous-first Ed25519 WebCrypto auth. No passwords needed.</div><span class="tag">WebCrypto</span></div>
+    <div class="card"><div class="card-icon">&#129504;</div><div class="card-title">Vector Search</div><div class="card-desc">Store embeddings, query by cosine similarity. Works with any model.</div><span class="tag">native cosine (libSQL)</span></div>
+    <div class="card"><div class="card-icon">&#128295;</div><div class="card-title">Studio UI</div><div class="card-desc">Built-in browser UI at /studio \u2014 browse tables, manage users, watch realtime events.</div><span class="tag">/studio</span></div>
+    <div class="card"><div class="card-icon">&#128193;</div><div class="card-title">File-Based Storage</div><div class="card-desc">Single SQLite file. Back up with cp -r. No migrations.</div><span class="tag">libSQL &middot; SQLite</span></div>
+    <div class="card"><div class="card-icon">&#9889;</div><div class="card-title">Realtime Events</div><div class="card-desc">WebSocket subscriptions for INSERT, UPDATE, DELETE. Supabase-compatible channel API.</div><span class="tag">WebSocket</span></div>
+    <div class="card"><div class="card-icon">&#128230;</div><div class="card-title">Embedded Mode</div><div class="card-desc">Run in-process with no HTTP server. Same API for CLI tools, desktop apps, serverless.</div><span class="tag">busybase/embedded</span></div>
+  </div>
+</section>
+<hr><section id="quickstart">
+  <div class="label">Quick Start</div>
+  <h2>From zero to running in under 60 seconds.</h2>
+  <p class="desc">No config files. No database setup. No Docker.</p>
+  <pre># 1. Start the server
+npx busybase serve
+
+# 2. Install the SDK
+bun add busybase
+
+# 3. Connect and query
+import BB from 'busybase';
+const db = BB('http://localhost:54321', 'local');
+
+const { data } = await db.from('todos').insert({ title: 'Buy milk', done: false });
+const { data: todos } = await db.from('todos').select('*').eq('done', false);
+await db.from('todos').update({ done: true }).eq('title', 'Buy milk');
+
+# 4. Open Studio UI
+open http://localhost:54321/studio</pre>
+</section>
+<hr><section id="auth">
+  <div class="label">Authentication</div>
+  <h2>Two auth modes. Zero friction.</h2>
+  <p class="desc">Start with anonymous keypair auth, upgrade to email/password when ready.</p>
+  <div class="grid" style="grid-template-columns:1fr 1fr">
+    <div>
+      <pre style="margin-bottom:1rem">// Keypair auth (anonymous-first)
+const db = BB('http://localhost:54321', 'local');
+
+// Auto-generates Ed25519 keypair
+await db.auth.signIn();
+
+// Same key = same user, every time
+// Export keys for backup
+const keys = db.auth.keypair.export();
+
+// Restore on another device
+await db.auth.keypair.restore(
+  keys.privkey, keys.pubkey
+);</pre>
+    </div>
+    <div>
+      <pre>// Email/password auth
+await db.auth.signUp({
+  email: 'user@example.com',
+  password: 'secure123',
+  options: { data: { name: 'Alice' } }
+});
+
+await db.auth.signInWithPassword({
+  email: 'user@example.com',
+  password: 'secure123'
+});
+
+const { data } = await db.auth.getUser();
+await db.auth.signOut();</pre>
+    </div>
+  </div>
+</section>
+<hr><section id="vectors">
+  <div class="label">Vector Search</div>
+  <h2>Semantic search built in.</h2>
+  <p class="desc">Store embeddings alongside your data. Query by similarity with a single method call.</p>
+  <pre>// Insert with vector embeddings
+await db.from('articles').insert([
+  { title: 'Bun runtime',  vector: [0.9, 0.1, 0.0, 0.0] },
+  { title: 'Node.js',      vector: [0.7, 0.3, 0.0, 0.0] },
+  { title: 'PostgreSQL',   vector: [0.0, 0.0, 0.8, 0.2] },
+]);
+
+// Find nearest neighbors \u2014 returns results with _distance
+const { data } = await db.from('articles').select('*').vec([0.9, 0.1, 0, 0], 2);
+// data[0].title === 'Bun runtime', data[0]._distance === 0
+
+// Combine with filters
+const { data: filtered } = await db.from('articles')
+  .select('*').eq('category', 'js').vec(embedding, 5);</pre>
+</section>
+<hr><section id="realtime">
+  <div class="label">Realtime</div>
+  <h2>Live updates over WebSocket.</h2>
+  <p class="desc">Subscribe to INSERT, UPDATE, and DELETE events. Supabase-compatible channel API.</p>
+  <pre>// Subscribe to changes on a table
+const channel = db.channel('my-channel')
+  .on('postgres_changes',
+    { event: '*', schema: 'public', table: 'todos' },
+    (payload) => {
+      console.log(payload.eventType); // INSERT | UPDATE | DELETE
+      console.log(payload.new);       // new row data
+      console.log(payload.old);       // previous row data
+    })
+  .subscribe((status) => console.log(status)); // "SUBSCRIBED"
+
+// Cleanup
+channel.unsubscribe();
+db.removeAllChannels();</pre>
+</section>
+<hr><section id="embedded">
+  <div class="label">Embedded Mode</div>
+  <h2>No server needed.</h2>
+  <p class="desc">Run BusyBase in-process for CLI tools, desktop apps, or serverless functions.</p>
+  <pre>import { createEmbedded } from 'busybase/embedded';
+
+const db = await createEmbedded({ dir: './my-data' });
+
+// Same API \u2014 no HTTP, no ports, no network
+await db.from('todos').insert({ title: 'Local task' });
+const { data } = await db.from('todos').select('*');
+await db.auth.signUp({ email: 'a@b.com', password: 'pass' });</pre>
+</section>
+<hr><section id="compare">
+  <div class="label">Comparison</div>
+  <h2>How does BusyBase stack up?</h2>
+  <p class="desc">Same API, far less operational complexity.</p>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>Feature</th><th>BusyBase</th><th>Supabase (self-hosted)</th><th>PocketBase</th></tr></thead>
+    <tbody>
+      <tr><td>Supabase JS v2 API</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td></tr>
+      <tr><td>Single binary deploy</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>No Docker required</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Vector search</td><td><span class="ok">&#10003;</span></td><td><span class="half">~ (pgvector)</span></td><td><span class="no">&#10007;</span></td></tr>
+      <tr><td>Ed25519 keypair auth</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="no">&#10007;</span></td></tr>
+      <tr><td>File-based storage</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Built-in Studio UI</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Zero config startup</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Realtime (WebSocket)</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Embedded (in-process) mode</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="no">&#10007;</span></td></tr>
+      <tr><td>Hooks / middleware</td><td><span class="ok">&#10003;</span></td><td><span class="half">~ (RLS)</span></td><td><span class="ok">&#10003;</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+<div class="cta">
+  <div class="label" style="text-align:center">Open Source &middot; ISC License</div>
+  <h2 style="margin-bottom:.75rem">Ready to build?</h2>
+  <p style="color:var(--muted);margin-bottom:2rem">Free, open source, self-hostable forever. Your data stays yours.</p>
+  <div class="btns"><a href="#quickstart" class="btn btn-p">Get Started</a><a href="docs.html" class="btn btn-s">Read the Docs</a><a href="https://github.com/AnEntrypoint/busybase" class="btn btn-s" target="_blank">GitHub</a></div>
+</div>
+<footer>
+  <div class="fl">BusyBase</div>
+  <ul class="footer-links">
+    <li><a href="docs.html">Docs</a></li><li><a href="docs.html#api">REST API</a></li>
+    <li><a href="docs.html#sdk">SDK</a></li><li><a href="https://github.com/AnEntrypoint/busybase" target="_blank">GitHub</a></li>
+  </ul>
+</footer>
+</body>
+</html>
+`;
 
 // src/server.ts
 var PORT = parseInt(process.env.BUSYBASE_PORT || "") || 54321;
@@ -1038,6 +4710,16 @@ var mime = {
   ".woff2": "font/woff2"
 };
 var ext = (p) => p.slice(p.lastIndexOf(".")) || "";
+var assetText = (v) => v;
+var studioFiles = {
+  "index.html": assetText(studio_default),
+  "auth.js": assetText(auth_default),
+  "realtime.js": assetText(realtime_default),
+  "settings.js": assetText(settings_default),
+  "sql.js": assetText(sql_default),
+  "tables.js": assetText(tables_default),
+  "util.js": assetText(util_default)
+};
 var studioAuthorized = (req, searchParams) => {
   if (!STUDIO_TOKEN)
     return true;
@@ -1072,9 +4754,18 @@ var server = Bun.serve({
         if (r)
           return r;
       }
-      const P = Object.fromEntries(searchParams);
       const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-      const B = hasBody ? await req.json().catch(() => ({})) : {};
+      let B = {};
+      if (hasBody) {
+        const text = await req.text().catch(() => "");
+        if (text) {
+          try {
+            B = JSON.parse(text);
+          } catch {
+            return err("Invalid JSON body");
+          }
+        }
+      }
       if (pathname.startsWith("/auth/v1/")) {
         const action = pathname.split("/")[3];
         const ip = server.requestIP(req)?.address || "unknown";
@@ -1082,11 +4773,34 @@ var server = Bun.serve({
         return result ?? err("Not found", 404);
       }
       if (pathname.startsWith("/rest/v1/")) {
-        const table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+        let table;
+        try {
+          table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+        } catch {
+          return err("Invalid table name");
+        }
         if (!table)
           return err("Table required");
         const ip = server.requestIP(req)?.address || "unknown";
-        return handleRestDefault(table, req, P, B, ip);
+        const restParams = {};
+        for (const [k, v] of searchParams) {
+          if (k in restParams)
+            return err(`Duplicate query parameter: ${k}`);
+          restParams[k] = v;
+        }
+        const range = req.headers.get("Range")?.match(/^(\d+)-(\d+)$/);
+        if (range && restParams.offset === undefined && restParams.limit === undefined) {
+          const from = parseInt(range[1], 10), to = parseInt(range[2], 10);
+          if (to >= from) {
+            restParams.offset = String(from);
+            restParams.limit = String(to - from + 1);
+          }
+        }
+        if (req.method === "HEAD") {
+          const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
+          return new Response(null, { status: res.status, headers: res.headers });
+        }
+        return await handleRestDefault(table, req, restParams, B, ip);
       }
       if (pathname === "/studio" || pathname === "/studio/" || pathname.startsWith("/studio/")) {
         if (!studioAuthorized(req, searchParams))
@@ -1117,33 +4831,26 @@ var server = Bun.serve({
         });
       }
       if (pathname === "/studio/") {
-        const file = Bun.file(new URL("../studio/index.html", import.meta.url));
-        if (await file.exists())
-          return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
-        return err("Studio not found", 404);
+        return new Response(studioFiles["index.html"], { headers: { "Content-Type": "text/html", ...cors } });
       }
       if (pathname.startsWith("/studio/")) {
         const name = pathname.slice(8);
-        if (name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..")) {
-          const file = Bun.file(new URL(`../studio/${name}`, import.meta.url));
-          if (await file.exists())
-            return new Response(file, {
-              headers: { "Content-Type": mime[ext(name)] || "application/octet-stream", ...cors }
-            });
+        const asset = studioFiles[name];
+        if (asset && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..")) {
+          return new Response(asset, {
+            headers: { "Content-Type": mime[ext(name)] || "application/octet-stream", ...cors }
+          });
         }
         return err("Not found", 404);
       }
       const staticRoutes = {
-        "/": "./gui.html",
-        "/gui": "./gui.html",
-        "/docs": "../docs/docs.html",
-        "/site": "../docs/index.html"
+        "/": assetText(gui_default),
+        "/gui": assetText(gui_default),
+        "/docs": assetText(docs_default),
+        "/site": assetText(docs_default2)
       };
       if (pathname in staticRoutes) {
-        const file = Bun.file(new URL(staticRoutes[pathname], import.meta.url));
-        if (await file.exists())
-          return new Response(file, { headers: { "Content-Type": "text/html", ...cors } });
-        return err("Not found", 404);
+        return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
       }
       return err("Not found", 404);
     } catch (e) {

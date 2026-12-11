@@ -157,8 +157,8 @@ await db.from("todos").delete().eq("done", true);
 | `.gte(col, val)` | `col >= val` |
 | `.lt(col, val)` | `col < val` |
 | `.lte(col, val)` | `col <= val` |
-| `.like(col, val)` | `col LIKE '%val%'` |
-| `.ilike(col, val)` | case-insensitive LIKE |
+| `.like(col, val)` | `col LIKE val` (val may use `%` wildcards) |
+| `.ilike(col, val)` | case-insensitive `col LIKE val` |
 | `.is(col, null)` | `col IS NULL` |
 | `.in(col, [a,b,c])` | `col IN (a, b, c)` |
 | `.not(col, "eq", val)` | `NOT col = val` |
@@ -275,7 +275,7 @@ Point `BUSYBASE_HOOKS` to a TypeScript file:
 BUSYBASE_HOOKS=./hooks.ts bunx busybase serve
 ```
 
-All 18 hooks are optional. Return `{ error: "message" }` from any hook to abort the operation.
+All 18 hooks are optional. A fire hook that returns `{ error: "message" }` (or `false`) aborts the operation; pipe hooks ignore returned errors and keep the original value.
 
 ```ts
 // hooks.ts
@@ -310,13 +310,13 @@ export const sendEmail = async ({ to, subject, html }) => {
 | `onRequest(req)` | Middleware | Every HTTP request (return Response to short-circuit) |
 | `canAccess({ user, table, method })` | Access | Row-level access control |
 | `beforeInsert(table, rows)` | Data | Before rows inserted |
-| `afterInsert(table, rows)` | Data | After rows inserted (pipe) |
+| `afterInsert(rows, table)` | Data | Transforms rows before they are written (pipe) |
 | `beforeUpdate(table, rows, changes)` | Data | Before rows updated |
-| `afterUpdate(table, rows)` | Data | After rows updated (pipe) |
+| `afterUpdate(rows, table)` | Data | Transforms rows before they are written (pipe) |
 | `beforeDelete(table, rows)` | Data | Before rows deleted |
 | `afterDelete(table, rows)` | Data | After rows deleted |
-| `beforeSelect(table, params)` | Data | Before query executes (pipe) |
-| `afterSelect(table, rows)` | Data | After query executes (pipe) |
+| `beforeSelect(params, table)` | Data | Before query executes (pipe) |
+| `afterSelect(rows, table)` | Data | After query executes (pipe) |
 | `sendEmail({ to, subject, html })` | Email | Override all email sending |
 | `onIssueSession(user)` | Session | Customize session payload |
 
@@ -398,8 +398,8 @@ Download from [Releases](https://github.com/AnEntrypoint/busybase/releases).
 
 - **Runtime:** [Bun](https://bun.sh) — native TypeScript, sub-ms startup, single binary compilation
 - **Storage:** [libSQL](https://github.com/tursodatabase/libsql) (SQLite) — single `db.sqlite` file, no server process, `cp -r` to backup
-- **Auth:** Ed25519 via WebCrypto (zero deps) + bcrypt via `Bun.password`
-- **Sessions:** UUID tokens, 7-day expiry, stored in the `_sessions` table
+- **Auth:** Ed25519 via WebCrypto (zero deps) + password hashing via `Bun.password` (argon2id)
+- **Sessions:** SHA-256 hashes of the tokens are stored in the `_sessions` table, 7-day expiry
 - **Vector search:** libSQL native `vector_distance_cos` scoring over a JSON-encoded `vector` column — rows without a valid vector of matching length are excluded from results, not padded with a sentinel
 - **CLI = SDK = Server** — the CLI uses the real SDK, making `busybase test` a true e2e test runner
 

@@ -137,10 +137,13 @@ const BB = (url: string, key: string) => {
       if (res.error) return res;
       const data = res.data ?? res;
       if (_single) {
-        if (!Array.isArray(data) || !data.length) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
+        if (!Array.isArray(data) || data.length !== 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
         return { data: data[0], error: null };
       }
-      if (_maybeSingle) return { data: Array.isArray(data) ? (data[0] ?? null) : data, error: null };
+      if (_maybeSingle) {
+        if (Array.isArray(data) && data.length > 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
+        return { data: Array.isArray(data) ? (data[0] ?? null) : data, error: null };
+      }
       return { data, error: null, ...(res.count !== undefined ? { count: res.count } : {}) };
     };
 
@@ -155,7 +158,7 @@ const BB = (url: string, key: string) => {
       like:        (col: string, val: any) => (q.filters.push(`like.${col}=${enc(val)}`), b),
       ilike:       (col: string, val: any) => (q.filters.push(`ilike.${col}=${enc(val)}`), b),
       is:          (col: string, val: any) => (q.filters.push(`is.${col}=${enc(val)}`), b),
-      in:          (col: string, vals: any[]) => (q.filters.push(`in.${col}=${vals.map(enc).join(",")}`), b),
+      in:          (col: string, vals: any[]) => (q.filters.push(`in.${col}=${vals.map(v => { const s = String(v); return /[",()]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(",")}`), b),
       not:         (col: string, op: string, val: any) => (q.filters.push(`not.${col}.${op}=${enc(val)}`), b),
       or:          (clause: string) => (q.filters.push(`or=${enc(clause)}`), b),
       filter:      (col: string, op: string, val: any) => (q.filters.push(`${op}.${col}=${enc(val)}`), b),

@@ -3,6 +3,16 @@ import { wsHandlers } from './realtime.ts';
 import { cors, err, tableNames, getAllRows, clean, db, getUserFromRequestIn, timingSafeEqual } from './db.ts';
 import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
+import studioIndex from '../studio/index.html' with { type: 'text' };
+import studioAuth from '../studio/auth.js' with { type: 'text' };
+import studioRealtime from '../studio/realtime.js' with { type: 'text' };
+import studioSettings from '../studio/settings.js' with { type: 'text' };
+import studioSql from '../studio/sql.js' with { type: 'text' };
+import studioTables from '../studio/tables.js' with { type: 'text' };
+import studioUtil from '../studio/util.js' with { type: 'text' };
+import guiPage from './gui.html' with { type: 'text' };
+import docsPage from '../docs/docs.html' with { type: 'text' };
+import sitePage from '../docs/index.html' with { type: 'text' };
 
 const PORT = parseInt(process.env.BUSYBASE_PORT || '') || 54321;
 const HOST = process.env.BUSYBASE_HOST || '127.0.0.1';
@@ -33,6 +43,18 @@ const mime: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 const ext = (p: string) => p.slice(p.lastIndexOf('.')) || '';
+
+const assetText = (v: unknown): string => v as string;
+
+const studioFiles: Record<string, string> = {
+  'index.html': assetText(studioIndex),
+  'auth.js': assetText(studioAuth),
+  'realtime.js': assetText(studioRealtime),
+  'settings.js': assetText(studioSettings),
+  'sql.js': assetText(studioSql),
+  'tables.js': assetText(studioTables),
+  'util.js': assetText(studioUtil),
+};
 
 const studioAuthorized = (req: Request, searchParams: URLSearchParams): boolean => {
   if (!STUDIO_TOKEN) return true;
@@ -71,13 +93,18 @@ const server = Bun.serve({
       if (r) return r;
     }
 
-    const P = Object.fromEntries(searchParams);
     const hasBody =
       req.method === 'POST' ||
       req.method === 'PUT' ||
       req.method === 'PATCH' ||
       req.method === 'DELETE';
-    const B = hasBody ? await req.json().catch(() => ({})) : {};
+    let B: any = {};
+    if (hasBody) {
+      const text = await req.text().catch(() => "");
+      if (text) {
+        try { B = JSON.parse(text); } catch { return err("Invalid JSON body"); }
+      }
+    }
 
     if (pathname.startsWith('/auth/v1/')) {
       const action = pathname.split('/')[3];
@@ -87,10 +114,25 @@ const server = Bun.serve({
     }
 
     if (pathname.startsWith('/rest/v1/')) {
-      const table = pathname.slice(9).split('/').map(decodeURIComponent).filter(Boolean)[0];
+      let table: string | undefined;
+      try { table = pathname.slice(9).split('/').map(decodeURIComponent).filter(Boolean)[0]; } catch { return err("Invalid table name"); }
       if (!table) return err('Table required');
       const ip = server.requestIP(req)?.address || 'unknown';
-      return handleRestDefault(table, req, P, B, ip);
+      const restParams: Record<string, string> = {};
+      for (const [k, v] of searchParams) {
+        if (k in restParams) return err(`Duplicate query parameter: ${k}`);
+        restParams[k] = v;
+      }
+      const range = req.headers.get('Range')?.match(/^(\d+)-(\d+)$/);
+      if (range && restParams.offset === undefined && restParams.limit === undefined) {
+        const from = parseInt(range[1], 10), to = parseInt(range[2], 10);
+        if (to >= from) { restParams.offset = String(from); restParams.limit = String(to - from + 1); }
+      }
+      if (req.method === 'HEAD') {
+        const res = await handleRestDefault(table, new Request(req.url, { method: 'GET', headers: req.headers }), restParams, {}, ip);
+        return new Response(null, { status: res.status, headers: res.headers });
+      }
+      return await handleRestDefault(table, req, restParams, B, ip);
     }
 
     if (pathname === '/studio' || pathname === '/studio/' || pathname.startsWith('/studio/')) {
@@ -127,35 +169,28 @@ const server = Bun.serve({
     }
 
     if (pathname === '/studio/') {
-      const file = Bun.file(new URL('../studio/index.html', import.meta.url));
-      if (await file.exists())
-        return new Response(file, { headers: { 'Content-Type': 'text/html', ...cors } });
-      return err('Studio not found', 404);
+      return new Response(studioFiles['index.html'], { headers: { 'Content-Type': 'text/html', ...cors } });
     }
 
     if (pathname.startsWith('/studio/')) {
       const name = pathname.slice(8);
-      if (name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes('..')) {
-        const file = Bun.file(new URL(`../studio/${name}`, import.meta.url));
-        if (await file.exists())
-          return new Response(file, {
-            headers: { 'Content-Type': mime[ext(name)] || 'application/octet-stream', ...cors },
-          });
+      const asset = studioFiles[name];
+      if (asset && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes('..')) {
+        return new Response(asset, {
+          headers: { 'Content-Type': mime[ext(name)] || 'application/octet-stream', ...cors },
+        });
       }
       return err('Not found', 404);
     }
 
     const staticRoutes: Record<string, string> = {
-      '/': './gui.html',
-      '/gui': './gui.html',
-      '/docs': '../docs/docs.html',
-      '/site': '../docs/index.html',
+      '/': assetText(guiPage),
+      '/gui': assetText(guiPage),
+      '/docs': assetText(docsPage),
+      '/site': assetText(sitePage),
     };
     if (pathname in staticRoutes) {
-      const file = Bun.file(new URL(staticRoutes[pathname], import.meta.url));
-      if (await file.exists())
-        return new Response(file, { headers: { 'Content-Type': 'text/html', ...cors } });
-      return err('Not found', 404);
+      return new Response(staticRoutes[pathname], { headers: { 'Content-Type': 'text/html', ...cors } });
     }
 
     return err('Not found', 404);

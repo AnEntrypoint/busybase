@@ -16,6 +16,7 @@ const suites = [
   { name: "Deep Coverage", file: "tests/deep-coverage.ts", env: {} },
   { name: "Edge Coverage", file: "tests/edge-coverage.ts", env: {} },
   { name: "Remaining Coverage", file: "tests/remaining-coverage.ts", env: {} },
+  { name: "Vector Search", file: "tests/vector.ts", env: {} },
   { name: "Backend Registry", file: "tests/backend-registry.ts", env: {} },
   { name: "Refresh Token", file: "tests/refresh-token.ts", env: {} },
   { name: "Reserved Words", file: "tests/reserved-words.ts", env: {} },

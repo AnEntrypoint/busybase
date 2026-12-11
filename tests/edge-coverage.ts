@@ -120,8 +120,8 @@ async function testMalformedJSON() {
   {
     const r = await rawFetch(`${REST}/malformed_tbl`, "POST", "not json");
     assert(
-      r.status === 400 && r.body?.error?.message === "Empty body",
-      "1a. POST with 'not json' body -> Empty body error",
+      r.status === 400 && r.body?.error?.message === "Invalid JSON body",
+      "1a. POST with 'not json' body -> Invalid JSON body error",
       `status=${r.status} msg=${r.body?.error?.message}`,
     );
   }

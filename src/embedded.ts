@@ -92,10 +92,13 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       if (json.error) return json;
       const data = json.data;
       if (_single) {
-        if (!Array.isArray(data) || !data.length) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
+        if (!Array.isArray(data) || data.length !== 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
         return { data: data[0], error: null };
       }
-      if (_maybe) return { data: Array.isArray(data) ? (data[0] ?? null) : data, error: null };
+      if (_maybe) {
+        if (Array.isArray(data) && data.length > 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
+        return { data: Array.isArray(data) ? (data[0] ?? null) : data, error: null };
+      }
       return { data, error: null, ...(json.count !== undefined ? { count: json.count } : {}) };
     };
 
@@ -110,7 +113,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       like: (c: string, v: any) => (q.filters.push(`like.${c}=${v}`), b),
       ilike: (c: string, v: any) => (q.filters.push(`ilike.${c}=${v}`), b),
       is: (c: string, v: any) => (q.filters.push(`is.${c}=${v}`), b),
-      in: (c: string, vs: any[]) => (q.filters.push(`in.${c}=${vs.join(",")}`), b),
+      in: (c: string, vs: any[]) => (q.filters.push(`in.${c}=${vs.map(v => { const s = String(v); return /[",()]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(",")}`), b),
       not: (c: string, op: string, v: any) => (q.filters.push(`not.${c}.${op}=${v}`), b),
       or: (cl: string) => (q.filters.push(`or=${cl}`), b),
       filter: (c: string, op: string, v: any) => (q.filters.push(`${op}.${c}=${v}`), b),

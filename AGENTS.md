@@ -18,6 +18,9 @@ Facts that code structure alone does not show. CLAUDE.md is the technical refere
 - The HTTP SDK persists the session (`_bb_session`) and sends it as `?token=` when opening a realtime channel.
 - Built-in SMTP never sends credentials over plaintext: implicit TLS on port 465, STARTTLS on 587, otherwise it refuses. Header values have CR/LF stripped and DATA bodies are dot-stuffed.
 
+- Internal auth tables are reserved: `validId` rejects `_users`, `_sessions`, `_nonces`, `_reset_tokens` (case-insensitively) and any `sqlite_` name, so no REST, embedded or realtime request can reach them. Password-reset tokens are stored hashed, like session tokens; the plaintext only leaves through the email or `onPasswordReset` hook.
+- Standalone binaries serve Studio, GUI and docs through `with { type: "text" }` imports in `server.ts`; a new Studio file must be added to the `studioFiles` map or the binary will 404 it.
+
 ## Studio
 
 - A panel's `render(container)` may return a cleanup function; `studio/index.html` calls it before switching panels. The realtime panel depends on this to disconnect its WebSocket.

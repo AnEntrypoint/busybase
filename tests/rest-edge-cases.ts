@@ -285,6 +285,66 @@ async function runTests() {
     const r = await api("DELETE", "/auto_create_tbl?eq.name=ghost");
     assert(r.status === 200 && Array.isArray(r.body?.data) && r.body.data.length === 0, "20. DELETE matching nothing returns empty array");
   }
+
+  {
+    const first = await api("POST", "/dup_tbl", [{ id: "dup1", v: 1 }]);
+    assert(first.status === 201, "21a. first insert with explicit id succeeds");
+    const dup = await api("POST", "/dup_tbl", [{ id: "dup1", v: 2 }]);
+    assert(dup.status === 409, "21b. duplicate id insert returns 409");
+    assert(String(dup.body?.error?.message || "").includes("unique constraint"), "21c. duplicate id error names the constraint");
+  }
+
+  {
+    await api("POST", "/pct_tbl", [{ name: "100%", n: 1 }, { name: "abc", n: 2 }]);
+    const r = await api("GET", "/pct_tbl?or=name.eq.100%25");
+    assert(r.status === 200 && r.body?.data?.length === 1 && r.body.data[0].name === "100%", "22. or filter handles a percent-encoded value");
+  }
+
+  {
+    await api("POST", "/flag_tbl", [{ id: "f1", flag: true }, { id: "f2", flag: false }]);
+    const t = await api("GET", "/flag_tbl?is.flag=true");
+    assert(t.body?.data?.length === 1 && t.body.data[0].id === "f1", "23. is.flag=true matches stored boolean true");
+    const f = await api("GET", "/flag_tbl?is.flag=false");
+    assert(f.body?.data?.length === 1 && f.body.data[0].id === "f2", "24. is.flag=false matches stored boolean false");
+    const unk = await api("GET", "/flag_tbl?eq.nope=1");
+    assert(unk.status === 400, "25. filter on an unknown column returns 400");
+  }
+
+  {
+    const head = await fetch(`${REST}/auto_create_tbl`, { method: "HEAD" });
+    assert(head.status === 200 && (await head.text()) === "", "26. HEAD returns 200 with an empty body");
+  }
+
+  {
+    await api("POST", "/range_tbl", [{ id: "r0" }, { id: "r1" }, { id: "r2" }, { id: "r3" }]);
+    const ranged = await fetch(`${REST}/range_tbl`, { headers: { Range: "1-2" } });
+    const rj = await ranged.json();
+    assert(rj.data?.length === 2 && rj.data[0].id === "r1" && rj.data[1].id === "r2", "27. Range header paginates like offset/limit");
+  }
+
+  {
+    const dup = await api("GET", "/auto_create_tbl?limit=1&limit=2");
+    assert(dup.status === 400 && /[Dd]uplicate/.test(dup.body?.error?.message), "28. duplicate query parameter returns 400");
+  }
+
+  {
+    const created = await api("POST", "/del_rep", [{ id: "d1" }]);
+    assert(created.status === 201, "29a. delete-representation setup insert");
+    const deleted = await api("DELETE", "/del_rep?eq.id=d1", undefined, { Prefer: "return=representation" });
+    assert(deleted.body?.data?.length === 1 && deleted.body.data[0].id === "d1", "29b. DELETE return=representation returns the deleted rows");
+  }
+
+  {
+    await api("POST", "/compat_tbl", [{ id: "c1", name: "a,b" }, { id: "c2", name: "plain" }]);
+    const inParens = await api("GET", "/compat_tbl?in.id=(c1,c2)");
+    assert(inParens.body?.data?.length === 2, "30. in.(a,b) PostgREST shape works");
+    const orParens = await api("GET", "/compat_tbl?or=(name.eq.plain,name.eq.nope)");
+    assert(orParens.body?.data?.length === 1 && orParens.body.data[0].id === "c2", "31. or=(...) PostgREST shape works");
+    const quotedIn = await api("GET", "/compat_tbl?in.name=%22a%2Cb%22");
+    assert(quotedIn.body?.data?.length === 1 && quotedIn.body.data[0].id === "c1", "32. quoted in value containing a comma matches exactly");
+    const apiKey = await api("GET", "/compat_tbl?apikey=anything");
+    assert(apiKey.status === 200 && apiKey.body?.data?.length === 2, "33. apikey query parameter is accepted and ignored");
+  }
 }
 
  

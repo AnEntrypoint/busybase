@@ -1,6 +1,6 @@
 import type { Client } from "@libsql/client";
 import { fireHook, sendEmail, hooks } from "./hooks.ts";
-import { db as defaultDb, selectRowsIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, makeUser, makeSession, issueSessionIn, deleteSessionByTokenIn, ok, err, getUserFromRequestIn, initAuthTablesFor, sweepExpiredIn, makeRateLimiter, findSessionByRefreshIn } from "./db.ts";
+import { db as defaultDb, selectRowsIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, makeUser, makeSession, issueSessionIn, deleteSessionByTokenIn, ok, err, getUserFromRequestIn, initAuthTablesFor, sweepExpiredIn, makeRateLimiter, findSessionByRefreshIn, hashToken } from "./db.ts";
 
 const authAttemptsLimiter = makeRateLimiter(60_000, 30);
 const authFailureLimiter = makeRateLimiter(60_000, 10);
@@ -51,6 +51,8 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     return err("Too many requests, please try again later", 429);
   }
 
+  if (action === "user" && (req.method === "PUT" || req.method === "PATCH") && B && Object.keys(B).length) action = "update";
+
   if (action === "keypair" && req.method === "GET") {
     const nonce = crypto.randomUUID();
     await dbInsertIn(client, "_nonces", { nonce, exp: Date.now() + 60_000 });
@@ -63,7 +65,8 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const nonceRows = await selectRowsIn(client, "_nonces", "nonce = ?", [nonce]);
     const exp = nonceRows[0]?.exp;
     if (!exp || exp < Date.now()) return err("Invalid or expired nonce", 401);
-    await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    const nonceUsed = await client.execute({ sql: "DELETE FROM _nonces WHERE nonce=?", args: [nonce] });
+    if (Number(nonceUsed.rowsAffected) !== 1) return err("Invalid or expired nonce", 401);
     let valid = false;
     try {
       const key = await importPubKey(pubkey);
@@ -84,8 +87,9 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
       u = { ...u, last_sign_in: now, updated: now };
     }
     const user = makeUser(u);
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr) return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
 
@@ -97,7 +101,8 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const u = { id: crypto.randomUUID(), email: emailLower, pw: await Bun.password.hash(B.password), pubkey: "", role: "authenticated", meta: JSON.stringify(B.data || {}), app_meta: "{}", created: now, updated: now, last_sign_in: now };
     const signupHookErr = await fireHook("onSignup", makeUser(u));
     if (signupHookErr) return err(signupHookErr, 400);
-    await dbInsertIn(client, "_users", u);
+    try { await dbInsertIn(client, "_users", u); }
+    catch (e) { if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e))) return err("User already registered", 400, "Check if user already exists"); throw e; }
     return ok({ user: makeUser(u), session: null });
   }
 
@@ -126,8 +131,9 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const now = new Date().toISOString();
     await dbUpdateByIdIn(client, "_users", u.id, { last_sign_in: now, updated: now });
     const user = makeUser({ ...u, last_sign_in: now, updated: now });
+    const signinErr = await fireHook("onSignin", user);
+    if (signinErr) return err(signinErr, 400);
     const session = await issueSessionWithHook(client, u.id, user);
-    await fireHook("onSignin", user);
     return ok({ user, session });
   }
 
@@ -151,7 +157,7 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
       const emailHookErr = await fireHook("onEmailChange", makeUser(u), newEmail);
       if (emailHookErr) return err(emailHookErr, 400);
     }
-    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...(B.data || {}) }), app_meta: JSON.stringify({ ...JSON.parse(u.app_meta || "{}"), ...(B.app_metadata || {}) }), updated: now };
+    const merged = { email: newEmail, pw: B.password ? await Bun.password.hash(B.password) : u.pw, meta: JSON.stringify({ ...JSON.parse(u.meta || "{}"), ...(B.data || {}) }), app_meta: u.app_meta, updated: now };
     await dbUpdateByIdIn(client, "_users", u.id, merged);
     const updatedUser = makeUser({ ...u, ...merged });
     await fireHook("onUserUpdate", updatedUser, B);
@@ -172,7 +178,7 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const users = await selectRowsIn(client, "_users", "email = ?", [email]);
     if (users[0]) {
       const resetToken = crypto.randomUUID();
-      await dbInsertIn(client, "_reset_tokens", { token: resetToken, uid: users[0].id, exp: Date.now() + 60 * 60_000 });
+      await dbInsertIn(client, "_reset_tokens", { token: await hashToken(resetToken), uid: users[0].id, exp: Date.now() + 60 * 60_000 });
       await fireHook("onPasswordReset", email, resetToken);
       if (!hooks.onPasswordReset) {
         const siteUrl = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
@@ -189,11 +195,12 @@ export const handleAuth = async (client: Client, action: string, req: Request, B
     const type = B.type ?? new URL(req.url).searchParams.get("type");
     const password = B.password;
     if (type === "recovery" && token) {
-      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [token]);
+      const tokenHash = await hashToken(String(token));
+      const entries = await selectRowsIn(client, "_reset_tokens", "token = ?", [tokenHash]);
       const entry = entries[0];
       if (!entry || entry.exp < Date.now()) return err("Invalid or expired token", 401);
       if (!password) return err("New password required");
-      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [token] });
+      await client.execute({ sql: "DELETE FROM _reset_tokens WHERE token=?", args: [tokenHash] });
       const users = await selectRowsIn(client, "_users", "id = ?", [entry.uid]);
       const u = users[0];
       if (!u) return err("User not found", 404);

@@ -32,8 +32,9 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
 
   if (req.method === "GET") {
     const paramsHooked = await pipeHook("beforeSelect", P, table);
+    const tableCols = (await tableExistsIn(client, table)) ? await getTableColumnsIn(client, table) : undefined;
     let filterArgs: FilterArgs;
-    try { filterArgs = toFilterArgs(paramsHooked); } catch (e) { return invalidFilter(e); }
+    try { filterArgs = toFilterArgs(paramsHooked, tableCols); } catch (e) { return invalidFilter(e); }
     let rows = filterArgs.sql ? await selectRowsIn(client, table, filterArgs.sql, filterArgs.args) : await getAllRowsIn(client, table);
     rows = await pipeHook("afterSelect", rows, table);
 
@@ -48,10 +49,7 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
       rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
     }
 
-    let knownCols = rows.length ? new Set(rows.flatMap((r: any) => Object.keys(r))) : null;
-    if (!knownCols && (paramsHooked.select && paramsHooked.select !== "*" || paramsHooked.order) && await tableExistsIn(client, table)) {
-      knownCols = await getTableColumnsIn(client, table);
-    }
+    const knownCols = rows.length ? new Set(rows.flatMap((r: any) => Object.keys(r))) : (tableCols ?? null);
     if (paramsHooked.select && paramsHooked.select !== "*") {
       const requested = paramsHooked.select.split(",");
       const invalidSyntax = requested.filter(c => !validId(c) && c !== "_distance");
@@ -61,15 +59,29 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
       rows = rows.map((r: any) => Object.fromEntries(requested.map(c => [c, r[c]])));
     }
     if (paramsHooked.order) {
-      const [col, dir] = paramsHooked.order.split(".");
-      if (!validId(col) && col !== "_distance") return err(`Invalid column name in order: ${col}`);
-      if (knownCols && !knownCols.has(col) && col !== "_distance") return err(`Unknown column in order: ${col}`);
-      const numCmp = (x: any, y: any) => {
+      const keys = paramsHooked.order.split(",").map(k => k.trim()).filter(Boolean);
+      const parsed: Array<[string, boolean]> = [];
+      for (const k of keys) {
+        const [col, dir] = k.split(".");
+        if (!validId(col) && col !== "_distance") return err(`Invalid column name in order: ${col}`);
+        if (knownCols && !knownCols.has(col) && col !== "_distance") return err(`Unknown column in order: ${col}`);
+        parsed.push([col, dir !== "desc"]);
+      }
+      const cmp = (x: any, y: any): number => {
+        if (x === y) return 0;
+        if (x == null) return 1;
+        if (y == null) return -1;
         const nx = Number(x), ny = Number(y);
-        if (x !== "" && x != null && y !== "" && y != null && Number.isFinite(nx) && Number.isFinite(ny)) return nx - ny;
+        if (x !== "" && y !== "" && Number.isFinite(nx) && Number.isFinite(ny)) return nx - ny;
         return x > y ? 1 : x < y ? -1 : 0;
       };
-      rows.sort((a: any, b: any) => dir === "desc" ? numCmp(b[col], a[col]) : numCmp(a[col], b[col]));
+      rows.sort((a: any, b: any) => {
+        for (const [col, asc] of parsed) {
+          const d = cmp(a[col], b[col]);
+          if (d) return asc ? d : -d;
+        }
+        return 0;
+      });
     }
     const rawLimit = pageParam(paramsHooked.limit, "limit");
     if (rawLimit instanceof Response) return rawLimit;
@@ -77,7 +89,7 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (rawOffset instanceof Response) return rawOffset;
     const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
     const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
-    const page = clean(rows).slice(offset, offset + limit);
+    const page = rows.slice(offset, offset + limit);
     const rangeEnd = page.length ? offset + page.length - 1 : 0;
     const extra: Record<string, string> = {};
     if (paramsHooked.count === "exact" || prefer.includes("count=exact")) {
@@ -99,21 +111,26 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (!Array.isArray(rows) || !rows.length || !rows.every(isPlainRow)) return err("Invalid rows after afterInsert hook");
     if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterInsert hook");
     for (const row of rows) await ensureTableIn(client, table, row);
-    const tx: any = await (client as any).transaction("write").catch(() => null);
-    if (tx) {
-      try {
-        for (const row of rows) await dbInsertIn(client, table, row, tx);
-        await tx.commit();
-      } catch (e) {
-        await tx.rollback().catch(() => {});
-        throw e;
+    try {
+      const tx: any = await (client as any).transaction("write").catch(() => null);
+      if (tx) {
+        try {
+          for (const row of rows) await dbInsertIn(client, table, row, tx);
+          await tx.commit();
+        } catch (e) {
+          await tx.rollback().catch(() => {});
+          throw e;
+        }
+      } else {
+        for (const row of rows) await dbInsertIn(client, table, row);
       }
-    } else {
-      for (const row of rows) await dbInsertIn(client, table, row);
+    } catch (e) {
+      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e))) return err("Duplicate key value violates unique constraint", 409);
+      throw e;
     }
-    for (const row of clean(rows)) broadcast(table, "INSERT", row, null);
+    for (const row of rows) broadcast(table, "INSERT", row, null);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
-    return ok(clean(rows), 201);
+    return ok(rows, 201);
   }
 
   if (req.method === "PUT" || req.method === "PATCH") {
@@ -121,10 +138,11 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
     if (!filterArgs.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
+    const knownCols = await getTableColumnsIn(client, table);
+    try { filterArgs = toFilterArgs(P, knownCols); } catch (e) { return invalidFilter(e); }
     if (Array.isArray(B) || !isPlainRow(B)) return err("Array body not supported for PUT/PATCH; update rows individually or by id");
     const data = B;
     if (Object.keys(data).some(k => !validId(k))) return err("Invalid column name");
-    const knownCols = await getTableColumnsIn(client, table);
     const unknownCols = Object.keys(data).filter(k => k !== "id" && !knownCols.has(k));
     if (unknownCols.length) return err(`Unknown column in update: ${unknownCols.join(", ")}`);
     let existing = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
@@ -141,9 +159,9 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     } else {
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
-    for (let i = 0; i < updated.length; i++) broadcast(table, "UPDATE", clean([updated[i]])[0], clean([existing[i]])[0]);
+    for (let i = 0; i < updated.length; i++) broadcast(table, "UPDATE", updated[i], existing[i]);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
-    return ok(clean(updated));
+    return ok(updated);
   }
 
   if (req.method === "DELETE") {
@@ -151,13 +169,15 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
     if (!filterArgs.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
+    try { filterArgs = toFilterArgs(P, await getTableColumnsIn(client, table)); } catch (e) { return invalidFilter(e); }
     const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
     const preErr = await fireHook("beforeDelete", table, toDelete);
     if (preErr) return err(preErr, 400);
     await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
     await fireHook("afterDelete", table, toDelete);
-    for (const row of clean(toDelete)) broadcast(table, "DELETE", null, row);
+    for (const row of toDelete) broadcast(table, "DELETE", null, row);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
+    if (prefer.includes("return=representation")) return ok(toDelete);
     return ok([]);
   }
 
