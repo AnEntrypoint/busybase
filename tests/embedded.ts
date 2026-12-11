@@ -128,6 +128,11 @@ section("Modifiers: order, limit, offset, range, count, single, maybeSingle, sel
   const { data: inD } = await bb.from("items").select().in("name", ["a,b"]);
   assert(inD?.length === 1 && inD[0].name === "a,b", ".in matches a value containing a comma");
 
+  await bb.from("ups").upsert({ email: "u@x.y", name: "one" }, { onConflict: "email" });
+  await bb.from("ups").upsert({ email: "u@x.y", name: "two" }, { onConflict: "email" });
+  const { data: upD } = await bb.from("ups").select().eq("email", "u@x.y");
+  assert(upD?.length === 1 && upD[0].name === "two", "upsert merges on the conflict column");
+
   const { data: selD } = await bb.from("items").select("name,qty").eq("name", "apple");
   assert(selD?.[0]?.name === "apple" && !("id" in selD[0]), ".select(cols) limits columns");
 }

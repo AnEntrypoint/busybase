@@ -23,7 +23,7 @@ Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `
 - `BUSYBASE_PORT` — Server port (default: `54321`)
 - `BUSYBASE_CORS_ORIGIN` — CORS origin header (default: `*`)
 - `BUSYBASE_HOOKS` — Path to hooks file (optional). This file is dynamically `import()`ed with full process privileges at startup — it must be an operator-controlled path (config/deploy-time), never derived from end-user input.
-- `BUSYBASE_STUDIO_TOKEN` — When set, gates all `/studio*` routes behind a token check (`?token=` query param or `Authorization: Bearer` header). Unset by default for zero-config local use; set it before exposing Studio beyond localhost.
+- `BUSYBASE_STUDIO_TOKEN` — When set, gates all `/studio*` routes behind a token check (`?token=` query param or `Authorization: Bearer` header). Unset by default, when only loopback (or a Unix socket) may reach Studio; set it before exposing Studio beyond localhost.
 - `BUSYBASE_URL` — Used in password-reset emails
 - `BUSYBASE_SMTP_HOST/PORT/USER/PASS/FROM` — SMTP config for built-in email transport
 - `BUSYBASE_MAX_BODY_SIZE` — Max request body size in bytes (default: `10485760`, 10MB)
@@ -31,7 +31,7 @@ Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `
 ## Single-Process Assumptions
 
 - Keypair nonces and password-reset tokens are persisted in the `_nonces`/`_reset_tokens` tables, so either leg of those flows can land on any instance sharing the database. The auth rate-limiter buckets (`makeRateLimiter` in `db.ts`) are still per-process `Map`s, so rate limits apply per instance, not globally. Single-instance deployment remains the supported model overall.
-- `GET /rest/v1/:table` with no `.limit()` call defaults to 1000 rows (`rest.ts`), independent of the hard `MAX_ROWS_FETCHED=50000` SQL-level ceiling in `db.ts`. A table with more than 1000 rows and no explicit `.limit()`/`.range()` silently returns a truncated first page — pass `count=exact` (or `Prefer: count=exact`) to see the real total via the response's `count` field / `Content-Range` header.
+- `GET /rest/v1/:table` with no `.limit()` call defaults to 1000 rows (`rest.ts`), independent of the hard `MAX_ROWS_FETCHED=50000` SQL-level ceiling in `db.ts`. `MAX_ROWS_FETCHED` truncates the SQL result before JS ordering, pagination and count, so `order=`+`limit=` or `count=exact` over more than 50k matching rows can be wrong; keep result sets under that ceiling for exact aggregates. A table with more than 1000 rows and no explicit `.limit()`/`.range()` silently returns a truncated first page — pass `count=exact` (or `Prefer: count=exact`) to see the real total via the response's `count` field / `Content-Range` header.
 
 ## SQLite Schema
 

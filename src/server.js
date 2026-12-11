@@ -258,6 +258,27 @@ var dbInsertIn = async (client, name, row, exec = client) => {
   const vals = keys.map((k) => toCell(row[k]));
   await exec.execute({ sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph})`, args: vals });
 };
+var ensureUniqueIndexIn = async (client, table, cols) => {
+  assertIdent(table, "table name");
+  for (const c of cols)
+    assertIdent(c, "column name");
+  const name = `uq_${table}_${cols.join("_")}`;
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS ${qid(name)} ON ${qid(table)} (${cols.map(qid).join(", ")})`).catch(() => {});
+};
+var dbUpsertIn = async (client, name, row, conflictCols, resolution, exec = client) => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(row);
+  for (const k of keys)
+    assertIdent(k, "column name");
+  const ph = keys.map(() => "?").join(", ");
+  const vals = keys.map((k) => toCell(row[k]));
+  const sets = keys.filter((k) => k !== "id" && !conflictCols.includes(k)).map((k) => `${qid(k)}=excluded.${qid(k)}`);
+  const action = resolution === "ignore" || !sets.length ? "DO NOTHING" : `DO UPDATE SET ${sets.join(", ")}`;
+  await exec.execute({
+    sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph}) ON CONFLICT (${conflictCols.map(qid).join(", ")}) ${action}`,
+    args: vals
+  });
+};
 var MAX_ROWS_FETCHED = 50000;
 var getAllRowsIn = async (client, name) => {
   if (!await tableExistsIn(client, name))
@@ -265,7 +286,7 @@ var getAllRowsIn = async (client, name) => {
   const r = await client.execute(`SELECT * FROM ${qid(name)} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row) => ({ ...row }));
 };
-var dbUpdateByIdIn = async (client, name, id, data) => {
+var dbUpdateByIdIn = async (client, name, id, data, exec = client) => {
   assertIdent(name, "table name");
   const keys = Object.keys(data).filter((k) => k !== "id");
   for (const k of keys)
@@ -274,7 +295,7 @@ var dbUpdateByIdIn = async (client, name, id, data) => {
     return;
   const sets = keys.map((k) => `${qid(k)}=?`).join(", ");
   const vals = keys.map((k) => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
+  await exec.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
 };
 var selectRowsIn = async (client, table, whereSql, args) => {
   assertIdent(table, "table name");
@@ -600,6 +621,7 @@ var broadcastChange = (table, eventType, newRow, oldRow) => {
 var wsHandlers = {
   open(ws) {
     ws.data.tables = new Set;
+    ws.data.closed = false;
   },
   message(ws, raw) {
     (async () => {
@@ -619,6 +641,8 @@ var wsHandlers = {
             if (denied)
               return;
           }
+          if (ws.data.closed)
+            return;
           sub(ws, msg.table);
         } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table)
           unsub(ws, msg.table);
@@ -626,6 +650,7 @@ var wsHandlers = {
     })();
   },
   close(ws) {
+    ws.data.closed = true;
     for (const table of [...ws.data?.tables ?? []])
       unsub(ws, table);
   }
@@ -991,12 +1016,24 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("Invalid column name after afterInsert hook");
     for (const row of rows)
       await ensureTableIn(client, table, row);
+    const onConflict = (P.on_conflict || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const resolution = prefer.includes("resolution=ignore-duplicates") ? "ignore" : prefer.includes("resolution=merge-duplicates") ? "merge" : null;
+    if (onConflict.length) {
+      const bad = onConflict.filter((c) => !validIdent(c));
+      if (bad.length)
+        return err(`Invalid on_conflict column: ${bad.join(", ")}`);
+      const missing = [...new Set(rows.flatMap((r) => onConflict.filter((c) => !(c in r))))];
+      if (missing.length)
+        return err(`on_conflict column missing from row: ${missing.join(", ")}`);
+      await ensureUniqueIndexIn(client, table, onConflict);
+    }
+    const writeRow = async (row, exec) => resolution && onConflict.length ? dbUpsertIn(client, table, row, onConflict, resolution, exec) : dbInsertIn(client, table, row, exec);
     try {
       const tx = await client.transaction("write").catch(() => null);
       if (tx) {
         try {
           for (const row of rows)
-            await dbInsertIn(client, table, row, tx);
+            await writeRow(row, tx);
           await tx.commit();
         } catch (e) {
           await tx.rollback().catch(() => {});
@@ -1004,7 +1041,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
         }
       } else {
         for (const row of rows)
-          await dbInsertIn(client, table, row);
+          await writeRow(row);
       }
     } catch (e) {
       if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
@@ -1057,8 +1094,17 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
     for (const r of updated)
       await ensureColsIn(client, table, r);
     if (existing.every((r) => r.id != null)) {
-      for (let i = 0;i < updated.length; i++)
-        await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
+      const tx = await client.transaction("write").catch(() => null);
+      try {
+        for (let i = 0;i < updated.length; i++)
+          await dbUpdateByIdIn(client, table, existing[i].id, updated[i], tx ?? client);
+        if (tx)
+          await tx.commit();
+      } catch (e) {
+        if (tx)
+          await tx.rollback().catch(() => {});
+        throw e;
+      }
     } else {
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
@@ -3507,7 +3553,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is open by default for zero-config local use. Set <code>BUSYBASE_STUDIO_TOKEN</code> to require a token, and restrict access via a reverse proxy or firewall before exposing it.
+        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 
@@ -4720,12 +4766,14 @@ var studioFiles = {
   "tables.js": assetText(tables_default),
   "util.js": assetText(util_default)
 };
-var studioAuthorized = (req, searchParams) => {
-  if (!STUDIO_TOKEN)
-    return true;
-  const bearer = req.headers.get("Authorization")?.split(" ")[1];
-  const qtoken = searchParams.get("token");
-  return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+var isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127."));
+var studioAuthorized = (req, searchParams, ip) => {
+  if (STUDIO_TOKEN) {
+    const bearer = req.headers.get("Authorization")?.split(" ")[1];
+    const qtoken = searchParams.get("token");
+    return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+  }
+  return !!UNIX_SOCKET || isLoopback(ip);
 };
 var server = Bun.serve({
   ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
@@ -4803,7 +4851,7 @@ var server = Bun.serve({
         return await handleRestDefault(table, req, restParams, B, ip);
       }
       if (pathname === "/studio" || pathname === "/studio/" || pathname.startsWith("/studio/")) {
-        if (!studioAuthorized(req, searchParams))
+        if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
           return err("Studio access requires a valid token", 401);
       }
       if (pathname === "/studio/config") {

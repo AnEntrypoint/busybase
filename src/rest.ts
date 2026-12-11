@@ -1,7 +1,7 @@
 import type { Client } from "@libsql/client";
 import { fireHook, pipeHook, hooks } from "./hooks.ts";
 import { broadcastChange } from "./realtime.ts";
-import { validId, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getAllRowsIn, clean, toFilterArgs, type FilterArgs, selectRowsIn, dbUpdateArgsIn, dbDeleteArgsIn, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
+import { validId, validIdent, ensureUniqueIndexIn, dbUpsertIn, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getAllRowsIn, clean, toFilterArgs, type FilterArgs, selectRowsIn, dbUpdateArgsIn, dbDeleteArgsIn, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
 
 const isPlainRow = (r: unknown): r is Record<string, any> => !!r && typeof r === "object" && !Array.isArray(r);
 const invalidFilter = (e: unknown): Response => err(e instanceof Error ? e.message : "Invalid filter", 400);
@@ -111,18 +111,31 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (!Array.isArray(rows) || !rows.length || !rows.every(isPlainRow)) return err("Invalid rows after afterInsert hook");
     if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterInsert hook");
     for (const row of rows) await ensureTableIn(client, table, row);
+    const onConflict = (P.on_conflict || "").split(",").map(s => s.trim()).filter(Boolean);
+    const resolution = prefer.includes("resolution=ignore-duplicates") ? "ignore" as const
+      : prefer.includes("resolution=merge-duplicates") ? "merge" as const : null;
+    if (onConflict.length) {
+      const bad = onConflict.filter(c => !validIdent(c));
+      if (bad.length) return err(`Invalid on_conflict column: ${bad.join(", ")}`);
+      const missing = [...new Set(rows.flatMap(r => onConflict.filter(c => !(c in r))))];
+      if (missing.length) return err(`on_conflict column missing from row: ${missing.join(", ")}`);
+      await ensureUniqueIndexIn(client, table, onConflict);
+    }
+    const writeRow = async (row: any, exec?: Client) => resolution && onConflict.length
+      ? dbUpsertIn(client, table, row, onConflict, resolution, exec)
+      : dbInsertIn(client, table, row, exec);
     try {
       const tx: any = await (client as any).transaction("write").catch(() => null);
       if (tx) {
         try {
-          for (const row of rows) await dbInsertIn(client, table, row, tx);
+          for (const row of rows) await writeRow(row, tx);
           await tx.commit();
         } catch (e) {
           await tx.rollback().catch(() => {});
           throw e;
         }
       } else {
-        for (const row of rows) await dbInsertIn(client, table, row);
+        for (const row of rows) await writeRow(row);
       }
     } catch (e) {
       if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e))) return err("Duplicate key value violates unique constraint", 409);
@@ -155,7 +168,14 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (updated.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterUpdate hook");
     for (const r of updated) await ensureColsIn(client, table, r);
     if (existing.every((r: any) => r.id != null)) {
-      for (let i = 0; i < updated.length; i++) await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
+      const tx: any = await (client as any).transaction("write").catch(() => null);
+      try {
+        for (let i = 0; i < updated.length; i++) await dbUpdateByIdIn(client, table, existing[i].id, updated[i], tx ?? client);
+        if (tx) await tx.commit();
+      } catch (e) {
+        if (tx) await tx.rollback().catch(() => {});
+        throw e;
+      }
     } else {
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }

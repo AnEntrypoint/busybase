@@ -376,6 +376,16 @@ async function testSDKAuthFlow() {
  
  
 
+async function testRateLimit() {
+  console.log("\n[14] Auth rate limiting");
+  let limited = false;
+  for (let i = 0; i < 15; i++) {
+    const r = await post("/auth/v1/token", { email: "nobody@test.local", password: "wrong" });
+    if (r.error?.code === 429) { limited = true; break; }
+  }
+  assert(limited, "repeated failed sign-ins are rate limited (429)");
+}
+
 async function main() {
   console.log("Starting BusyBase auth edge-case tests...");
   await startServer();
@@ -395,6 +405,7 @@ async function main() {
     await testKeypairInvalidKeys();
     await testTokenFormat();
     await testSDKAuthFlow();
+    await testRateLimit();
   } catch (e) {
     console.error("\nFATAL ERROR:", e);
     failed++;

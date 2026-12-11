@@ -249,6 +249,9 @@ async function testAfterUpdate() {
   assert(hookCalled, "afterUpdate was called");
   assert(res.error === null, "update succeeds");
   assert(res.data?.[0]?.updated_flag === "true", "afterUpdate transform applied");
+
+  const persisted = await client.from("records").select().eq("id", "r1");
+  assert(persisted.data?.[0]?.updated_flag === "true", "afterUpdate transform persisted to storage");
 }
 
  

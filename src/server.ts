@@ -56,11 +56,16 @@ const studioFiles: Record<string, string> = {
   'util.js': assetText(studioUtil),
 };
 
-const studioAuthorized = (req: Request, searchParams: URLSearchParams): boolean => {
-  if (!STUDIO_TOKEN) return true;
-  const bearer = req.headers.get('Authorization')?.split(' ')[1];
-  const qtoken = searchParams.get('token');
-  return (!!bearer && timingSafeEqual(bearer, STUDIO_TOKEN)) || (!!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN));
+const isLoopback = (ip: string | null | undefined): boolean =>
+  !!ip && (ip === '::1' || ip === '::ffff:127.0.0.1' || ip.startsWith('127.'));
+
+const studioAuthorized = (req: Request, searchParams: URLSearchParams, ip: string | null | undefined): boolean => {
+  if (STUDIO_TOKEN) {
+    const bearer = req.headers.get('Authorization')?.split(' ')[1];
+    const qtoken = searchParams.get('token');
+    return (!!bearer && timingSafeEqual(bearer, STUDIO_TOKEN)) || (!!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN));
+  }
+  return !!UNIX_SOCKET || isLoopback(ip);
 };
 
 const server = Bun.serve({
@@ -136,7 +141,7 @@ const server = Bun.serve({
     }
 
     if (pathname === '/studio' || pathname === '/studio/' || pathname.startsWith('/studio/')) {
-      if (!studioAuthorized(req, searchParams))
+      if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
         return err('Studio access requires a valid token', 401);
     }
 

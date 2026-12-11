@@ -3,7 +3,7 @@ import { validId, db as defaultDb, getUserFromRequestIn } from "./db.ts";
 import { fireHook, hooks, type HookUser } from "./hooks.ts";
 
 type WSUser = HookUser | null;
-type WSData = { tables: Set<string>; user?: WSUser; token?: string | null };
+type WSData = { tables: Set<string>; user?: WSUser; token?: string | null; closed?: boolean };
 
 const registry = new Map<string, Set<ServerWebSocket<WSData>>>();
 
@@ -32,7 +32,7 @@ export const broadcastChange = (table: string, eventType: "INSERT" | "UPDATE" | 
 };
 
 export const wsHandlers = {
-  open(ws: ServerWebSocket<WSData>) { ws.data.tables = new Set(); },
+  open(ws: ServerWebSocket<WSData>) { ws.data.tables = new Set(); ws.data.closed = false; },
   message(ws: ServerWebSocket<WSData>, raw: string | Buffer) {
     (async () => {
       try {
@@ -48,12 +48,14 @@ export const wsHandlers = {
             const denied = await fireHook("canAccess", { user: ws.data.user ?? null, table: msg.table, method: "GET" });
             if (denied) return;
           }
+          if (ws.data.closed) return;
           sub(ws, msg.table);
         } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table) unsub(ws, msg.table);
       } catch {}
     })();
   },
   close(ws: ServerWebSocket<WSData>) {
+    ws.data.closed = true;
     for (const table of [...(ws.data?.tables ?? [])]) unsub(ws, table);
   },
 };

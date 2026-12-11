@@ -209,6 +209,29 @@ async function run() {
   }
 
    
+  {
+    const TOKEN_PORT = PORT + 1;
+    const TOKEN_BASE = `http://localhost:${TOKEN_PORT}`;
+    const tokenProc = Bun.spawn(["bun", "run", "src/server.ts"], {
+      cwd: new URL("..", import.meta.url).pathname,
+      env: { ...process.env, BUSYBASE_DIR: `${DIR}_token`, BUSYBASE_PORT: String(TOKEN_PORT), BUSYBASE_STUDIO_TOKEN: "s3cret" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    for (let i = 0; i < 40; i++) {
+      try { await fetch(`${TOKEN_BASE}/healthz`); break; } catch { await Bun.sleep(150); }
+    }
+    const noToken = await fetch(`${TOKEN_BASE}/studio/`);
+    assert(noToken.status === 401, "Studio without token → 401", `got ${noToken.status}`);
+    const qToken = await fetch(`${TOKEN_BASE}/studio/?token=s3cret`);
+    assert(qToken.status === 200, "Studio with ?token → 200", `got ${qToken.status}`);
+    const bearer = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer s3cret" } });
+    assert(bearer.status === 200, "Studio API with bearer token → 200", `got ${bearer.status}`);
+    const wrong = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer nope" } });
+    assert(wrong.status === 401, "Studio API with wrong token → 401", `got ${wrong.status}`);
+    tokenProc.kill();
+    await tokenProc.exited;
+  }
+
   serverProc.kill();
   await serverProc.exited;
   console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed`);

@@ -154,6 +154,7 @@ var broadcastChange = (table, eventType, newRow, oldRow) => {
 var wsHandlers = {
   open(ws) {
     ws.data.tables = new Set;
+    ws.data.closed = false;
   },
   message(ws, raw) {
     (async () => {
@@ -173,6 +174,8 @@ var wsHandlers = {
             if (denied)
               return;
           }
+          if (ws.data.closed)
+            return;
           sub(ws, msg.table);
         } else if (msg.type === "unsubscribe" && typeof msg.table === "string" && msg.table)
           unsub(ws, msg.table);
@@ -180,6 +183,7 @@ var wsHandlers = {
     })();
   },
   close(ws) {
+    ws.data.closed = true;
     for (const table of [...ws.data?.tables ?? []])
       unsub(ws, table);
   }

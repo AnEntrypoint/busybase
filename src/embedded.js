@@ -263,6 +263,27 @@ var dbInsertIn = async (client, name, row, exec = client) => {
   const vals = keys.map((k) => toCell(row[k]));
   await exec.execute({ sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph})`, args: vals });
 };
+var ensureUniqueIndexIn = async (client, table, cols) => {
+  assertIdent(table, "table name");
+  for (const c of cols)
+    assertIdent(c, "column name");
+  const name = `uq_${table}_${cols.join("_")}`;
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS ${qid(name)} ON ${qid(table)} (${cols.map(qid).join(", ")})`).catch(() => {});
+};
+var dbUpsertIn = async (client, name, row, conflictCols, resolution, exec = client) => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(row);
+  for (const k of keys)
+    assertIdent(k, "column name");
+  const ph = keys.map(() => "?").join(", ");
+  const vals = keys.map((k) => toCell(row[k]));
+  const sets = keys.filter((k) => k !== "id" && !conflictCols.includes(k)).map((k) => `${qid(k)}=excluded.${qid(k)}`);
+  const action = resolution === "ignore" || !sets.length ? "DO NOTHING" : `DO UPDATE SET ${sets.join(", ")}`;
+  await exec.execute({
+    sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph}) ON CONFLICT (${conflictCols.map(qid).join(", ")}) ${action}`,
+    args: vals
+  });
+};
 var MAX_ROWS_FETCHED = 50000;
 var getAllRowsIn = async (client, name) => {
   if (!await tableExistsIn(client, name))
@@ -270,7 +291,7 @@ var getAllRowsIn = async (client, name) => {
   const r = await client.execute(`SELECT * FROM ${qid(name)} LIMIT ${MAX_ROWS_FETCHED}`);
   return r.rows.map((row) => ({ ...row }));
 };
-var dbUpdateByIdIn = async (client, name, id, data) => {
+var dbUpdateByIdIn = async (client, name, id, data, exec = client) => {
   assertIdent(name, "table name");
   const keys = Object.keys(data).filter((k) => k !== "id");
   for (const k of keys)
@@ -279,7 +300,7 @@ var dbUpdateByIdIn = async (client, name, id, data) => {
     return;
   const sets = keys.map((k) => `${qid(k)}=?`).join(", ");
   const vals = keys.map((k) => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
+  await exec.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
 };
 var selectRowsIn = async (client, table, whereSql, args) => {
   assertIdent(table, "table name");
@@ -948,12 +969,24 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
       return err("Invalid column name after afterInsert hook");
     for (const row of rows)
       await ensureTableIn(client, table, row);
+    const onConflict = (P.on_conflict || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const resolution = prefer.includes("resolution=ignore-duplicates") ? "ignore" : prefer.includes("resolution=merge-duplicates") ? "merge" : null;
+    if (onConflict.length) {
+      const bad = onConflict.filter((c) => !validIdent(c));
+      if (bad.length)
+        return err(`Invalid on_conflict column: ${bad.join(", ")}`);
+      const missing = [...new Set(rows.flatMap((r) => onConflict.filter((c) => !(c in r))))];
+      if (missing.length)
+        return err(`on_conflict column missing from row: ${missing.join(", ")}`);
+      await ensureUniqueIndexIn(client, table, onConflict);
+    }
+    const writeRow = async (row, exec) => resolution && onConflict.length ? dbUpsertIn(client, table, row, onConflict, resolution, exec) : dbInsertIn(client, table, row, exec);
     try {
       const tx = await client.transaction("write").catch(() => null);
       if (tx) {
         try {
           for (const row of rows)
-            await dbInsertIn(client, table, row, tx);
+            await writeRow(row, tx);
           await tx.commit();
         } catch (e) {
           await tx.rollback().catch(() => {});
@@ -961,7 +994,7 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
         }
       } else {
         for (const row of rows)
-          await dbInsertIn(client, table, row);
+          await writeRow(row);
       }
     } catch (e) {
       if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e)))
@@ -1014,8 +1047,17 @@ var handleRest = async (client, table, req, P, B, broadcast = broadcastChange, i
     for (const r of updated)
       await ensureColsIn(client, table, r);
     if (existing.every((r) => r.id != null)) {
-      for (let i = 0;i < updated.length; i++)
-        await dbUpdateByIdIn(client, table, existing[i].id, updated[i]);
+      const tx = await client.transaction("write").catch(() => null);
+      try {
+        for (let i = 0;i < updated.length; i++)
+          await dbUpdateByIdIn(client, table, existing[i].id, updated[i], tx ?? client);
+        if (tx)
+          await tx.commit();
+      } catch (e) {
+        if (tx)
+          await tx.rollback().catch(() => {});
+        throw e;
+      }
     } else {
       await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
     }
@@ -1112,9 +1154,9 @@ var createEmbedded = async (config = {}) => {
   const authListeners = [];
   const emitAuth = (e, s) => authListeners.forEach((cb) => cb(e, s));
   const NO_BODY_METHODS = new Set(["GET", "HEAD"]);
-  const authedRequest = (method, body) => new Request("embedded://local/", {
+  const authedRequest = (method, body, headers = {}) => new Request("embedded://local/", {
     method,
-    headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
+    headers: { ...currentToken ? { Authorization: `Bearer ${currentToken}` } : {}, ...headers },
     body: body !== undefined && !NO_BODY_METHODS.has(method) ? JSON.stringify(body) : undefined
   });
   const unwrap = async (res) => res.json();
@@ -1200,19 +1242,12 @@ var createEmbedded = async (config = {}) => {
       const res = await handleRest(db, table, req, {}, data, broadcast, null);
       return unwrap(res);
     },
-    upsert: async (data) => {
-      const rows = (Array.isArray(data) ? data : [data]).map((r) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
-      const results = await Promise.all(rows.map(async (r) => {
-        const existing = await selectRowsIn(db, table, "id = ?", [String(r.id)]);
-        if (existing.length) {
-          const req = authedRequest("PATCH", r);
-          const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast, null);
-          return unwrap(res);
-        }
-        return from(table).insert(r);
-      }));
-      const firstError = results.find((r) => r?.error)?.error ?? null;
-      return { data: results.flatMap((r) => r?.data ?? []), error: firstError };
+    upsert: async (data, opts = {}) => {
+      const rows = Array.isArray(data) ? data : [data];
+      const prefer = opts.ignoreDuplicates ? "resolution=ignore-duplicates" : "resolution=merge-duplicates";
+      const req = authedRequest("POST", rows, { Prefer: prefer });
+      const res = await handleRest(db, table, req, { on_conflict: opts.onConflict ?? "id" }, rows, broadcast, null);
+      return unwrap(res);
     },
     update: (data) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null)

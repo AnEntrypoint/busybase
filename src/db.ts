@@ -104,6 +104,28 @@ export const dbInsertIn = async (client: Client, name: string, row: Record<strin
   await exec.execute({ sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph})`, args: vals });
 };
 
+
+export const ensureUniqueIndexIn = async (client: Client, table: string, cols: string[]): Promise<void> => {
+  assertIdent(table, "table name");
+  for (const c of cols) assertIdent(c, "column name");
+  const name = `uq_${table}_${cols.join("_")}`;
+  await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS ${qid(name)} ON ${qid(table)} (${cols.map(qid).join(", ")})`).catch(() => {});
+};
+
+export const dbUpsertIn = async (client: Client, name: string, row: Record<string, any>, conflictCols: string[], resolution: "merge" | "ignore", exec: Client = client): Promise<void> => {
+  assertIdent(name, "table name");
+  const keys = Object.keys(row);
+  for (const k of keys) assertIdent(k, "column name");
+  const ph = keys.map(() => "?").join(", ");
+  const vals = keys.map(k => toCell(row[k]));
+  const sets = keys.filter(k => k !== "id" && !conflictCols.includes(k)).map(k => `${qid(k)}=excluded.${qid(k)}`);
+  const action = resolution === "ignore" || !sets.length ? "DO NOTHING" : `DO UPDATE SET ${sets.join(", ")}`;
+  await exec.execute({
+    sql: `INSERT INTO ${qid(name)} (${keys.map(qid).join(", ")}) VALUES (${ph}) ON CONFLICT (${conflictCols.map(qid).join(", ")}) ${action}`,
+    args: vals,
+  });
+};
+
 export const MAX_ROWS_FETCHED = 50_000;
 
 export const getRowsIn = async (client: Client, name: string, where: string): Promise<any[]> => {
@@ -128,14 +150,14 @@ export const dbUpdateIn = async (client: Client, name: string, data: Record<stri
   await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${where}`, args: vals });
 };
 
-export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, data: Record<string, any>): Promise<void> => {
+export const dbUpdateByIdIn = async (client: Client, name: string, id: unknown, data: Record<string, any>, exec: Client = client): Promise<void> => {
   assertIdent(name, "table name");
   const keys = Object.keys(data).filter(k => k !== "id");
   for (const k of keys) assertIdent(k, "column name");
   if (!keys.length) return;
   const sets = keys.map(k => `${qid(k)}=?`).join(", ");
   const vals = keys.map(k => toCell(data[k]));
-  await client.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
+  await exec.execute({ sql: `UPDATE ${qid(name)} SET ${sets} WHERE ${qid("id")}=?`, args: [...vals, String(id)] });
 };
 
 export const selectRowsIn = async (client: Client, table: string, whereSql: string, args: unknown[]): Promise<any[]> => {

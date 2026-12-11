@@ -1382,7 +1382,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is open by default for zero-config local use. Set <code>BUSYBASE_STUDIO_TOKEN</code> to require a token, and restrict access via a reverse proxy or firewall before exposing it.
+        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 

@@ -345,6 +345,22 @@ async function runTests() {
     const apiKey = await api("GET", "/compat_tbl?apikey=anything");
     assert(apiKey.status === 200 && apiKey.body?.data?.length === 2, "33. apikey query parameter is accepted and ignored");
   }
+
+  {
+    const merge = { Prefer: "resolution=merge-duplicates" };
+    const first = await api("POST", "/upsert_tbl?on_conflict=email", [{ email: "u@x.y", name: "one" }], merge);
+    assert(first.status === 201, "34a. upsert insert succeeds");
+    const firstId = first.body?.data?.[0]?.id;
+    const second = await api("POST", "/upsert_tbl?on_conflict=email", [{ email: "u@x.y", name: "two" }], merge);
+    assert(second.status === 201, "34b. upsert merge succeeds");
+    const rows = await api("GET", "/upsert_tbl?eq.email=u@x.y");
+    assert(rows.body?.data?.length === 1 && rows.body.data[0].name === "two", "34c. upsert merged instead of duplicating");
+    assert(rows.body?.data?.[0]?.id === firstId, "34d. upsert keeps the original id");
+    const ignore = await api("POST", "/upsert_tbl?on_conflict=email", [{ email: "u@x.y", name: "three" }], { Prefer: "resolution=ignore-duplicates" });
+    assert(ignore.status === 201, "34e. upsert ignore succeeds");
+    const rows2 = await api("GET", "/upsert_tbl?eq.email=u@x.y");
+    assert(rows2.body?.data?.length === 1 && rows2.body.data[0].name === "two", "34f. ignore-duplicates keeps the original row");
+  }
 }
 
  

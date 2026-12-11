@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `rest`: atomic upsert via `on_conflict` with `Prefer: resolution=merge-duplicates`/`ignore-duplicates`; multi-row updates run in one transaction.
+- `sdk`/`embedded`: `upsert(data, { onConflict, ignoreDuplicates })` (default conflict target `id`) replaces the racy read-then-write loop and no longer duplicates rows on non-id conflict keys.
+- `studio`: when no `BUSYBASE_STUDIO_TOKEN` is set, Studio is reachable from loopback (or a Unix socket) only; remote requests are rejected.
+- `realtime`: a subscribe that resolves after its socket closed is dropped; `sdk` reconnects with exponential backoff instead of a fixed 1s retry.
+- `tests`: cover Studio token gating, auth rate limiting, upsert merge/ignore and `afterUpdate` persistence.
 - `security`: internal auth tables (`_users`, `_sessions`, `_nonces`, `_reset_tokens`) and `sqlite_*` names are reserved case-insensitively, closing REST/embedded/realtime access that allowed injecting a password-reset token (account takeover) or an admin user.
 - `auth`: password-reset tokens are stored as SHA-256 hashes at rest; `app_metadata` is no longer settable through the user-facing update; keypair nonces are single-use; signup is race-safe via a partial unique email index; `PUT /auth/v1/user` updates the user; `onSignin` can reject a sign-in.
 - `rest`/`db`: duplicate-id inserts return 409, invalid JSON returns 400, `is.true`/`is.false` match stored booleans, unknown filter columns return 400 instead of 500, multi-column `order` with Postgres null ordering runs before column projection, `HEAD` and the `Range` header are supported, `DELETE` honours `return=representation`, and `apikey`, `or=(...)`, `in.(...)` and quoted `in` values are accepted.

@@ -197,22 +197,11 @@ var BB = (url, key) => {
   const from = (table) => ({
     select: (cols = "*") => Q(table).select(cols),
     insert: (data) => wrap(req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify(Array.isArray(data) ? data : [data]) })),
-    upsert: (data) => {
+    upsert: (data, opts = {}) => {
       const rows = Array.isArray(data) ? data : [data];
-      const withIds = rows.map((r) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
-      const doRow = async (r) => {
-        const existing = await req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`);
-        if (existing?.error)
-          return existing;
-        if (existing?.data?.length) {
-          return req(`rest/v1/${enc(table)}?eq.id=${encodeURIComponent(r.id)}`, { method: "PATCH", body: JSON.stringify(r) });
-        }
-        return req(`rest/v1/${enc(table)}`, { method: "POST", body: JSON.stringify([r]) });
-      };
-      return wrap(Promise.all(withIds.map(doRow)).then((results) => {
-        const firstError = results.find((r) => r?.error)?.error ?? null;
-        return { data: results.flatMap((r) => r?.data ?? []), error: firstError };
-      }));
+      const conflict = `?on_conflict=${encodeURIComponent(opts.onConflict ?? "id")}`;
+      const prefer = opts.ignoreDuplicates ? "resolution=ignore-duplicates" : "resolution=merge-duplicates";
+      return wrap(req(`rest/v1/${enc(table)}${conflict}`, { method: "POST", body: JSON.stringify(rows), headers: { Prefer: prefer } }));
     },
     update: (data) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null)
@@ -282,6 +271,7 @@ var BB = (url, key) => {
     let ws = null;
     let manualClose = false;
     let reconnectTimer = null;
+    let reconnectAttempt = 0;
     const wsUrl = base.replace(/^http/, "ws") + "/realtime/v1/websocket";
     const ch = {
       on: (type, opts, cb) => {
@@ -294,6 +284,7 @@ var BB = (url, key) => {
           const url = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
           ws = new globalThis.WebSocket(url);
           ws.onopen = () => {
+            reconnectAttempt = 0;
             const tables = [...new Set(handlers.map((h) => h.table))];
             for (const t of tables)
               ws.send(JSON.stringify({ type: "subscribe", table: t }));
@@ -313,7 +304,8 @@ var BB = (url, key) => {
             statusCb?.("CLOSED");
             if (!manualClose) {
               clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(connectWs, 1000);
+              reconnectTimer = setTimeout(connectWs, Math.min(1000 * 2 ** reconnectAttempt, 30000));
+              reconnectAttempt++;
             }
           };
         };

@@ -58,10 +58,10 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   const emitAuth = (e: string, s: any) => authListeners.forEach(cb => cb(e, s));
 
   const NO_BODY_METHODS = new Set(["GET", "HEAD"]);
-  const authedRequest = (method: string, body?: any) =>
+  const authedRequest = (method: string, body?: any, headers: Record<string, string> = {}) =>
     new Request("embedded://local/", {
       method,
-      headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
+      headers: { ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {}), ...headers },
       body: body !== undefined && !NO_BODY_METHODS.has(method) ? JSON.stringify(body) : undefined,
     });
 
@@ -137,19 +137,12 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       const res = await handleRest(db, table, req, {}, data, broadcast, null);
       return unwrap(res);
     },
-    upsert: async (data: any) => {
-      const rows = (Array.isArray(data) ? data : [data]).map((r: any) => ({ ...r, id: r.id ?? crypto.randomUUID() }));
-      const results = await Promise.all(rows.map(async (r: any) => {
-        const existing = await selectRowsIn(db, table, "id = ?", [String(r.id)]);
-        if (existing.length) {
-          const req = authedRequest("PATCH", r);
-          const res = await handleRest(db, table, req, { "eq.id": r.id }, r, broadcast, null);
-          return unwrap(res);
-        }
-        return from(table).insert(r);
-      }));
-      const firstError = results.find((r: any) => r?.error)?.error ?? null;
-      return { data: results.flatMap((r: any) => r?.data ?? []), error: firstError };
+    upsert: async (data: any, opts: { onConflict?: string; ignoreDuplicates?: boolean } = {}) => {
+      const rows = (Array.isArray(data) ? data : [data]);
+      const prefer = opts.ignoreDuplicates ? "resolution=ignore-duplicates" : "resolution=merge-duplicates";
+      const req = authedRequest("POST", rows, { Prefer: prefer });
+      const res = await handleRest(db, table, req, { on_conflict: opts.onConflict ?? "id" }, rows, broadcast, null);
+      return unwrap(res);
     },
     update: (data: any) => Q(table, "PATCH", data),
     delete: () => Q(table, "DELETE", null),
