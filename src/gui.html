@@ -90,6 +90,12 @@ const saveSession = (s) => {
   } catch {}
 };
 
+const cellText = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+const cellValue = (input, original) => {
+  if (typeof original === "string" || original === undefined) return input;
+  if (input === "" && original === null) return null;
+  try { return JSON.parse(input); } catch { return input; }
+};
 const unionKeys = (rows) => [...new Set(rows.flatMap(r => Object.keys(r)))];
 
 const load = async (table, append = false) => {
@@ -221,9 +227,10 @@ const DataTab = () => {
   };
 
   const saveCell = async (row, col, val) => {
-    if (row.id == null) { toast("Row has no id; cannot edit by id", "danger"); S.editCell = null; render(); return; }
-    const r = await api(`/rest/v1/${encodeURIComponent(S.activeTable)}?eq.id=${encodeURIComponent(row.id)}`, { method: "PATCH", body: JSON.stringify({ [col]: val }) });
+    if (S.editCell === null) return;
     S.editCell = null;
+    if (row.id == null) { toast("Row has no id; cannot edit by id", "danger"); render(); return; }
+    const r = await api(`/rest/v1/${encodeURIComponent(S.activeTable)}?eq.id=${encodeURIComponent(row.id)}`, { method: "PATCH", body: JSON.stringify({ [col]: val }) });
     if (r.error) { toast(r.error.message || "Save failed", "danger"); render(); return; }
     toast("Saved"); await load(S.activeTable);
   };
@@ -291,11 +298,11 @@ const DataTab = () => {
                           const editing = S.editCell?.row === row.id && S.editCell?.col === col;
                           return h("td", { key: col, ondblclick: () => { S.editCell = { row: row.id, col }; render(); } },
                             editing
-                              ? h("input", { class: "bb-cell-edit", value: row[col] ?? "", "aria-label": `Edit ${col}`,
-                                  onblur: e => { if (e.target.dataset.cancelled) { S.editCell = null; render(); return; } saveCell(row, col, e.target.value); },
-                                  onkeydown: e => { if (e.key === "Enter") saveCell(row, col, e.target.value); if (e.key === "Escape") { e.target.dataset.cancelled = "1"; e.target.blur(); } },
+                              ? h("input", { class: "bb-cell-edit", value: cellText(row[col]), "aria-label": `Edit ${col}`,
+                                  onblur: e => { if (e.target.dataset.cancelled) { S.editCell = null; render(); return; } saveCell(row, col, cellValue(e.target.value, row[col])); },
+                                  onkeydown: e => { if (e.key === "Enter") saveCell(row, col, cellValue(e.target.value, row[col])); if (e.key === "Escape") { e.target.dataset.cancelled = "1"; e.target.blur(); } },
                                   ref: el => el?.focus() })
-                              : h("span", null, String(row[col] ?? ""))
+                              : h("span", null, cellText(row[col]))
                           );
                         }),
                         h("td", null, row.id == null

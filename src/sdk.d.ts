@@ -1,27 +1,26 @@
-export interface BBSession {
-  access_token: string;
-  refresh_token: string;
-  token_type?: string;
-  expires_in?: number;
-  expires_at?: number;
-  user?: any;
-  [key: string]: any;
+import type { BBClient } from "./types.js";
+
+export type * from "./types.js";
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 
-export interface BBResult<T = any> {
-  data: T;
-  error: any;
-  count?: number;
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface ClientOptions {
+  auth?: { persistSession?: boolean; autoRefreshToken?: boolean; storage?: StorageLike };
+  global?: { headers?: Record<string, string>; fetch?: FetchLike };
 }
 
-export interface BBClient {
-  from(table: string): any;
-  auth: any;
-  channel(name: string): any;
-  removeAllChannels(): void;
-}
+/** @deprecated use Session */
+export type BBSession = import("./types.js").Session;
+/** @deprecated use BBResponse */
+export type BBResult<T = any> = import("./types.js").BBResponse<T>;
 
-declare const BB: (url: string, key: string) => BBClient;
+declare const BB: (url: string, key: string, options?: ClientOptions) => BBClient;
 
 export default BB;
 export { BB as createClient };

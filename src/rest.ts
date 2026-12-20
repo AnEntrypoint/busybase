@@ -1,19 +1,54 @@
 import type { Client } from "@libsql/client";
-import { fireHook, pipeHook, hooks } from "./hooks.ts";
+import { fireHook, pipeHook, hooks, type HookContext } from "./hooks.ts";
 import { broadcastChange } from "./realtime.ts";
-import { validId, validIdent, ensureUniqueIndexIn, dbUpsertIn, openTblIn, ensureTableIn, dbInsertIn, dbUpdateIn, dbUpdateByIdIn, ensureColsIn, dbDeleteIn, getAllRowsIn, clean, toFilterArgs, type FilterArgs, selectRowsIn, dbUpdateArgsIn, dbDeleteArgsIn, getUserFromRequestIn, ok, err, cors, db as defaultDb, vecSearch, makeRateLimiter, getTableColumnsIn, tableExistsIn } from "./db.ts";
+import {
+  validId, validIdent, ensureUniqueIndexIn, openTblIn, ensureTableIn, ensureColsIn, toFilterArgs, type FilterArgs,
+  selectRowsIn, countRowsIn, insertRowsIn, updateRowsByIdIn, updateWhereIn, deleteWhereIn, getUserFromRequestIn,
+  ok, err, cors, getDb, vecSearchIn, makeRateLimiter, getColumnsIn, tableExistsIn, sampleRow,
+  parseOrder, orderSql, isUniqueViolation, type Columns, type Conflict,
+} from "./db.ts";
 
 const isPlainRow = (r: unknown): r is Record<string, any> => !!r && typeof r === "object" && !Array.isArray(r);
 const invalidFilter = (e: unknown): Response => err(e instanceof Error ? e.message : "Invalid filter", 400);
 const pageParam = (v: string | undefined, label: string): number | Response => {
   if (v === undefined) return -1;
-  if (!/^-?\d+$/.test(v) || parseInt(v, 10) < 0) return err(`Invalid ${label}: ${v}`, 400);
+  if (!/^\d+$/.test(v)) return err(`Invalid ${label}: ${v}`, 400);
   return parseInt(v, 10);
 };
+const sameValue = (a: unknown, b: unknown): boolean =>
+  a === b || (a !== null && b !== null && typeof a === "object" && typeof b === "object" && JSON.stringify(a) === JSON.stringify(b));
+
+const DATA_HOOKS = ["canAccess", "beforeSelect", "afterSelect", "beforeInsert", "afterInsert", "beforeUpdate", "afterUpdate", "beforeDelete", "afterDelete"] as const;
 
 export type BroadcastFn = (table: string, eventType: "INSERT" | "UPDATE" | "DELETE", newRow: any, oldRow: any) => void;
 
 export const restRateLimiter = makeRateLimiter(60_000, 300);
+
+export const DEFAULT_LIMIT = 1000;
+
+interface Projection { alias: string; col: string; }
+const parseSelect = (select: string | undefined): Projection[] | Response | null => {
+  if (!select || select.trim() === "*") return null;
+  const items = select.split(",").map(s => s.trim()).filter(Boolean);
+  const out: Projection[] = [];
+  const invalid: string[] = [];
+  for (const item of items) {
+    if (item === "*") return null;
+    const [a, b] = item.includes(":") ? item.split(":", 2).map(s => s.trim()) : [item, item];
+    if (!validIdent(a) || !validIdent(b)) invalid.push(item);
+    else out.push({ alias: a, col: b });
+  }
+  if (invalid.length) return err(`Invalid column name in select: ${invalid.join(", ")}`);
+  return out;
+};
+
+const project = (rows: any[], projection: Projection[] | null): any[] =>
+  projection ? rows.map((r: any) => Object.fromEntries(projection.map(p => [p.alias, r[p.col] ?? null]))) : rows;
+
+const fail = (e: unknown): Response => {
+  if (isUniqueViolation(e)) return err("Duplicate key value violates unique constraint", 409);
+  throw e;
+};
 
 export const handleRest = async (client: Client, table: string, req: Request, P: Record<string, string>, B: any, broadcast: BroadcastFn = broadcastChange, ip: string | null = "unknown"): Promise<Response> => {
   if (!validId(table)) return err("Invalid table name");
@@ -21,83 +56,82 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
   const isMutating = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   if (ip !== null && isMutating && restRateLimiter.limited(ip)) return err("Too many requests, please try again later", 429);
 
+  const needsUser = DATA_HOOKS.some(h => typeof hooks[h] === "function");
+  const user = needsUser ? await getUserFromRequestIn(client, req).catch(() => null) : null;
+  const ctx: HookContext = { user, method: req.method, req };
+
   if (hooks.canAccess) {
-    const reqUser = await getUserFromRequestIn(client, req).catch(() => null);
-    const denied = await fireHook("canAccess", { user: reqUser, table, method: req.method });
+    const denied = await fireHook("canAccess", { user, table, method: req.method, req });
     if (denied) return err(denied, 403);
   }
 
   const prefer = req.headers.get("Prefer") || "";
   const returnMinimal = prefer.includes("return=minimal");
+  const writeProjection = req.method === "GET" ? null : parseSelect(P.select);
+  if (writeProjection instanceof Response) return writeProjection;
 
   if (req.method === "GET") {
-    const paramsHooked = await pipeHook("beforeSelect", P, table);
-    const tableCols = (await tableExistsIn(client, table)) ? await getTableColumnsIn(client, table) : undefined;
-    let filterArgs: FilterArgs;
-    try { filterArgs = toFilterArgs(paramsHooked, tableCols); } catch (e) { return invalidFilter(e); }
-    let rows = filterArgs.sql ? await selectRowsIn(client, table, filterArgs.sql, filterArgs.args) : await getAllRowsIn(client, table);
-    rows = await pipeHook("afterSelect", rows, table);
+    const hooked = await pipeHook("beforeSelect", P, table, ctx);
+    const params: Record<string, string> = isPlainRow(hooked) ? hooked : P;
+    const cols = (await tableExistsIn(client, table)) ? await getColumnsIn(client, table) : null;
+    let filter: FilterArgs;
+    try { filter = toFilterArgs(params, cols ?? undefined); } catch (e) { return invalidFilter(e); }
 
-    let isVecSearch = false;
-    if (paramsHooked.vec) {
-      let embedding: unknown;
-      try { embedding = JSON.parse(paramsHooked.vec); } catch { return err("Invalid vec: must be a JSON array of numbers"); }
-      if (!Array.isArray(embedding) || !embedding.every(n => typeof n === "number")) return err("Invalid vec: must be a JSON array of numbers");
-      isVecSearch = true;
-      const vecLimit = pageParam(paramsHooked.limit, "limit");
-      if (vecLimit instanceof Response) return vecLimit;
-      rows = await vecSearch(client, rows, embedding, vecLimit < 0 ? 10 : vecLimit);
+    const projection = parseSelect(params.select);
+    if (projection instanceof Response) return projection;
+
+    let embedding: number[] | null = null;
+    if (params.vec !== undefined) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(params.vec); } catch { return err("Invalid vec: must be a JSON array of numbers"); }
+      if (!Array.isArray(parsed) || !parsed.length || !parsed.every(n => typeof n === "number" && Number.isFinite(n))) return err("Invalid vec: must be a JSON array of numbers");
+      embedding = parsed;
     }
 
-    const knownCols = rows.length ? new Set(rows.flatMap((r: any) => Object.keys(r))) : (tableCols ?? null);
-    if (paramsHooked.select && paramsHooked.select !== "*") {
-      const requested = paramsHooked.select.split(",");
-      const invalidSyntax = requested.filter(c => !validId(c) && c !== "_distance");
-      if (invalidSyntax.length) return err(`Invalid column name in select: ${invalidSyntax.join(", ")}`);
-      const unknown = knownCols ? requested.filter(c => !knownCols!.has(c) && c !== "_distance") : [];
-      if (unknown.length) return err(`Unknown column in select: ${unknown.join(", ")}`);
-      rows = rows.map((r: any) => Object.fromEntries(requested.map(c => [c, r[c]])));
+    let order: string | undefined;
+    if (params.order) {
+      try {
+        const terms = parseOrder(params.order, c => c === "_distance" ? !!embedding : !cols || cols.has(c));
+        const withDistance: Columns = new Map(cols ?? []);
+        withDistance.set("_distance", "REAL");
+        order = orderSql(terms, withDistance);
+      } catch (e) { return invalidFilter(e); }
     }
-    if (paramsHooked.order) {
-      const keys = paramsHooked.order.split(",").map(k => k.trim()).filter(Boolean);
-      const parsed: Array<[string, boolean]> = [];
-      for (const k of keys) {
-        const [col, dir] = k.split(".");
-        if (!validId(col) && col !== "_distance") return err(`Invalid column name in order: ${col}`);
-        if (knownCols && !knownCols.has(col) && col !== "_distance") return err(`Unknown column in order: ${col}`);
-        parsed.push([col, dir !== "desc"]);
-      }
-      const cmp = (x: any, y: any): number => {
-        if (x === y) return 0;
-        if (x == null) return 1;
-        if (y == null) return -1;
-        const nx = Number(x), ny = Number(y);
-        if (x !== "" && y !== "" && Number.isFinite(nx) && Number.isFinite(ny)) return nx - ny;
-        return x > y ? 1 : x < y ? -1 : 0;
-      };
-      rows.sort((a: any, b: any) => {
-        for (const [col, asc] of parsed) {
-          const d = cmp(a[col], b[col]);
-          if (d) return asc ? d : -d;
-        }
-        return 0;
-      });
-    }
-    const rawLimit = pageParam(paramsHooked.limit, "limit");
+
+    const rawLimit = pageParam(params.limit, "limit");
     if (rawLimit instanceof Response) return rawLimit;
-    const rawOffset = pageParam(paramsHooked.offset, "offset");
+    const rawOffset = pageParam(params.offset, "offset");
     if (rawOffset instanceof Response) return rawOffset;
-    const limit = isVecSearch ? rows.length : rawLimit < 0 ? 1000 : rawLimit;
-    const offset = isVecSearch ? 0 : rawOffset < 0 ? 0 : rawOffset;
-    const page = rows.slice(offset, offset + limit);
-    const rangeEnd = page.length ? offset + page.length - 1 : 0;
-    const extra: Record<string, string> = {};
-    if (paramsHooked.count === "exact" || prefer.includes("count=exact")) {
-      extra["Content-Range"] = page.length ? `${offset}-${rangeEnd}/${rows.length}` : `*`;
-      return Response.json({ data: page, error: null, count: rows.length }, { status: 200, headers: { ...cors, ...extra } });
+
+    let rows: any[] = [];
+    let total: number | undefined;
+    const wantCount = params.count === "exact" || params.count === "planned" || params.count === "estimated" || /count=(exact|planned|estimated)/.test(prefer);
+    const offset = embedding ? 0 : Math.max(rawOffset, 0);
+    if (cols && embedding) {
+      rows = await vecSearchIn(client, table, filter.sql, filter.args, cols, embedding, rawLimit < 0 ? 10 : rawLimit, order);
+      if (wantCount) total = rows.length;
+    } else if (cols) {
+      const limit = rawLimit < 0 ? DEFAULT_LIMIT : rawLimit;
+      rows = await selectRowsIn(client, table, filter.sql, filter.args, cols, { orderSql: order, limit, offset });
+      if (wantCount) total = await countRowsIn(client, table, filter.sql, filter.args);
+    } else if (wantCount) total = 0;
+
+    const piped = await pipeHook("afterSelect", rows, table, ctx);
+    if (Array.isArray(piped)) rows = piped;
+
+    if (projection) {
+      const known = new Set<string>([...(cols?.keys() ?? []), ...(embedding ? ["_distance"] : []), ...rows.flatMap((r: any) => Object.keys(r))]);
+      const unknown = cols || rows.length ? projection.filter(p => !known.has(p.col)).map(p => p.col) : [];
+      if (unknown.length) return err(`Unknown column in select: ${unknown.join(", ")}`);
+      rows = project(rows, projection);
     }
-    extra["Content-Range"] = page.length ? `${offset}-${rangeEnd}/*` : `*`;
-    return ok(page, 200, extra);
+
+    const end = offset + rows.length - 1;
+    const headers: Record<string, string> = {
+      "Content-Range": `${rows.length ? `${offset}-${end}` : "*"}/${total ?? "*"}`,
+    };
+    if (total !== undefined) return Response.json({ data: rows, error: null, count: total }, { status: 200, headers: { ...cors, ...headers } });
+    return ok(rows, 200, headers);
   }
 
   if (req.method === "POST") {
@@ -105,104 +139,101 @@ export const handleRest = async (client: Client, table: string, req: Request, P:
     if (!rows.length || !rows.every(isPlainRow)) return err("Empty body");
     if (rows.some(r => !Object.keys(r).length)) return err("Empty body");
     if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name");
-    const preErr = await fireHook("beforeInsert", table, rows);
+    const preErr = await fireHook("beforeInsert", table, rows, ctx);
     if (preErr) return err(preErr, 400);
-    rows = await pipeHook("afterInsert", rows.map((r: any) => ({ id: r.id ?? crypto.randomUUID(), ...r })), table);
+    const withIds = rows.map((r: any) => Object.assign({ id: null }, r, { id: r.id ?? crypto.randomUUID() }));
+    rows = await pipeHook("afterInsert", withIds, table, ctx);
     if (!Array.isArray(rows) || !rows.length || !rows.every(isPlainRow)) return err("Invalid rows after afterInsert hook");
     if (rows.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterInsert hook");
-    for (const row of rows) await ensureTableIn(client, table, row);
-    const onConflict = (P.on_conflict || "").split(",").map(s => s.trim()).filter(Boolean);
+
     const resolution = prefer.includes("resolution=ignore-duplicates") ? "ignore" as const
       : prefer.includes("resolution=merge-duplicates") ? "merge" as const : null;
+    let onConflict = (P.on_conflict || "").split(",").map(s => s.trim()).filter(Boolean);
+    if (resolution && !onConflict.length) onConflict = ["id"];
     if (onConflict.length) {
       const bad = onConflict.filter(c => !validIdent(c));
       if (bad.length) return err(`Invalid on_conflict column: ${bad.join(", ")}`);
       const missing = [...new Set(rows.flatMap(r => onConflict.filter(c => !(c in r))))];
       if (missing.length) return err(`on_conflict column missing from row: ${missing.join(", ")}`);
-      await ensureUniqueIndexIn(client, table, onConflict);
     }
-    const writeRow = async (row: any, exec?: Client) => resolution && onConflict.length
-      ? dbUpsertIn(client, table, row, onConflict, resolution, exec)
-      : dbInsertIn(client, table, row, exec);
-    try {
-      const tx: any = await (client as any).transaction("write").catch(() => null);
-      if (tx) {
-        try {
-          for (const row of rows) await writeRow(row, tx);
-          await tx.commit();
-        } catch (e) {
-          await tx.rollback().catch(() => {});
-          throw e;
-        }
-      } else {
-        for (const row of rows) await writeRow(row);
-      }
-    } catch (e) {
-      if (/UNIQUE constraint failed/.test(e instanceof Error ? e.message : String(e))) return err("Duplicate key value violates unique constraint", 409);
-      throw e;
-    }
-    for (const row of rows) broadcast(table, "INSERT", row, null);
+
+    const cols = await ensureTableIn(client, table, sampleRow(rows));
+    if (onConflict.length) await ensureUniqueIndexIn(client, table, onConflict);
+    const conflict: Conflict | undefined = resolution && onConflict.length ? { cols: onConflict, resolution } : undefined;
+    let inserted: any[];
+    try { inserted = await insertRowsIn(client, table, rows, cols, conflict); } catch (e) { return fail(e); }
+    for (const row of inserted) broadcast(table, "INSERT", row, null);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
-    return ok(rows, 201);
+    return ok(project(inserted, writeProjection), 201);
   }
 
   if (req.method === "PUT" || req.method === "PATCH") {
-    let filterArgs: FilterArgs;
-    try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
-    if (!filterArgs.sql) return err("No filter provided");
+    let filter: FilterArgs;
+    try { filter = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
+    if (!filter.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
-    const knownCols = await getTableColumnsIn(client, table);
-    try { filterArgs = toFilterArgs(P, knownCols); } catch (e) { return invalidFilter(e); }
+    let cols = await getColumnsIn(client, table);
+    try { filter = toFilterArgs(P, cols); } catch (e) { return invalidFilter(e); }
     if (Array.isArray(B) || !isPlainRow(B)) return err("Array body not supported for PUT/PATCH; update rows individually or by id");
-    const data = B;
+    const data: Record<string, any> = B;
     if (Object.keys(data).some(k => !validId(k))) return err("Invalid column name");
-    const unknownCols = Object.keys(data).filter(k => k !== "id" && !knownCols.has(k));
+    const unknownCols = Object.keys(data).filter(k => k !== "id" && !cols.has(k));
     if (unknownCols.length) return err(`Unknown column in update: ${unknownCols.join(", ")}`);
-    let existing = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
-    if (!existing.length) return ok([]);
-    const preErr = await fireHook("beforeUpdate", table, existing, data);
+    const existing = await selectRowsIn(client, table, filter.sql, filter.args, cols);
+    if (!existing.length) return returnMinimal ? new Response(null, { status: 204, headers: cors }) : ok([]);
+    const preErr = await fireHook("beforeUpdate", table, existing, data, ctx);
     if (preErr) return err(preErr, 400);
     let updated = existing.map((r: any) => ({ ...r, ...data }));
-    updated = await pipeHook("afterUpdate", updated, table);
+    updated = await pipeHook("afterUpdate", updated, table, ctx);
     if (!Array.isArray(updated) || updated.length !== existing.length || !updated.every(isPlainRow)) return err("Invalid rows after afterUpdate hook");
     if (updated.some(r => Object.keys(r).some(k => !validId(k)))) return err("Invalid column name after afterUpdate hook");
-    for (const r of updated) await ensureColsIn(client, table, r);
-    if (existing.every((r: any) => r.id != null)) {
-      const tx: any = await (client as any).transaction("write").catch(() => null);
-      try {
-        for (let i = 0; i < updated.length; i++) await dbUpdateByIdIn(client, table, existing[i].id, updated[i], tx ?? client);
-        if (tx) await tx.commit();
-      } catch (e) {
-        if (tx) await tx.rollback().catch(() => {});
-        throw e;
-      }
-    } else {
-      await dbUpdateArgsIn(client, table, data, filterArgs.sql, filterArgs.args);
+    const added = sampleRow(updated.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => !cols.has(k)))));
+    if (Object.keys(added).length) {
+      await ensureColsIn(client, table, added);
+      cols = await getColumnsIn(client, table);
     }
-    for (let i = 0; i < updated.length; i++) broadcast(table, "UPDATE", updated[i], existing[i]);
+    let result: any[];
+    try {
+      if (existing.every((r: any) => r.id != null)) {
+        const changes = updated.map((u, i) => ({
+          id: existing[i].id,
+          data: Object.fromEntries(Object.entries(u).filter(([k, v]) => k !== "id" && (k in data || !sameValue(v, existing[i][k])))),
+        }));
+        result = await updateRowsByIdIn(client, table, changes, cols);
+      } else {
+        result = await updateWhereIn(client, table, data, filter.sql, filter.args, cols);
+      }
+    } catch (e) { return fail(e); }
+    const before = new Map(existing.map((r: any) => [JSON.stringify(r.id), r]));
+    result.forEach((row, i) => broadcast(table, "UPDATE", row, before.get(JSON.stringify(row.id)) ?? existing[i] ?? null));
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
-    return ok(updated);
+    return ok(project(result, writeProjection));
   }
 
   if (req.method === "DELETE") {
-    let filterArgs: FilterArgs;
-    try { filterArgs = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
-    if (!filterArgs.sql) return err("No filter provided");
+    let filter: FilterArgs;
+    try { filter = toFilterArgs(P); } catch (e) { return invalidFilter(e); }
+    if (!filter.sql) return err("No filter provided");
     if (!(await openTblIn(client, table))) return err("Table not found", 404);
-    try { filterArgs = toFilterArgs(P, await getTableColumnsIn(client, table)); } catch (e) { return invalidFilter(e); }
-    const toDelete = await selectRowsIn(client, table, filterArgs.sql, filterArgs.args);
-    const preErr = await fireHook("beforeDelete", table, toDelete);
-    if (preErr) return err(preErr, 400);
-    await dbDeleteArgsIn(client, table, filterArgs.sql, filterArgs.args);
-    await fireHook("afterDelete", table, toDelete);
-    for (const row of toDelete) broadcast(table, "DELETE", null, row);
+    const cols = await getColumnsIn(client, table);
+    try { filter = toFilterArgs(P, cols); } catch (e) { return invalidFilter(e); }
+    let ids: unknown[] | undefined;
+    if (hooks.beforeDelete) {
+      const toDelete = await selectRowsIn(client, table, filter.sql, filter.args, cols);
+      const preErr = await fireHook("beforeDelete", table, toDelete, ctx);
+      if (preErr) return err(preErr, 400);
+      if (toDelete.every((r: any) => r.id != null)) ids = toDelete.map((r: any) => r.id);
+    }
+    const deleted = await deleteWhereIn(client, table, filter.sql, filter.args, cols, ids);
+    await fireHook("afterDelete", table, deleted, ctx);
+    for (const row of deleted) broadcast(table, "DELETE", null, row);
     if (returnMinimal) return new Response(null, { status: 204, headers: cors });
-    if (prefer.includes("return=representation")) return ok(toDelete);
+    if (prefer.includes("return=representation")) return ok(project(deleted, writeProjection));
     return ok([]);
   }
 
   return err("Method not allowed", 405);
 };
 
-export const handleRestDefault = (table: string, req: Request, P: Record<string, string>, B: any, ip = "unknown") =>
-  handleRest(defaultDb, table, req, P, B, broadcastChange, ip);
+export const handleRestDefault = (table: string, req: Request, P: Record<string, string>, B: any, ip: string | null = "unknown") =>
+  handleRest(getDb(), table, req, P, B, broadcastChange, ip);

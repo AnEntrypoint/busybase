@@ -352,7 +352,7 @@ async function testContentRangeEdgeCases() {
   {
     const r = await api("GET", "/nonexistent_range_tbl?count=exact");
     const cr = r.headers.get("Content-Range");
-    assert(cr === "*", "6a. Empty result Content-Range is '*'", `got '${cr}'`);
+    assert(cr === "*/0", "6a. Empty result Content-Range is '*/0'", `got '${cr}'`);
   }
 
    

@@ -1,8 +1,9 @@
 import { hooks } from './hooks.ts';
 import { wsHandlers } from './realtime.ts';
-import { cors, err, tableNames, getAllRows, clean, db, getUserFromRequestIn, timingSafeEqual } from './db.ts';
+import { cors, err, tableNames, selectRowsIn, clean, getDb, getUserByTokenIn, bearerToken, timingSafeEqual } from './db.ts';
 import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
+import { wantsPostgrest, wantsGotrue, toPostgrest, toGotrue } from './compat.ts';
 import studioIndex from '../studio/index.html' with { type: 'text' };
 import studioAuth from '../studio/auth.js' with { type: 'text' };
 import studioRealtime from '../studio/realtime.js' with { type: 'text' };
@@ -18,6 +19,7 @@ const PORT = parseInt(process.env.BUSYBASE_PORT || '') || 54321;
 const HOST = process.env.BUSYBASE_HOST || '127.0.0.1';
 const UNIX_SOCKET = process.env.BUSYBASE_UNIX_SOCKET || null;
 const STUDIO_TOKEN = process.env.BUSYBASE_STUDIO_TOKEN;
+const TRUST_PROXY = /^(1|true|yes)$/i.test(process.env.BUSYBASE_TRUST_PROXY || '');
 const parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || '');
 const MAX_REQUEST_BODY_SIZE =
   Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
@@ -28,7 +30,8 @@ if (!process.env.BUSYBASE_CORS_ORIGIN && process.env.NODE_ENV === 'production') 
   );
 }
 
-await initAuthTables();
+const db = getDb();
+await initAuthTables(db);
 setInterval(() => sweepExpired(), 5 * 60_000).unref();
 setInterval(() => restRateLimiter.sweep(), 5 * 60_000).unref();
 
@@ -61,11 +64,19 @@ const isLoopback = (ip: string | null | undefined): boolean =>
 
 const studioAuthorized = (req: Request, searchParams: URLSearchParams, ip: string | null | undefined): boolean => {
   if (STUDIO_TOKEN) {
-    const bearer = req.headers.get('Authorization')?.split(' ')[1];
+    const bearer = bearerToken(req);
     const qtoken = searchParams.get('token');
     return (!!bearer && timingSafeEqual(bearer, STUDIO_TOKEN)) || (!!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN));
   }
   return !!UNIX_SOCKET || isLoopback(ip);
+};
+
+const clientIp = (req: Request): string => {
+  if (TRUST_PROXY) {
+    const forwarded = req.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || req.headers.get('X-Real-IP')?.trim();
+    if (forwarded) return forwarded;
+  }
+  return server.requestIP(req)?.address || 'unknown';
 };
 
 const server = Bun.serve({
@@ -80,14 +91,10 @@ const server = Bun.serve({
         const response = await hooks.onRequest(req);
         if (response) return response;
       }
-      const wsToken = req.headers.get('Authorization')?.split(' ')[1] || searchParams.get('token');
-      const wsUser = wsToken
-        ? await getUserFromRequestIn(
-            db,
-            new Request(req.url, { headers: { Authorization: `Bearer ${wsToken}` } }),
-          ).catch(() => null)
-        : null;
-      const upgraded = server.upgrade(req, { data: { tables: new Set(), user: wsUser, token: wsToken || null } });
+      const wsToken = bearerToken(req) || searchParams.get('token') || searchParams.get('access_token');
+      const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
+      const vsn = searchParams.get('vsn');
+      const upgraded = server.upgrade(req, { data: { tables: new Set(), user: wsUser, token: wsToken || null, vsn: vsn === '1.0.0' || vsn === '2.0.0' ? vsn : null, apikey: searchParams.get('apikey') } });
       return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
     }
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -113,31 +120,33 @@ const server = Bun.serve({
 
     if (pathname.startsWith('/auth/v1/')) {
       const action = pathname.split('/')[3];
-      const ip = server.requestIP(req)?.address || 'unknown';
-      const result = await handleAuthDefault(action, req, B, ip);
-      return result ?? err('Not found', 404);
+      const result = await handleAuthDefault(action, req, B, clientIp(req));
+      if (!result) return err('Not found', 404);
+      return wantsGotrue(req) ? toGotrue(action === 'user' && req.method !== 'GET' ? 'update' : action, result) : result;
     }
 
     if (pathname.startsWith('/rest/v1/')) {
       let table: string | undefined;
       try { table = pathname.slice(9).split('/').map(decodeURIComponent).filter(Boolean)[0]; } catch { return err("Invalid table name"); }
       if (!table) return err('Table required');
-      const ip = server.requestIP(req)?.address || 'unknown';
+      const ip = clientIp(req);
       const restParams: Record<string, string> = {};
       for (const [k, v] of searchParams) {
         if (k in restParams) return err(`Duplicate query parameter: ${k}`);
         restParams[k] = v;
       }
-      const range = req.headers.get('Range')?.match(/^(\d+)-(\d+)$/);
+      const range = req.headers.get('Range')?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
       if (range && restParams.offset === undefined && restParams.limit === undefined) {
-        const from = parseInt(range[1], 10), to = parseInt(range[2], 10);
-        if (to >= from) { restParams.offset = String(from); restParams.limit = String(to - from + 1); }
+        const from = parseInt(range[1], 10), to = range[2] === '' ? null : parseInt(range[2], 10);
+        if (to === null) restParams.offset = String(from);
+        else if (to >= from) { restParams.offset = String(from); restParams.limit = String(to - from + 1); }
       }
       if (req.method === 'HEAD') {
         const res = await handleRestDefault(table, new Request(req.url, { method: 'GET', headers: req.headers }), restParams, {}, ip);
         return new Response(null, { status: res.status, headers: res.headers });
       }
-      return await handleRestDefault(table, req, restParams, B, ip);
+      const res = await handleRestDefault(table, req, restParams, B, ip);
+      return wantsPostgrest(req) ? toPostgrest(req, res) : res;
     }
 
     if (pathname === '/studio' || pathname === '/studio/' || pathname.startsWith('/studio/')) {
@@ -160,7 +169,7 @@ const server = Bun.serve({
     }
 
     if (pathname === '/studio/api/users') {
-      const rows = await getAllRows('_users');
+      const rows = await selectRowsIn(db, '_users', '1', [], new Map(), { orderSql: 'created DESC' });
       return Response.json({ data: clean(rows), error: null }, { headers: cors });
     }
 
