@@ -34,3 +34,5 @@ busybase-test
 *_data_*/
 .prd
 src/*.js
+# gm run logs
+runs/
