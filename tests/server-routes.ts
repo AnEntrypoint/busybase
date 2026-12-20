@@ -210,6 +210,62 @@ async function run() {
 
    
   {
+    const post = (path: string, body: unknown) => fetch(`${BASE}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const created = await post("/studio/api/tables", { name: "gui_items", columns: [{ name: "title", type: "TEXT" }, { name: "done", type: "BOOLEAN" }, { name: "qty", type: "INTEGER" }, { name: "price", type: "REAL" }, { name: "meta", type: "JSON" }] });
+    const cj: any = await created.json();
+    assert(created.status === 201, "POST /studio/api/tables → 201", `got ${created.status}`);
+    assert(JSON.stringify(cj.data?.columns?.map((c: any) => c.type)) === JSON.stringify(["TEXT", "TEXT", "BOOLEAN", "INTEGER", "REAL", "JSON"]), "Created table has id plus typed columns", JSON.stringify(cj.data?.columns));
+    assert(cj.data?.count === 0, "Created table starts empty");
+    assert((await post("/studio/api/tables", { name: "gui_items", columns: [] })).status === 409, "Creating an existing table → 409");
+    assert((await post("/studio/api/tables", { name: "_users", columns: [] })).status === 400, "Creating a reserved table → 400");
+    assert((await post("/studio/api/tables", { name: "bad name", columns: [] })).status === 400, "Invalid table name → 400");
+    assert((await post("/studio/api/tables", { name: "gui_bad", columns: [{ name: "x", type: "BLOB" }] })).status === 400, "Unknown column type → 400");
+    assert((await post("/studio/api/tables", { name: "gui_dup", columns: [{ name: "x", type: "TEXT" }, { name: "x", type: "TEXT" }] })).status === 400, "Duplicate column → 400");
+
+    const ins = await post("/rest/v1/gui_items", { title: "a", done: true, qty: 2, price: 1.5, meta: { k: 1 } });
+    const row: any = (await ins.json()).data?.[0];
+    assert(row?.done === true && row?.qty === 2 && row?.meta?.k === 1, "Rows in a studio-created table read back typed", JSON.stringify(row));
+
+    const col = await post("/studio/api/tables/gui_items/columns", { name: "due", type: "TEXT" });
+    assert(col.status === 201, "POST /studio/api/tables/:name/columns → 201", `got ${col.status}`);
+    assert((await post("/studio/api/tables/gui_items/columns", { name: "due", type: "TEXT" })).status === 409, "Adding an existing column → 409");
+    assert((await post("/studio/api/tables/nope_table/columns", { name: "x", type: "TEXT" })).status === 404, "Adding a column to a missing table → 404");
+    const patched = await fetch(`${BASE}/rest/v1/gui_items?id=eq.${row.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ due: "soon" }) });
+    assert(patched.status === 200, "PATCH accepts a column added through the studio API", `got ${patched.status}`);
+
+    const one: any = await (await fetch(`${BASE}/studio/api/tables/gui_items`)).json();
+    assert(one.data?.name === "gui_items" && one.data?.count === 1 && one.data?.columns?.some((c: any) => c.name === "due"), "GET /studio/api/tables/:name returns its schema");
+    assert((await fetch(`${BASE}/studio/api/tables/nope_table`)).status === 404, "GET /studio/api/tables/:missing → 404");
+
+    const schema: any = await (await fetch(`${BASE}/studio/api/schema`)).json();
+    assert(Array.isArray(schema.data) && schema.data.some((t: any) => t.name === "gui_items" && t.count === 1), "GET /studio/api/schema lists tables with counts");
+    assert(!schema.data.some((t: any) => t.name.startsWith("_")), "Schema hides internal tables");
+
+    const dropped = await fetch(`${BASE}/studio/api/tables/gui_items`, { method: "DELETE" });
+    assert(dropped.status === 200, "DELETE /studio/api/tables/:name → 200", `got ${dropped.status}`);
+    assert((await fetch(`${BASE}/studio/api/tables/gui_items`)).status === 404, "Dropped table is gone");
+
+    const email = `gui_${Date.now()}@example.com`;
+    const su: any = await (await post("/auth/v1/signup", { email, password: "secret123" })).json();
+    const uid = su.data?.user?.id;
+    const si: any = await (await post("/auth/v1/token?grant_type=password", { email, password: "secret123" })).json();
+    const token = si.data?.access_token ?? si.data?.session?.access_token;
+    assert(!!uid && !!token, "Signup for user deletion test");
+    const del = await fetch(`${BASE}/studio/api/users/${uid}`, { method: "DELETE" });
+    assert(del.status === 200, "DELETE /studio/api/users/:id → 200", `got ${del.status}`);
+    const after = await fetch(`${BASE}/auth/v1/user`, { headers: { Authorization: `Bearer ${token}` } });
+    assert(after.status === 401, "Deleting a user revokes their sessions", `got ${after.status}`);
+    assert((await fetch(`${BASE}/studio/api/users/${uid}`, { method: "DELETE" })).status === 404, "Deleting a missing user → 404");
+  }
+
+  {
+    const res = await fetch(`${BASE}/gui`);
+    const html = await res.text();
+    assert(res.status === 200 && html.includes("<title>") && html.includes("BusyBase"), "GET /gui serves the admin GUI");
+    assert(!/https?:\/\/(cdn\.jsdelivr|unpkg|esm\.sh)/.test(html), "GUI loads no third-party scripts or styles");
+  }
+
+  {
     const TOKEN_PORT = PORT + 1;
     const TOKEN_BASE = `http://localhost:${TOKEN_PORT}`;
     const tokenProc = Bun.spawn(["bun", "run", "src/server.ts"], {
@@ -227,6 +283,8 @@ async function run() {
     const bearer = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer s3cret" } });
     assert(bearer.status === 200, "Studio API with bearer token → 200", `got ${bearer.status}`);
     const wrong = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer nope" } });
+    assert((await fetch(`${TOKEN_BASE}/studio/api/schema`)).status === 401, "Studio schema API without token → 401");
+    assert((await fetch(`${TOKEN_BASE}/studio/api/tables`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "t", columns: [] }) })).status === 401, "Studio create-table without token → 401");
     assert(wrong.status === 401, "Studio API with wrong token → 401", `got ${wrong.status}`);
     tokenProc.kill();
     await tokenProc.exited;

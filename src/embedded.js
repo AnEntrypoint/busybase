@@ -638,7 +638,9 @@ var parseInList = (s) => {
   for (let i = 0;i < s.length; i++) {
     const ch = s[i];
     if (quoted) {
-      if (ch === '"' && s[i + 1] === '"') {
+      if (ch === "\\" && i + 1 < s.length) {
+        cur += s[++i];
+      } else if (ch === '"' && s[i + 1] === '"') {
         cur += '"';
         i++;
       } else if (ch === '"')
@@ -659,7 +661,12 @@ var parseInList = (s) => {
 var splitTopLevel = (s) => {
   const out = [];
   let depth = 0, quoted = false, cur = "";
-  for (const ch of s) {
+  for (let i = 0;i < s.length; i++) {
+    const ch = s[i];
+    if (quoted && ch === "\\" && i + 1 < s.length) {
+      cur += ch + s[++i];
+      continue;
+    }
     if (ch === '"')
       quoted = !quoted;
     if (!quoted && ch === "(")
@@ -676,6 +683,7 @@ var splitTopLevel = (s) => {
   out.push(cur);
   return out;
 };
+var unquoteValue = (s) => s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? parseInList(s)[0] : s;
 var RESERVED_PARAMS = new Set(["select", "order", "limit", "offset", "vec", "count", "apikey", "on_conflict", "columns"]);
 var FILTER_OPS = new Set(["eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "is", "in"]);
 var toFilterArgs = (p, columns) => {
@@ -736,7 +744,7 @@ var toFilterArgs = (p, columns) => {
     const m = clause.match(/^([^.]+)\.(not\.)?([a-z]+)\.(.*)$/s);
     if (!m || !FILTER_OPS.has(m[3]))
       throw new Error("Invalid or filter");
-    return condition(m[1], m[3], m[4], !!m[2]);
+    return condition(m[1], m[3], m[3] === "in" ? m[4] : unquoteValue(m[4]), !!m[2]);
   };
   for (const [k, val] of Object.entries(p)) {
     if (RESERVED_PARAMS.has(k))

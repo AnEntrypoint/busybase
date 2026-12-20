@@ -324,6 +324,32 @@ section("Trusted proxy: rate limits key on X-Forwarded-For");
   } finally { server.kill(); await server.exited; }
 }
 
+section("Quoted values inside and=/or= filters");
+{
+  const dir = tmp("quoted"); cleanup.push(dir);
+  const bb = await createEmbedded({ dir });
+  await bb.from("notes").insert([
+    { id: "q1", title: "Hello, world", tag: "a" },
+    { id: "q2", title: 'Say "hi"', tag: "b" },
+    { id: "q3", title: "plain", tag: "c" },
+    { id: "q4", title: "a\\b", tag: "d" },
+  ]);
+  const ids = (r: any) => (r.data || []).map((x: any) => x.id).sort().join(",");
+  const or1 = await bb.from("notes").select("*").or('title.eq."Hello, world",tag.eq.c');
+  assert(ids(or1) === "q1,q3", "or= compares a quoted value containing a comma without its quotes", or1);
+  const or2 = await bb.from("notes").select("*").or('title.ilike."*, WOR*"');
+  assert(ids(or2) === "q1", "or= ilike with a quoted wildcard pattern", or2);
+  const or3 = await bb.from("notes").select("*").or('title.eq."Say \\"hi\\""');
+  assert(ids(or3) === "q2", "backslash-escaped quote inside a quoted value", or3);
+  const or4 = await bb.from("notes").select("*").or('title.eq."a\\\\b"');
+  assert(ids(or4) === "q4", "escaped backslash inside a quoted value", or4);
+  const in1 = await bb.from("notes").select("*").or('title.in.("Hello, world","plain")');
+  assert(ids(in1) === "q1,q3", "in.() with quoted members inside or=", in1);
+  const and1 = await bb.from("notes").select("*").or('and(title.eq."Hello, world",tag.eq.a),tag.eq.b');
+  assert(ids(and1) === "q1,q2", "nested and() with a quoted value", and1);
+  await bb.close?.();
+}
+
 for (const d of cleanup) { try { rmSync(d, { recursive: true, force: true }); } catch {} }
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
