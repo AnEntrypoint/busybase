@@ -5,6 +5,13 @@ export interface HookUser {
   user_metadata: Record<string, any>;
   app_metadata: Record<string, any>;
   created_at: string;
+  [key: string]: any;
+}
+
+export interface HookContext {
+  user: HookUser | null;
+  method: string;
+  req: Request;
 }
 
 export interface Hooks {
@@ -15,17 +22,17 @@ export interface Hooks {
   onPasswordReset?: (email: string, token: string) => any;
   onUserUpdate?: (user: HookUser, changes: Record<string, any>) => any;
   onRequest?: (req: Request) => Response | void | Promise<Response | void>;
-  beforeInsert?: (table: string, rows: any[]) => any;
-  afterInsert?: (rows: any[], table: string) => any;
-  beforeUpdate?: (table: string, rows: any[], changes: any) => any;
-  afterUpdate?: (rows: any[], table: string) => any;
-  beforeDelete?: (table: string, rows: any[]) => any;
-  afterDelete?: (table: string, rows: any[]) => any;
-  beforeSelect?: (params: Record<string, string>, table: string) => any;
-  afterSelect?: (rows: any[], table: string) => any;
+  beforeInsert?: (table: string, rows: any[], ctx: HookContext) => any;
+  afterInsert?: (rows: any[], table: string, ctx: HookContext) => any;
+  beforeUpdate?: (table: string, rows: any[], changes: any, ctx: HookContext) => any;
+  afterUpdate?: (rows: any[], table: string, ctx: HookContext) => any;
+  beforeDelete?: (table: string, rows: any[], ctx: HookContext) => any;
+  afterDelete?: (table: string, rows: any[], ctx: HookContext) => any;
+  beforeSelect?: (params: Record<string, string>, table: string, ctx: HookContext) => any;
+  afterSelect?: (rows: any[], table: string, ctx: HookContext) => any;
   sendEmail?: (opts: { to: string; subject: string; html: string; text?: string }) => any;
   onIssueSession?: (user: HookUser) => Record<string, any> | void | Promise<Record<string, any> | void>;
-  canAccess?: (opts: { user: HookUser | null; table: string; method: string }) => any;
+  canAccess?: (opts: { user: HookUser | null; table: string; method: string; req?: Request }) => any;
 }
 
 export declare const hooks: Hooks;

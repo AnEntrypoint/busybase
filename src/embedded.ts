@@ -7,6 +7,9 @@ import { hooks as globalHooks } from "./hooks.ts";
 import { openClient, initAuthTablesFor, selectRowsIn } from "./db.ts";
 import { handleAuth, sweepExpired } from "./auth.ts";
 import { handleRest, type BroadcastFn } from "./rest.ts";
+import { changePayload } from "./realtime.ts";
+import { makeTable, toParams, preferHeader, parseContentRangeTotal, listenerMatches, type QueryState, type RawResult, type Row, type ChangeFilter, type ChangePayload } from "./query.ts";
+import type { AuthChangeEvent } from "./types.d.ts";
 
 export interface EmbeddedConfig { dir?: string; hooks?: Hooks; backend?: string; url?: string; }
 export type BackendFactory = (cfg: { url: string; dir: string }) => Client | Promise<Client>;
@@ -44,7 +47,7 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   bus.setMaxListeners(0);
 
   const broadcast: BroadcastFn = (table, eventType, newRow, oldRow) => {
-    const p = { event: eventType, table, eventType, new: newRow ?? null, old: oldRow ?? null };
+    const p = changePayload(table, eventType, newRow, oldRow);
     bus.emit(`table:${table}`, p);
     bus.emit("*", p);
   };
@@ -54,8 +57,8 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
   const authCall = (action: string, req: Request, B: any) => handleAuth(db, action, req, B, null);
 
   let currentToken: string | null = null, currentSession: any = null;
-  const authListeners: Array<(e: string, s: any) => void> = [];
-  const emitAuth = (e: string, s: any) => authListeners.forEach(cb => cb(e, s));
+  const authListeners: Array<(e: AuthChangeEvent, s: any) => void> = [];
+  const emitAuth = (e: AuthChangeEvent, s: any) => authListeners.forEach(cb => cb(e, s));
 
   const NO_BODY_METHODS = new Set(["GET", "HEAD"]);
   const authedRequest = (method: string, body?: any, headers: Record<string, string> = {}) =>
@@ -67,86 +70,22 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
 
   const unwrap = async (res: Response) => res.json();
 
-  const Q = (table: string, method?: string, body?: any) => {
-    const q = { filters: [] as string[], order: "", limit: -1, offset: -1, select: "*", count: "", vec: "" };
-    let _single = false, _maybe = false;
-
-    const resolve = async () => {
-      const P: Record<string, string> = {};
-      for (const f of q.filters) {
-        if (f.startsWith("or=")) { P.or = f.slice(3); continue; }
-        const eq = f.indexOf("=");
-        if (eq < 0) continue;
-        P[f.slice(0, eq)] = f.slice(eq + 1);
-      }
-      if (q.select) P.select = q.select;
-      if (q.order) P.order = q.order;
-      if (q.limit >= 0) P.limit = String(q.limit);
-      if (q.offset >= 0) P.offset = String(q.offset);
-      if (q.count) P.count = q.count;
-      if (q.vec) P.vec = q.vec;
-
-      const req = authedRequest(method || "GET", method === "PATCH" || method === "PUT" ? body : undefined);
-      const res = await handleRest(db, table, req, P, method === "PATCH" || method === "PUT" ? body : {}, broadcast, null);
-      const json = await unwrap(res);
-      if (json.error) return json;
-      const data = json.data;
-      if (_single) {
-        if (!Array.isArray(data) || data.length !== 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
-        return { data: data[0], error: null };
-      }
-      if (_maybe) {
-        if (Array.isArray(data) && data.length > 1) return { data: null, error: { message: "JSON object requested, multiple (or no) rows returned", code: 406 } };
-        return { data: Array.isArray(data) ? (data[0] ?? null) : data, error: null };
-      }
-      return { data, error: null, ...(json.count !== undefined ? { count: json.count } : {}) };
-    };
-
-    const b: any = {
-      select: (c = "*") => (q.select = c, b),
-      eq: (c: string, v: any) => (q.filters.push(`eq.${c}=${v}`), b),
-      neq: (c: string, v: any) => (q.filters.push(`neq.${c}=${v}`), b),
-      gt: (c: string, v: any) => (q.filters.push(`gt.${c}=${v}`), b),
-      gte: (c: string, v: any) => (q.filters.push(`gte.${c}=${v}`), b),
-      lt: (c: string, v: any) => (q.filters.push(`lt.${c}=${v}`), b),
-      lte: (c: string, v: any) => (q.filters.push(`lte.${c}=${v}`), b),
-      like: (c: string, v: any) => (q.filters.push(`like.${c}=${v}`), b),
-      ilike: (c: string, v: any) => (q.filters.push(`ilike.${c}=${v}`), b),
-      is: (c: string, v: any) => (q.filters.push(`is.${c}=${v}`), b),
-      in: (c: string, vs: any[]) => (q.filters.push(`in.${c}=${vs.map(v => { const s = String(v); return /[",()]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(",")}`), b),
-      not: (c: string, op: string, v: any) => (q.filters.push(`not.${c}.${op}=${v}`), b),
-      or: (cl: string) => (q.filters.push(`or=${cl}`), b),
-      filter: (c: string, op: string, v: any) => (q.filters.push(`${op}.${c}=${v}`), b),
-      order: (c: string, { ascending = true } = {}) => (q.order = `${c}.${ascending ? "asc" : "desc"}`, b),
-      limit: (n: number) => (q.limit = n, b),
-      offset: (n: number) => (q.offset = n, b),
-      range: (from: number, to: number) => (q.offset = from, q.limit = to - from + 1, b),
-      count: (t = "exact") => (q.count = t, b),
-      vec: (embedding: number[], limit = 10) => (q.vec = JSON.stringify(embedding), q.limit = limit, b),
-      single: () => (_single = true, b),
-      maybeSingle: () => (_maybe = true, b),
-      then: (res: any, rej: any) => resolve().then(res, rej),
-    };
-    return b;
+  const exec = async (st: QueryState): Promise<RawResult> => {
+    const P: Record<string, string> = {};
+    for (const [k, v] of toParams(st)) {
+      if (k in P) return { data: null, error: { message: `Duplicate query parameter: ${k}`, code: 400 }, status: 400 };
+      P[k] = v;
+    }
+    const method = st.method === "HEAD" ? "GET" : st.method;
+    const body = st.body ?? (method === "GET" ? undefined : {});
+    const res = await handleRest(db, st.table, authedRequest(method, body, preferHeader(st)), P, body ?? {}, broadcast, null);
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : null;
+    const count = json?.count ?? parseContentRangeTotal(res.headers.get("Content-Range"));
+    return { data: json?.data ?? null, error: json?.error ?? null, count, status: res.status };
   };
 
-  const from = (table: string) => ({
-    select: (cols = "*") => Q(table).select(cols),
-    insert: async (data: any) => {
-      const req = authedRequest("POST", data);
-      const res = await handleRest(db, table, req, {}, data, broadcast, null);
-      return unwrap(res);
-    },
-    upsert: async (data: any, opts: { onConflict?: string; ignoreDuplicates?: boolean } = {}) => {
-      const rows = (Array.isArray(data) ? data : [data]);
-      const prefer = opts.ignoreDuplicates ? "resolution=ignore-duplicates" : "resolution=merge-duplicates";
-      const req = authedRequest("POST", rows, { Prefer: prefer });
-      const res = await handleRest(db, table, req, { on_conflict: opts.onConflict ?? "id" }, rows, broadcast, null);
-      return unwrap(res);
-    },
-    update: (data: any) => Q(table, "PATCH", data),
-    delete: () => Q(table, "DELETE", null),
-  });
+  const from = <T = Row>(table: string) => makeTable<T>(exec, table);
 
   const b64 = (buf: ArrayBuffer) => Buffer.from(buf).toString("base64");
   const unb64 = (s: string) => Uint8Array.from(Buffer.from(s, "base64"));
@@ -219,21 +158,21 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       return json;
     },
     signIn: async () => keypair.signIn(),
-    signOut: async () => {
-      const req = authedRequest("POST");
+    signOut: async (opts: { scope?: "local" | "global" | "others" } = {}) => {
+      const req = new Request(`embedded://local/${opts.scope ? `?scope=${encodeURIComponent(opts.scope)}` : ""}`, { method: "POST", headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {} });
       const res = await authCall("logout", req, {});
-      currentToken = null; currentSession = null; emitAuth("SIGNED_OUT", null);
+      if (opts.scope !== "others") { currentToken = null; currentSession = null; emitAuth("SIGNED_OUT", null); }
       return unwrap(res!);
     },
-    getUser: async () => {
-      const req = authedRequest("GET");
+    getUser: async (jwt?: string) => {
+      const req = jwt ? new Request("embedded://local/", { headers: { Authorization: `Bearer ${jwt}` } }) : authedRequest("GET");
       const res = await authCall("user", req, {});
       return unwrap(res!);
     },
     getSession: () => Promise.resolve({ data: { session: currentSession }, error: null }),
-    refreshSession: async (refreshToken?: string) => {
-      const rt = refreshToken ?? currentSession?.refresh_token;
-      if (!rt) return { data: null, error: { message: "No refresh token available" } };
+    refreshSession: async (arg?: string | { refresh_token: string }) => {
+      const rt = typeof arg === "string" ? arg : arg?.refresh_token ?? currentSession?.refresh_token;
+      if (!rt) return { data: { user: null, session: null }, error: { message: "No refresh token available" } };
       const req = authedRequest("POST", { refresh_token: rt });
       const res = await authCall("token", req, { refresh_token: rt });
       const json = await unwrap(res!);
@@ -253,7 +192,13 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
       const res = await authCall("recover", req, { email });
       return unwrap(res!);
     },
-    onAuthStateChange: (cb: (e: string, s: any) => void) => {
+    verifyOtp: async ({ token, type = "recovery", password }: { token: string; type?: "recovery"; password: string }) => {
+      const body = { token, type, password };
+      const json = await unwrap((await authCall("verify", authedRequest("POST", body), body))!);
+      if (json.data?.session) { currentToken = json.data.session.access_token; currentSession = json.data.session; emitAuth("PASSWORD_RECOVERY", currentSession); }
+      return json;
+    },
+    onAuthStateChange: (cb: (e: AuthChangeEvent, s: any) => void) => {
       authListeners.push(cb);
       cb("INITIAL_SESSION", currentSession);
       return { data: { subscription: { unsubscribe: () => { const i = authListeners.indexOf(cb); if (i > -1) authListeners.splice(i, 1); } } } };
@@ -263,19 +208,42 @@ export const createEmbedded = async (config: EmbeddedConfig = {}) => {
 
   const channels = new Map<string, any>();
   const channel = (name: string) => {
-    const handlers: any[] = [];
+    const handlers: Array<ChangeFilter & { cb: (p: ChangePayload) => void; listener: (p: ChangePayload) => void }> = [];
+    let subscribed = false;
     const ch: any = {
-      on: (type: string, opts: any, cb: (p: any) => void) => { const listener = (p: any) => { if (opts.event === "*" || opts.event === p.eventType) cb(p); }; handlers.push({ ...opts, cb, listener }); return ch; },
-      subscribe: (statusCb?: (s: string) => void) => { for (const h of handlers) bus.on(`table:${h.table}`, h.listener); statusCb?.("SUBSCRIBED"); channels.set(name, ch); return ch; },
-      unsubscribe: () => { for (const h of handlers) bus.off(`table:${h.table}`, h.listener); channels.delete(name); },
+      topic: name,
+      on: (type: string, opts: ChangeFilter, cb: (p: ChangePayload) => void) => {
+        if (type !== "postgres_changes" || !opts?.table) return ch;
+        const h: any = { event: opts.event ?? "*", table: opts.table, filter: opts.filter, cb };
+        h.listener = (p: ChangePayload) => { if (listenerMatches(h, p)) { try { cb(p); } catch {} } };
+        handlers.push(h);
+        if (subscribed) bus.on(`table:${h.table}`, h.listener);
+        return ch;
+      },
+      subscribe: (statusCb?: (s: string) => void) => {
+        if (!subscribed) for (const h of handlers) bus.on(`table:${h.table}`, h.listener);
+        subscribed = true;
+        channels.set(name, ch);
+        statusCb?.("SUBSCRIBED");
+        return ch;
+      },
+      unsubscribe: () => {
+        for (const h of handlers) bus.off(`table:${h.table}`, h.listener);
+        subscribed = false;
+        channels.delete(name);
+        return Promise.resolve("ok");
+      },
     };
     return ch;
   };
+  const removeChannel = (ch: any) => ch?.unsubscribe?.() ?? Promise.resolve("ok");
+  const removeAllChannels = () => Promise.all([...channels.values()].map(ch => ch.unsubscribe()));
+  const getChannels = () => [...channels.values()];
 
   const close = async (): Promise<void> => {
     for (const ch of [...channels.values()]) ch.unsubscribe();
     clearInterval(sweepTimer);
     try { (db as any).close?.(); } catch {}
   };
-  return { from, auth, channel, removeAllChannels: () => { for (const ch of channels.values()) ch.unsubscribe(); }, close, _bus: bus };
+  return { from, auth, channel, removeChannel, removeAllChannels, getChannels, close, _bus: bus };
 };

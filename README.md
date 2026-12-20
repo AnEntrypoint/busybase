@@ -18,7 +18,8 @@ Built on [Bun](https://bun.sh) + [libSQL](https://github.com/tursodatabase/libsq
 
 | Feature | BusyBase | Supabase (self-hosted) | PocketBase |
 |---|:---:|:---:|:---:|
-| Supabase JS v2 compatible | ✅ | ✅ | ❌ |
+| Works with the official `@supabase/supabase-js` | ✅ (REST, auth, realtime) | ✅ | ❌ |
+| Supabase JS v2-style SDK built in | ✅ | ✅ | ❌ |
 | Single binary deploy | ✅ | ❌ | ✅ |
 | No Docker required | ✅ | ❌ | ✅ |
 | Vector search | Yes (native libSQL) | Partial (pgvector) | No |
@@ -67,6 +68,21 @@ const { data: results } = await db.from("docs").select("*").vec([0.85, 0.1, 0.0]
 bunx busybase test
 ```
 
+### Using the official Supabase client
+
+BusyBase speaks the PostgREST, GoTrue and Realtime (Phoenix channels) wire formats whenever a request comes from a Supabase client library, so existing apps can point `@supabase/supabase-js` at it unchanged:
+
+```ts
+import { createClient } from "@supabase/supabase-js";
+
+const supabase = createClient("http://localhost:54321", "any-anon-key");
+await supabase.auth.signInWithPassword({ email, password });
+const { data } = await supabase.from("todos").select("id,title").eq("done", false).order("created_at", { ascending: false });
+supabase.channel("todos").on("postgres_changes", { event: "*", schema: "public", table: "todos" }, console.log).subscribe();
+```
+
+Supported: filters, ordering, paging, `count`, `head`, `single`/`maybeSingle`, insert/upsert/update/delete with `.select()`, email/password auth with refresh and sign-out scopes, and `postgres_changes` subscriptions with `filter`. Not supported: embedded resources (`select("*, other(*)")`), RPC, Storage, Edge Functions, broadcast/presence channels, OAuth/OTP providers.
+
 ---
 
 ## Installation
@@ -108,14 +124,23 @@ await db.auth.keypair.restore(privkey, pubkey);
 await db.auth.updateUser({ email: "user@example.com", password: "secret" });
 ```
 
+Keypair users carry `is_anonymous: true` until they add an email.
+
 ### Email / Password
 
 ```ts
 await db.auth.signUp({ email, password, options: { data: { name: "Alice" } } });
 const { data: { user, session } } = await db.auth.signInWithPassword({ email, password });
 await db.auth.updateUser({ password: "newpassword", data: { plan: "pro" } });
-await db.auth.signOut();
+await db.auth.signOut();                     // this session only
+await db.auth.signOut({ scope: "global" });  // every session of this user ("others" keeps the current one)
+
+// Password recovery: the token arrives by email (or via the onPasswordReset hook)
+await db.auth.resetPasswordForEmail(email);
+await db.auth.verifyOtp({ type: "recovery", token, password: "new-password" }); // signs in, revokes older sessions
 ```
+
+Emails are trimmed, lower-cased and validated; passwords must be at least 6 characters (`BUSYBASE_MIN_PASSWORD_LENGTH`). Sessions last 7 days; the SDK refreshes a session automatically when less than a day remains (`BB(url, key, { auth: { autoRefreshToken: false } })` turns that off, `persistSession: false` keeps it in memory only).
 
 ---
 
@@ -123,10 +148,29 @@ await db.auth.signOut();
 
 Tables are created automatically on first insert. No schema definition required.
 
+### Column types
+
+A new column takes its type from the first non-null value written to it, and values come back with that type:
+
+| First value | Column type | Reads back as |
+|---|---|---|
+| `"text"` | `TEXT` | string |
+| `42` | `INTEGER` | number |
+| `4.2` | `REAL` | number |
+| `true` / `false` | `BOOLEAN` | boolean |
+| `[...]` / `{...}` | `JSON` | array / object |
+
+Filters follow the column type (`.eq("done", false)`, `.gt("n", 5)` compare as booleans and numbers). Tables created before typed columns keep their `TEXT` columns and string values; on those, range filters and ordering still treat numeric-looking strings as numbers.
+
 ```ts
-// Insert
+// Insert (returns the stored rows; .select() projects them, .single() unwraps one)
 const { data } = await db.from("todos").insert({ title: "Buy milk" });
-await db.from("todos").insert([{ title: "A" }, { title: "B" }]); // batch
+const { data: row } = await db.from("todos").insert({ title: "A" }).select("id").single();
+await db.from("todos").insert([{ title: "A" }, { title: "B" }]); // batch, atomic
+
+// Upsert (conflict target defaults to id)
+await db.from("todos").upsert({ id: "abc", title: "Renamed" });
+await db.from("todos").upsert(rows, { onConflict: "slug", ignoreDuplicates: true });
 
 // Select
 await db.from("todos").select("*");
@@ -143,8 +187,11 @@ await db.from("todos").select("*")
 // Update
 await db.from("todos").update({ done: true }).eq("id", "abc");
 
-// Delete
-await db.from("todos").delete().eq("done", true);
+// Delete (add .select() to get the deleted rows back)
+const { data: removed } = await db.from("todos").delete().eq("done", true).select();
+
+// Count only
+const { count } = await db.from("todos").select("*", { count: "exact", head: true });
 ```
 
 ### Filter operators
@@ -163,12 +210,18 @@ await db.from("todos").delete().eq("done", true);
 | `.in(col, [a,b,c])` | `col IN (a, b, c)` |
 | `.not(col, "eq", val)` | `NOT col = val` |
 | `.or("a.eq.1,b.eq.2")` | `a=1 OR b=2` |
+| `.or("a.eq.1,and(b.gt.2,c.lt.5)")` | `a=1 OR (b>2 AND c<5)` |
+| `.match({ a: 1, b: 2 })` | `a=1 AND b=2` |
+| `.filter(col, "gte", val)` | any operator by name |
+
+`like`/`ilike` patterns accept `*` as well as `%`.
 
 ### Modifiers
 
 | Method | Description |
 |---|---|
-| `.order(col, { ascending })` | Sort results |
+| `.select("id,label:title")` | Pick and rename columns |
+| `.order(col, { ascending, nullsFirst })` | Sort; chain calls for multi-column sorts |
 | `.limit(n)` | Max rows (default: 1000) |
 | `.offset(n)` | Skip N rows |
 | `.range(from, to)` | Rows from–to inclusive |
@@ -176,6 +229,10 @@ await db.from("todos").delete().eq("done", true);
 | `.single()` | Return object (error if 0 rows) |
 | `.maybeSingle()` | Return object or null (no error) |
 | `.vec(embedding, limit)` | Vector similarity search |
+| `.throwOnError()` | Reject instead of resolving `{ error }` |
+| `.abortSignal(signal)` | Cancel the HTTP request |
+
+Filtering, ordering, paging and counting all run in SQL, so `count` is exact for any table size and a page costs the same however large the table is.
 
 ---
 
@@ -197,7 +254,7 @@ const { data } = await db.from("articles").select("*").vec([0.85, 0.15, 0.0, 0.0
 await db.from("articles").select("*").vec([...], 10).eq("category", "pets");
 ```
 
-Works with any embedding model — OpenAI, Ollama, Cohere, local models, etc.
+Works with any embedding model — OpenAI, Ollama, Cohere, local models, etc. Ranking runs in libSQL (`vector_distance_cos`); rows whose `vector` is missing, malformed, all zeros or of a different length are skipped.
 
 ---
 
@@ -229,9 +286,12 @@ Unsubscribe:
 {
   "event": "INSERT",
   "eventType": "INSERT",
+  "schema": "public",
   "table": "todos",
+  "commit_timestamp": "2026-01-01T00:00:00.000Z",
   "new": { "id": "abc", "title": "Buy milk" },
-  "old": null
+  "old": null,
+  "errors": null
 }
 ```
 
@@ -249,10 +309,18 @@ const ch = db.channel("todos-changes")
   .subscribe((status) => console.log("status:", status));
 
 // Later:
-ch.unsubscribe();
+await db.removeChannel(ch);
 
 // Tear down all channels:
-db.removeAllChannels();
+await db.removeAllChannels();
+```
+
+Only deliver matching rows with a `filter` (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`):
+
+```ts
+db.channel("one-todo")
+  .on("postgres_changes", { event: "UPDATE", schema: "public", table: "todos", filter: "id=eq.abc" }, console.log)
+  .subscribe();
 ```
 
 Filter by event type:
@@ -276,6 +344,19 @@ BUSYBASE_HOOKS=./hooks.ts bunx busybase serve
 ```
 
 All 18 hooks are optional. A fire hook that returns `{ error: "message" }` (or `false`) aborts the operation; pipe hooks ignore returned errors and keep the original value.
+
+Every data hook receives a trailing `ctx` argument, `{ user, method, req }`, where `user` is the signed-in caller (or `null`). That makes row-level rules a few lines:
+
+```ts
+export const beforeSelect = (params, table, ctx) =>
+  table === "notes" ? { ...params, "eq.owner": ctx.user?.id ?? "" } : params;
+
+export const beforeInsert = (table, rows, ctx) => {
+  if (table === "notes") rows.forEach(r => r.owner = ctx.user?.id);
+};
+```
+
+`beforeSelect` runs before the SQL query, so filters it adds are applied by the database and counted correctly; `afterSelect` sees the rows of the requested page.
 
 ```ts
 // hooks.ts
@@ -309,14 +390,14 @@ export const sendEmail = async ({ to, subject, html }) => {
 | `onUserUpdate(user, changes)` | Auth | User metadata updated |
 | `onRequest(req)` | Middleware | Every HTTP request (return Response to short-circuit) |
 | `canAccess({ user, table, method })` | Access | Row-level access control |
-| `beforeInsert(table, rows)` | Data | Before rows inserted |
-| `afterInsert(rows, table)` | Data | Transforms rows before they are written (pipe) |
-| `beforeUpdate(table, rows, changes)` | Data | Before rows updated |
-| `afterUpdate(rows, table)` | Data | Transforms rows before they are written (pipe) |
-| `beforeDelete(table, rows)` | Data | Before rows deleted |
-| `afterDelete(table, rows)` | Data | After rows deleted |
-| `beforeSelect(params, table)` | Data | Before query executes (pipe) |
-| `afterSelect(rows, table)` | Data | After query executes (pipe) |
+| `beforeInsert(table, rows, ctx)` | Data | Before rows inserted |
+| `afterInsert(rows, table, ctx)` | Data | Transforms rows before they are written (pipe) |
+| `beforeUpdate(table, rows, changes, ctx)` | Data | Before rows updated |
+| `afterUpdate(rows, table, ctx)` | Data | Transforms rows before they are written (pipe) |
+| `beforeDelete(table, rows, ctx)` | Data | Before rows deleted (only the rows it saw are deleted) |
+| `afterDelete(table, rows, ctx)` | Data | After rows deleted |
+| `beforeSelect(params, table, ctx)` | Data | Rewrites query params before SQL runs (pipe) |
+| `afterSelect(rows, table, ctx)` | Data | Transforms the returned page (pipe) |
 | `sendEmail({ to, subject, html })` | Email | Override all email sending |
 | `onIssueSession(user)` | Session | Customize session payload |
 
@@ -335,12 +416,12 @@ export const sendEmail = async ({ to, subject, html }) => {
 | `POST` | `/auth/v1/signup` | Register email/password user |
 | `POST` | `/auth/v1/token` | Sign in with email/password |
 | `GET` | `/auth/v1/user` | Get current user |
-| `PATCH` | `/auth/v1/update` | Update user |
-| `POST` | `/auth/v1/logout` | Sign out |
+| `PUT`/`PATCH` | `/auth/v1/user` | Update user (`/auth/v1/update` also accepted) |
+| `POST` | `/auth/v1/logout?scope=local\|global\|others` | Sign out |
 | `POST` | `/auth/v1/recover` | Request password reset |
 | `POST` | `/auth/v1/verify` | Confirm reset token + new password |
 
-Supports: `Prefer: return=minimal` (204 response), `Prefer: count=exact` + `Content-Range` header, CORS on all routes.
+Filters can be written BusyBase-style (`?eq.title=Buy%20milk`) or PostgREST-style (`?title=eq.Buy%20milk`, `?id=in.(1,2)`, `?n=not.is.null`, `?or=(a.eq.1,b.eq.2)`). Supports `Prefer: return=minimal|representation`, `Prefer: count=exact` with `Content-Range`, `Prefer: resolution=merge-duplicates|ignore-duplicates` with `?on_conflict=`, `Range: items=0-24`, `HEAD`, and CORS on all routes (including the headers Supabase clients send).
 
 ---
 
@@ -377,6 +458,10 @@ busybase vec embeddings '[1,0,0,0]' 5    # Vector search
 | `BUSYBASE_SMTP_PASS` | — | SMTP password |
 | `BUSYBASE_SMTP_FROM` | SMTP_USER | From address |
 | `BUSYBASE_MAX_BODY_SIZE` | `10485760` (10MB) | Max request body size in bytes |
+| `BUSYBASE_HOST` | `127.0.0.1` | Interface to bind (set `0.0.0.0` to accept remote connections) |
+| `BUSYBASE_UNIX_SOCKET` | — | Listen on a Unix socket instead of TCP |
+| `BUSYBASE_TRUST_PROXY` | — | Set to `1` behind a reverse proxy so rate limits key on `X-Forwarded-For` |
+| `BUSYBASE_MIN_PASSWORD_LENGTH` | `6` | Minimum password length for sign-up, update and recovery |
 
 ---
 

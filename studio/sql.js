@@ -1,4 +1,4 @@
-import { esc } from './util.js';
+import { esc, display } from './util.js';
 
 export async function render(container) {
   let tables = [], selected = '', filter = '', rows = [], cols = [], error = null, loading = false;
@@ -57,7 +57,7 @@ export async function render(container) {
                 ${cols.map(c => `<th style="text-align:left;padding:6px 8px;border:1px solid #e5e7eb;white-space:nowrap">${esc(c)}</th>`).join('')}
               </tr></thead>
               <tbody>
-                ${rows.map(row => `<tr>${cols.map(c => `<td style="padding:6px 8px;border:1px solid #e5e7eb;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(row[c])}</td>`).join('')}</tr>`).join('')}
+                ${rows.map(row => `<tr>${cols.map(c => `<td style="padding:6px 8px;border:1px solid #e5e7eb;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(display(row[c]))}</td>`).join('')}</tr>`).join('')}
               </tbody>
             </table>
           </div>

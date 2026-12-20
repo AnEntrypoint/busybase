@@ -1,4 +1,4 @@
-import { esc } from './util.js';
+import { esc, display, parseCell } from './util.js';
 
 const BASE = '/rest/v1';
 
@@ -69,7 +69,7 @@ export async function render(container) {
                 <tbody>${rows.map(row => `<tr>${cols.map(c => {
                   const isEdit = editCell && editCell.id === row.id && editCell.col === c;
                   return `<td style="padding:4px 8px;border:1px solid #e5e7eb" data-row="${esc(row.id)}" data-col="${esc(c)}">
-                    ${isEdit ? `<input value="${esc(row[c])}" data-save="${esc(row.id)}" data-key="${esc(c)}" style="width:100%;border:1px solid #6366f1;border-radius:3px;padding:2px 4px" />` : `<span data-edit="${esc(row.id)}" data-editcol="${esc(c)}" style="cursor:pointer">${esc(row[c])}</span>`}
+                    ${isEdit ? `<input value="${esc(display(row[c]))}" data-save="${esc(row.id)}" data-key="${esc(c)}" style="width:100%;border:1px solid #6366f1;border-radius:3px;padding:2px 4px" />` : `<span data-edit="${esc(row.id)}" data-editcol="${esc(c)}" style="cursor:pointer">${esc(display(row[c]))}</span>`}
                   </td>`;
                 }).join('')}<td style="padding:4px 8px;border:1px solid #e5e7eb"><button data-del="${esc(row.id)}" style="color:#ef4444;background:none;border:none;cursor:pointer">Delete</button></td></tr>`).join('')}</tbody>
               </table>
@@ -98,7 +98,8 @@ export async function render(container) {
       const save = async () => {
         if (saving) return;
         saving = true;
-        message = await updateRow(selected, inp.dataset.save, inp.dataset.key, inp.value) || '';
+        const original = rows.find(r => String(r.id) === inp.dataset.save)?.[inp.dataset.key];
+        message = await updateRow(selected, inp.dataset.save, inp.dataset.key, parseCell(inp.value, original)) || '';
         await refresh(); editCell = null; draw();
       };
       inp.addEventListener('blur', save);

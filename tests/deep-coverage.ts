@@ -223,8 +223,8 @@ async function run() {
      
     const res = await fetch(`${BASE}/rest/v1/empty_cr_table?eq.name=nonexistent`);
     assert(
-      res.headers.get("Content-Range") === "*",
-      "Content-Range is * when no rows match",
+      res.headers.get("Content-Range") === "*/*",
+      "Content-Range is */* when no rows match",
       `got ${res.headers.get("Content-Range")}`
     );
     await res.json();
@@ -232,8 +232,8 @@ async function run() {
      
     const res2 = await fetch(`${BASE}/rest/v1/empty_cr_table2?eq.name=nonexistent&count=exact`);
     assert(
-      res2.headers.get("Content-Range") === "*",
-      "Content-Range is * with count=exact and 0 rows",
+      res2.headers.get("Content-Range") === "*/0",
+      "Content-Range is */0 with count=exact and 0 rows",
       `got ${res2.headers.get("Content-Range")}`
     );
     await res2.json();

@@ -6,17 +6,20 @@ BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQ
 
 ### Source Files (src/)
 - `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, static files, WebSocket upgrade.
-- `db.ts` — libSQL connection, table helpers (`openTbl`, `mkTbl`, `ensureCols`, `getRows`, `getAllRows`, `dbInsert`, `dbUpdate`, `dbDelete`), shared utilities (`toFilter`/`toFilterArgs`, `clean`, `makeUser`, `makeSession`, `issueSession`, `getUser`), CORS headers, response helpers (`ok`, `err`).
+- `db.ts` — libSQL access layer: lazy default client (`getDb()`; importing the module opens nothing), schema helpers (`ensureTableIn`, `getColumnsIn`), column typing (`inferColumnType`, `encodeValue`/`decodeValue`/`decodeRow`), `RETURNING`-based writes (`insertRowsIn`, `updateRowsByIdIn`, `updateWhereIn`, `deleteWhereIn`), paged reads (`selectRowsIn`, `countRowsIn`, `vecSearchIn`), the parameterized filter compiler (`toFilterArgs`) and order compiler (`parseOrder`/`orderSql`), session/user helpers, CORS headers, response helpers (`ok`, `err`).
 - `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin (plus refresh-token grant), user get/update, logout, password recovery, token verify. Keypair nonces and reset tokens are DB-backed (`_nonces`/`_reset_tokens`).
-- `rest.ts` — All `/rest/v1/*` CRUD handlers (GET/POST/PUT/PATCH/DELETE), hook integration.
+- `rest.ts` — All `/rest/v1/*` CRUD handlers (GET/POST/PUT/PATCH/DELETE), hook integration (every data hook gets a trailing `ctx = { user, method, req }`).
+- `compat.ts` — Wire adapters for official Supabase clients: `toPostgrest` (raw rows, PostgREST errors, `vnd.pgrst.object+json`, minimal returns) and `toGotrue` (raw session/user, GoTrue error codes). Selected per request by `wantsPostgrest`/`wantsGotrue` (Accept/Content-Profile, `X-Supabase-Api-Version`, or a `supabase-js`-style `X-Client-Info`).
+- `query.ts` — The query builder shared by `sdk.ts` and `embedded.ts` (`QueryBuilder`, `makeTable`), param serialization, and realtime change-filter matching (`matchesChangeFilter`, also used server-side).
 - `hooks.ts` — Hook interface, `fireHook`, `pipeHook`, `sendEmail`, built-in SMTP. Load via `BUSYBASE_HOOKS=./my-hooks.ts`.
-- `realtime.ts` — WebSocket subscriptions (Supabase realtime protocol), `broadcastChange`.
-- `sdk.ts` — Browser/Node client SDK. Ed25519 keypair auth, email auth, table CRUD, realtime subscriptions.
+- `realtime.ts` — WebSocket subscriptions, `broadcastChange`. Two protocols on one endpoint: the simple `{type:"subscribe",table}` protocol (used by `sdk.ts`) and, when the URL carries `vsn=1.0.0|2.0.0`, Phoenix channels as spoken by `@supabase/realtime-js` (`phx_join` with `postgres_changes` bindings, heartbeats, `phx_leave`, `access_token`; server-side `filter` matching per binding id).
+- `sdk.ts` — Browser/Node client SDK. Ed25519 keypair auth, email auth (auto-refresh within 24h of expiry, sign-out scopes, `verifyOtp` recovery), table CRUD via `query.ts`, realtime channels with `filter`. `BB(url, key, { auth: { persistSession, autoRefreshToken, storage }, global: { headers, fetch } })`.
+- `types.d.ts` — Hand-written public types (`BBClient`, `QueryBuilder`, `AuthClient`, `RealtimeChannel`, `User`, `Session`, …) re-exported by `sdk.d.ts` and `embedded.d.ts`. `tests/type-conformance.ts` assigns the real implementations to these interfaces, and `tsconfig.dts.json` compiles `tests/dts/consumer.ts` against the published declarations in strict mode; both run in `bun run typecheck`.
 - `embedded.ts` — In-process libSQL mode. Use `createEmbedded({ dir })` for zero-config local usage.
 - `cli.ts` — CLI: `busybase serve`, `busybase test`, plus table/auth commands.
 
 ### Build Step
-Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `package.json` exports and `bin` point to the built `.js` files. The GitHub Actions publish workflow runs all build steps before `npm publish`. When developing locally with Bun, run `bun run src/cli.ts` directly — the build is only needed for npm publishing.
+Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `package.json` exports and `bin` point to the built `.js` files, which are committed (git-installed consumers resolve them directly), so rebuild before committing a source change. The GitHub Actions publish workflow runs all build steps before `npm publish`. When developing locally with Bun, run `bun run src/cli.ts` directly.
 
 ## Configuration (Environment Variables)
 - `BUSYBASE_DIR` — Data directory (default: `busybase_data`). SQLite file stored at `<dir>/db.sqlite`.
@@ -27,24 +30,27 @@ Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `
 - `BUSYBASE_URL` — Used in password-reset emails
 - `BUSYBASE_SMTP_HOST/PORT/USER/PASS/FROM` — SMTP config for built-in email transport
 - `BUSYBASE_MAX_BODY_SIZE` — Max request body size in bytes (default: `10485760`, 10MB)
+- `BUSYBASE_HOST` — Bind address (default `127.0.0.1`); `BUSYBASE_UNIX_SOCKET` — listen on a Unix socket instead
+- `BUSYBASE_TRUST_PROXY` — `1` to take the client IP (for rate limits) from `X-Forwarded-For`/`X-Real-IP`; only set behind a proxy that overwrites those headers
+- `BUSYBASE_MIN_PASSWORD_LENGTH` — Minimum password length (default `6`)
 
 ## Single-Process Assumptions
 
 - Keypair nonces and password-reset tokens are persisted in the `_nonces`/`_reset_tokens` tables, so either leg of those flows can land on any instance sharing the database. The auth rate-limiter buckets (`makeRateLimiter` in `db.ts`) are still per-process `Map`s, so rate limits apply per instance, not globally. Single-instance deployment remains the supported model overall.
-- `GET /rest/v1/:table` with no `.limit()` call defaults to 1000 rows (`rest.ts`), independent of the hard `MAX_ROWS_FETCHED=50000` SQL-level ceiling in `db.ts`. `MAX_ROWS_FETCHED` truncates the SQL result before JS ordering, pagination and count, so `order=`+`limit=` or `count=exact` over more than 50k matching rows can be wrong; keep result sets under that ceiling for exact aggregates. A table with more than 1000 rows and no explicit `.limit()`/`.range()` silently returns a truncated first page — pass `count=exact` (or `Prefer: count=exact`) to see the real total via the response's `count` field / `Content-Range` header.
+- `GET /rest/v1/:table` compiles filters, `order`, `limit`/`offset` and `count` into SQL (`SELECT … ORDER BY … LIMIT ? OFFSET ?` plus `COUNT(*)`), so paging and counts are exact at any table size. With no `.limit()` it returns at most 1000 rows (`DEFAULT_LIMIT` in `rest.ts`); pass `count=exact` (or `Prefer: count=exact`) to see the real total via `count` / `Content-Range`. `afterSelect` receives that page, not the whole match set. PATCH/DELETE pre-select their full match set with no cap.
 
 ## SQLite Schema
 
-Tables are created on-demand via `CREATE TABLE IF NOT EXISTS` with TEXT columns derived from the first inserted row's keys. New columns are added automatically via `ALTER TABLE ADD COLUMN`. Auth tables (`_users`, `_sessions`, `_nonces`, `_reset_tokens`) are created at startup with fixed schemas.
+Tables are created on-demand via `CREATE TABLE IF NOT EXISTS`; new columns are added via `ALTER TABLE ADD COLUMN`. A column's declared type comes from the first non-null value written to it (`sampleRow` across a batch): `TEXT`, `INTEGER`, `REAL`, `BOOLEAN` (stored 1/0) or `JSON` (stored as JSON text). Reads decode `BOOLEAN` and `JSON` back to booleans and objects; numeric columns come back as numbers natively. Writes encode per declared type (`encodeValue`): anything written to a `TEXT`-affinity column is stringified, which keeps pre-existing all-`TEXT` tables (created before typed columns) byte-for-byte compatible. Filters bind per type (`true`/`false` → 1/0 on `BOOLEAN`, numbers on numeric columns); on `TEXT` columns range filters and ORDER BY still treat numeric-looking strings numerically (`numericKeySql`). A string written to a `JSON` column is stored JSON-encoded, so `eq` against it must match the encoded text. Auth tables (`_users`, `_sessions`, `_nonces`, `_reset_tokens`) are created at startup with fixed schemas and indexes on every lookup column (session token/refresh/uid/exp, user id, unique email and pubkey). The database runs in WAL mode with a 5s busy timeout.
 
 No sentinel rows needed — SQLite schema is defined by CREATE TABLE, not by data inference.
 
 ## Vector Search
 
-`.vec(embedding, limit)` scores a JSON-encoded `vector` TEXT column against the query embedding using libSQL's native `vector_distance_cos`/`vector32` (`db.ts`: `vecSearch`), not a JS-level loop. Rows are fetched first (respecting any other filters), then parsed and filtered in JS to those with a syntactically valid vector of matching length — a mismatched length is excluded, never coerced, because `vector_distance_cos` throws for the whole query on a single length mismatch — and the surviving candidates are scored, sorted, and truncated to `limit` in one native SQL round-trip via `json_each`. `cosineDistance`/`parseVector` remain exported as standalone utilities (`parseVector` still used for the pre-filter) but no longer do the actual scoring. `dbInsertIn`/`dbUpdateIn` JSON-encode array/object values automatically, so `insert({ vector: [0.1, 0.2] })` stores valid JSON without the caller stringifying it.
+`.vec(embedding, limit)` runs entirely in SQL (`db.ts`: `vecSearchIn`): one query applies the other filters, computes `vector_distance_cos(vector32(vector), vector32(?))` only for rows whose `vector` is a JSON array of numbers of the query's length (the guard sits inside a `CASE`, because SQLite may evaluate select-list expressions before an equivalent `WHERE` and `vector32` throws for the whole query on one bad row), drops zero vectors (`NULL` distance), orders by `_distance`, and applies `limit`; an `order=` param re-sorts that top-k in an outer query. `vector` may be a `JSON` column (insert an array) or a legacy `TEXT` column holding JSON. `cosineDistance`/`parseVector` remain exported utilities.
 
 ## Hooks
-Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `afterInsert`, `afterUpdate`). `pipeHook` treats `undefined`/`null` returns as pass-through and logs thrown errors instead of failing the request. `afterUpdate` transforms are persisted before the response; `afterSelect` transforms are response-only. The hooks file may use named exports, a default export, or a `hooks` export; it is loaded once at startup via `BUSYBASE_HOOKS`. The auth lifecycle hooks `onSignout` (logout), `onUserUpdate` (profile update), and `onIssueSession` (extra session fields are merged, token fields protected) are fired by `auth.ts`.
+Every data hook (`canAccess`, `before*`, `after*`) receives the caller as a trailing `ctx = { user, method, req }` (`canAccess` gets `req` in its options object); the user lookup only happens when at least one data hook is defined. `beforeDelete` restricts the DELETE to the ids it was shown, so rows inserted between the pre-select and the delete are never removed unseen. Return `{ error: string }` from any hook to abort the operation. Return a transformed value from `pipeHook` hooks (`beforeSelect`, `afterSelect`, `afterInsert`, `afterUpdate`). `pipeHook` treats `undefined`/`null` returns as pass-through and logs thrown errors instead of failing the request. `afterUpdate` transforms are persisted before the response; `afterSelect` transforms are response-only. The hooks file may use named exports, a default export, or a `hooks` export; it is loaded once at startup via `BUSYBASE_HOOKS`. The auth lifecycle hooks `onSignout` (logout), `onUserUpdate` (profile update), and `onIssueSession` (extra session fields are merged, token fields protected) are fired by `auth.ts`.
 
 ## GM Integration (optional embedding generation)
 
@@ -61,7 +67,7 @@ Because `bert` is one of gm's `STATELESS_SHARED_PLUGIN_NAMES`, registering gets 
 
 An alternate storage backend can be selected with `createEmbedded({ backend: 'plugkit', url })`; register factories with `registerBackend(name, factory)` where `factory({ url, dir })` returns a libSQL-shaped client. The `plugkit` name lazily loads `libsql-plugkit-client` (a devDependency here; its postinstall downloads `plugkit.wasm` under Bun's `trustedDependencies`). Unknown backend names throw at creation.
 
-Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it POSTs `{ refresh_token }` to `/auth/v1/token`, which rotates both tokens and invalidates the old session row.
+Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it POSTs `{ refresh_token }` to `/auth/v1/token`, which rotates both tokens and invalidates the old session row. `POST /auth/v1/logout?scope=global|others` revokes every / every other session of the user; completing a password recovery (`/auth/v1/verify`) revokes all earlier sessions and outstanding reset tokens.
 
 ## Studio
 
@@ -69,7 +75,7 @@ BusyBase Studio is a zero-dependency browser UI served directly from the running
 
 ### Studio Files (studio/)
 - `index.html` — Shell: sidebar nav (Tables/Auth/Realtime/SQL/Settings), dynamically loads panel modules into `#app` via ES module imports. No build step.
-- `tables.js` — Table browser: lists tables via `/studio/api/tables`, shows rows, supports inline cell edit, add row, delete row.
+- `tables.js` — Table browser: lists tables via `/studio/api/tables`, shows rows, supports inline cell edit, add row, delete row. Object/array cells render as JSON; an edit to a non-string cell is JSON-parsed (`parseCell` in `util.js`) so numbers, booleans and JSON keep their type.
 - `auth.js` — User management: lists users from `/studio/api/users`, create user form posting to `/auth/v1/signup`.
 - `realtime.js` — Live event log: WebSocket connection to `/realtime/v1/websocket`, scrolling log of INSERT/UPDATE/DELETE events with timestamp and payload.
 - `sql.js` — Query panel: table dropdown, SQL WHERE clause input, Run button, results table.

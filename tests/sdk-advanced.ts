@@ -117,7 +117,7 @@ try {
     const res = await client4.from(table).delete();
     assert(res.error !== null && res.error !== undefined, "delete with no filter returns error");
     assert(
-      typeof res.error === "string" ? res.error.includes("No filter") : res.error?.message?.includes("No filter"),
+      res.error?.message?.includes("No filter"),
       "delete error message says 'No filter provided'"
     );
   }
@@ -133,7 +133,7 @@ try {
     const res = await client5.from(table).update({ name: "x" });
     assert(res.error !== null && res.error !== undefined, "update with no filter returns error");
     assert(
-      typeof res.error === "string" ? res.error.includes("No filter") : res.error?.message?.includes("No filter"),
+      res.error?.message?.includes("No filter"),
       "update error message says 'No filter provided'"
     );
   }
