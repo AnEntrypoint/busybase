@@ -5,7 +5,8 @@
 BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQL (SQLite via @libsql/client). Bun runs TypeScript natively — no build step required.
 
 ### Source Files (src/)
-- `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, static files, WebSocket upgrade.
+- `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, `/studio/api/*` to studio-api.ts, static files, WebSocket upgrade.
+- `studio-api.ts` — Studio admin API used by the GUI: schema with row counts and typed columns, create/drop table, add column, delete user.
 - `db.ts` — libSQL access layer: lazy default client (`getDb()`; importing the module opens nothing), schema helpers (`ensureTableIn`, `getColumnsIn`), column typing (`inferColumnType`, `encodeValue`/`decodeValue`/`decodeRow`), `RETURNING`-based writes (`insertRowsIn`, `updateRowsByIdIn`, `updateWhereIn`, `deleteWhereIn`), paged reads (`selectRowsIn`, `countRowsIn`, `vecSearchIn`), the parameterized filter compiler (`toFilterArgs`) and order compiler (`parseOrder`/`orderSql`), session/user helpers, CORS headers, response helpers (`ok`, `err`).
 - `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin (plus refresh-token grant), user get/update, logout, password recovery, token verify. Keypair nonces and reset tokens are DB-backed (`_nonces`/`_reset_tokens`).
 - `rest.ts` — All `/rest/v1/*` CRUD handlers (GET/POST/PUT/PATCH/DELETE), hook integration (every data hook gets a trailing `ctx = { user, method, req }`).
@@ -90,18 +91,19 @@ Panels may return a cleanup function from `render(container)`; the shell calls i
 - `GET /studio/config` — returns `{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
 - `GET /studio/api/tables` — returns `{ data: string[] }` of all table names via `tableNames()` from db.ts
 - `GET /studio/api/users` — returns `{ data }` of all `_users` rows with `pw` and `pubkey` stripped (`clean()`); gated like every `/studio*` route
+- `/studio/api/schema`, `/studio/api/tables` (POST), `/studio/api/tables/:name` (GET/DELETE), `/studio/api/tables/:name/columns` (POST), `/studio/api/users/:id` (DELETE) — the admin API in `src/studio-api.ts` (`handleStudioApi`), dispatched before the legacy routes above. Table names must be identifiers and not reserved; column types are `TEXT`/`INTEGER`/`REAL`/`BOOLEAN`/`JSON` (created through `ensureTableIn` with a typed sample row, `id TEXT` first). Deleting a user also deletes their `_sessions` and `_reset_tokens`.
 
 ## GUI
 
-`src/gui.html`, served at `/` and `/gui` (server.ts `staticRoutes`), is a separate single-page admin app from Studio — a webjsx SPA styled with `anentrypoint-design` (loaded from jsdelivr CDN as a single ESM bundle: `dist/247420.js` for components/webjsx/mount, `dist/247420.css` for styles). Same CDN-availability caveat as Studio's own external dependencies: it will not load without internet access to jsdelivr.
+`src/gui.html`, served at `/` and `/gui` (server.ts `staticRoutes`, imported as text, so restart the server to see edits), is a separate single-page admin app from Studio. It is one self-contained file with no external requests: inline CSS (shadcn neutral oklch tokens, light/dark, `compact` density) and one inline ES module containing a small keyed virtual DOM (`h`, `patch`, `patchKids`; props `key`, `ref`, `onmount`, `html`; `on*` handlers are delegated through `el.__on`), lucide icon paths, and the app. The look follows the shadcn `dashboard-01` block (v0 "Shadcn Dashboard" template): inset sidebar, KPI section cards, interactive area chart, data table.
 
-Four tabs, driven by one module-level `S` state object and a `render()` function returned by `anentrypoint-design`'s `mount(rootEl, viewFn)`:
-- **Data** — table list (server-backed via `/studio/api/tables`, display order persisted in `localStorage`), row browser with inline dblclick-to-edit cells, add/delete row, add/remove table
-- **Auth** — keypair (anonymous Ed25519) sign-in/restore/export, email/password sign-up/sign-in
-- **API Explorer** — canned REST/auth request examples, editable request textarea, Run button showing raw JSON response
-- **Logs** — rolling log of every `api()` call made by the GUI itself (method, path, response), newest first
+State lives in one module-level `S` object; `render()` batches a redraw per animation frame. Routing is hash-based: `#/`, `#/users`, `#/realtime`, `#/api`, `#/logs`, `#/settings`, `#/tables/<name>?tab&page&size&order&q&f=col.op.value` (the table view is kept in the URL with `history.replaceState`). Preferences persist in `localStorage` under `bb.*`; the session and keypair keep the old keys `_bb_gui_session`, `_bb_privkey`, `_bb_pubkey`.
 
-`anentrypoint-design` component API notes (undocumented in its generated `.d.ts`, confirmed by reading its bundle): `Btn`/`Alert`/`Panel` take `children` as a prop key on the single props object, NOT a second positional argument like `h()`. `TextField.onInput`/`Select.onChange` call back with `(value, event)` — the value string first, not a DOM event. `Topbar.items` is `[label, href]` tuples. `Side.sections` is `[{group, items:[{label,href,active,onClick}]}]`. `Table.rows` is array-of-arrays positional to `headers`, not array-of-objects.
+- **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events.
+- **Overview, Users, Realtime, API Explorer, Request Log, Settings** pages; command palette (`Ctrl/⌘ K`); shortcuts dialog (`?`).
+- Tables, users, schema and table/column creation need the studio admin API (`/studio/api/*`), so they work from localhost or with the studio token saved in Settings (sent as `?token=`). Without it the GUI still browses and edits any table opened by name.
+
+Overlay focus: `refocus()` restores focus one frame later and skips when another overlay opened meanwhile; keyboard shortcuts are gated on state (`S.menu`, `S.dialog`, …), not on what is in the DOM, because the DOM updates a frame late.
 
 ### GitHub Pages (docs/)
 - `docs/index.html` — Marketing site: hero, features grid, comparison table vs Supabase, quick start code tabs, footer. Pure HTML/CSS/JS, no build step. Deployed via GitHub Pages.

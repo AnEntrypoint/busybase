@@ -4,6 +4,7 @@ import { cors, err, tableNames, selectRowsIn, clean, getDb, getUserByTokenIn, be
 import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
 import { wantsPostgrest, wantsGotrue, toPostgrest, toGotrue } from './compat.ts';
+import { handleStudioApi } from './studio-api.ts';
 import studioIndex from '../studio/index.html' with { type: 'text' };
 import studioAuth from '../studio/auth.js' with { type: 'text' };
 import studioRealtime from '../studio/realtime.js' with { type: 'text' };
@@ -152,6 +153,11 @@ const server = Bun.serve({
     if (pathname === '/studio' || pathname === '/studio/' || pathname.startsWith('/studio/')) {
       if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
         return err('Studio access requires a valid token', 401);
+    }
+
+    if (pathname.startsWith('/studio/api/')) {
+      const handled = await handleStudioApi(db, req, pathname, B);
+      if (handled) return handled;
     }
 
     if (pathname === '/studio/config') {
