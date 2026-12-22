@@ -21,15 +21,11 @@ Facts that code structure alone does not show. CLAUDE.md is the technical refere
 - Column types are inferred once, from the first non-null value, and never migrated. Values written to a `TEXT`-affinity column are always stringified (`encodeValue`), which is what keeps tables created before typed columns returning exactly the strings they always returned. Do not "fix" this by binding native numbers into TEXT columns: booleans would become `1`/`0` text and break existing `eq.flag=true` filters.
 - Writes return what SQLite stored (`INSERT/UPDATE/DELETE … RETURNING *`, decoded by column type), never the request body, so responses, realtime payloads and later reads agree. Multi-statement writes go through `client.batch(…, "write")`, not `client.transaction()`: the local libSQL client hands its connection to a transaction and lazily opens a new one afterwards, so every `transaction()` costs a fresh connection.
 - `GET` never loads more than the requested page: filters, order, limit/offset and `COUNT(*)` are SQL. The JS-side numeric-aware sort was replaced by `orderSql`, which reproduces it for `TEXT`/`JSON` columns (numbers first, numerically; then text; nulls last ascending / first descending, overridable with `.nullsfirst`/`.nullslast`).
-- Supabase-client compatibility is response-shape only (`compat.ts`): the request grammar (PostgREST `col=op.value`, `Prefer`, `on_conflict`, `/auth/v1/token?grant_type=`) is accepted for every caller, and the adapters only rewrite bodies/status codes when a request identifies as a Supabase client. BusyBase's own SDK and the GUI/Studio never send those headers and keep the `{data, error}` envelope.
+- Supabase-client compatibility is response-shape only (`compat.ts`): the request grammar (PostgREST `col=op.value`, `Prefer`, `on_conflict`, `/auth/v1/token?grant_type=`) is accepted for every caller, and the adapters only rewrite bodies/status codes when a request identifies as a Supabase client. BusyBase's own SDK and the GUI never send those headers and keep the `{data, error}` envelope.
 - Phoenix realtime replies must echo each `postgres_changes` binding's `event`/`schema`/`table`/`filter` exactly as the client sent them, in order, with a server-assigned `id`; realtime-js unsubscribes with "mismatch between server and client bindings" otherwise.
 - Importing `db.ts` must not touch the filesystem: the default client is created by `getDb()` on first use. Embedded mode only ever opens the directory it was given.
 - Internal auth tables are reserved: `validId` rejects `_users`, `_sessions`, `_nonces`, `_reset_tokens` (case-insensitively) and any `sqlite_` name, so no REST, embedded or realtime request can reach them. Password-reset tokens are stored hashed, like session tokens; the plaintext only leaves through the email or `onPasswordReset` hook.
-- Standalone binaries serve Studio, GUI and docs through `with { type: "text" }` imports in `server.ts`; a new Studio file must be added to the `studioFiles` map or the binary will 404 it.
-
-## Studio
-
-- A panel's `render(container)` may return a cleanup function; `studio/index.html` calls it before switching panels. The realtime panel depends on this to disconnect its WebSocket.
+- Standalone binaries serve the GUI and docs through `with { type: "text" }` imports in `server.ts`; a new served page must be imported that way or the binary will 404 it.
 
 ## Tests
 

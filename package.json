@@ -2,6 +2,7 @@
   "name": "busybase",
   "version": "1.0.0",
   "type": "module",
+  "packageManager": "bun@1.4.4",
   "description": "HTTP SQLite database that feels like Supabase — drop-in headless backend powered by Bun",
   "main": "./src/sdk.js",
   "module": "./src/sdk.js",
@@ -57,7 +58,6 @@
     "src/hooks.d.ts",
     "src/realtime.d.ts",
     "src/gui.html",
-    "studio/",
     "docs/"
   ],
   "publishConfig": {

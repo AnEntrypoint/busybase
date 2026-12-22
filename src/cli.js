@@ -1916,570 +1916,6 @@ var init_studio_api = __esm(() => {
   SAMPLE = { TEXT: "", INTEGER: 0, REAL: 0.5, BOOLEAN: false, JSON: {} };
 });
 
-// studio/index.html
-var studio_default = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BusyBase Studio</title>
-  <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f8fafc; color: #1e293b; display: flex; height: 100vh; overflow: hidden; }
-    #sidebar { width: 220px; background: #1e293b; color: #e2e8f0; display: flex; flex-direction: column; padding: 0; flex-shrink: 0; }
-    #sidebar-header { padding: 20px 16px 16px; border-bottom: 1px solid #334155; }
-    #sidebar-header .logo { font-size: 18px; font-weight: 700; color: #fff; }
-    #sidebar-header .sub { font-size: 11px; color: #64748b; margin-top: 2px; }
-    #nav { padding: 12px 8px; flex: 1; }
-    .nav-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; color: #94a3b8; margin-bottom: 2px; transition: background 0.15s, color 0.15s; user-select: none; }
-    .nav-item:hover { background: #334155; color: #e2e8f0; }
-    .nav-item.active { background: #6366f1; color: #fff; }
-    .nav-icon { font-size: 16px; width: 20px; text-align: center; }
-    #main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-    #topbar { padding: 16px 24px; border-bottom: 1px solid #e2e8f0; background: #fff; display: flex; align-items: center; gap: 12px; }
-    #topbar-title { font-size: 16px; font-weight: 600; }
-    #app { flex: 1; padding: 24px; overflow: auto; }
-    #loading { color: #6b7280; font-size: 14px; }
-  </style>
-</head>
-<body>
-  <div id="sidebar">
-    <div id="sidebar-header">
-      <div class="logo">BusyBase</div>
-      <div class="sub">Studio</div>
-    </div>
-    <nav id="nav">
-      <div class="nav-item active" data-panel="tables" role="button" tabindex="0" aria-current="page"><span class="nav-icon">&#9783;</span>Tables</div>
-      <div class="nav-item" data-panel="auth" role="button" tabindex="0"><span class="nav-icon">&#128100;</span>Auth</div>
-      <div class="nav-item" data-panel="realtime" role="button" tabindex="0"><span class="nav-icon">&#9889;</span>Realtime</div>
-      <div class="nav-item" data-panel="sql" role="button" tabindex="0"><span class="nav-icon">&#128269;</span>SQL</div>
-      <div class="nav-item" data-panel="settings" role="button" tabindex="0"><span class="nav-icon">&#9881;</span>Settings</div>
-    </nav>
-  </div>
-  <div id="main">
-    <div id="topbar">
-      <div id="topbar-title">Tables</div>
-    </div>
-    <div id="app"><div id="loading">Loading...</div></div>
-  </div>
-
-  <script type="module">
-    const panels = { tables: 'Tables', auth: 'Auth', realtime: 'Realtime', sql: 'SQL', settings: 'Settings' };
-    let currentPanel = 'tables';
-    let moduleCache = {};
-    let disposePanel = null;
-
-    const app = document.getElementById('app');
-    const topbarTitle = document.getElementById('topbar-title');
-
-    async function loadPanel(name) {
-      if (disposePanel) { try { disposePanel(); } catch {} disposePanel = null; }
-      topbarTitle.textContent = panels[name];
-      app.innerHTML = '<div id="loading">Loading...</div>';
-      try {
-        if (!moduleCache[name]) {
-          moduleCache[name] = await import(\`./\${name}.js\`);
-        }
-        app.innerHTML = '';
-        const cleanup = await moduleCache[name].render(app);
-        if (typeof cleanup === 'function') disposePanel = cleanup;
-      } catch (e) {
-        const errBox = document.createElement('div');
-        errBox.style.color = '#ef4444';
-        errBox.textContent = \`Error loading panel: \${e.message}\`;
-        app.replaceChildren(errBox);
-      }
-    }
-
-    document.querySelectorAll('.nav-item').forEach(el => {
-      const activate = () => {
-        document.querySelectorAll('.nav-item').forEach(n => { n.classList.remove('active'); n.removeAttribute('aria-current'); });
-        el.classList.add('active');
-        el.setAttribute('aria-current', 'page');
-        currentPanel = el.dataset.panel;
-        loadPanel(currentPanel);
-      };
-      el.addEventListener('click', activate);
-      el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); } });
-    });
-
-    loadPanel(currentPanel);
-  </script>
-</body>
-</html>
-`;
-var init_studio = () => {};
-
-// studio/auth.js
-var auth_default = `import { esc, apiJson } from './util.js';
-
-export async function render(container) {
-  let users = [], email = '', password = '', message = '';
-
-  const loadUsers = async () => {
-    try {
-      const r = await fetch('/studio/api/users');
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
-      users = j.data || [];
-    } catch (e) { users = []; message = \`Failed to load users: \${e.message}\`; }
-  };
-
-  const draw = () => {
-    container.innerHTML = \`
-      <div>
-        <div style="font-size:20px;font-weight:700;margin-bottom:16px">Users</div>
-        \${message ? \`<div style="padding:8px 12px;background:\${message.startsWith('Error')?'#fee2e2':'#d1fae5'};border-radius:6px;margin-bottom:12px;font-size:13px">\${esc(message)}</div>\` : ''}
-        <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:24px">
-          <thead><tr style="background:#f9fafb">
-            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">ID</th>
-            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Email</th>
-            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Role</th>
-            <th style="text-align:left;padding:8px;border:1px solid #e5e7eb">Created</th>
-          </tr></thead>
-          <tbody>
-            \${users.length === 0 ? '<tr><td colspan="4" style="padding:12px 8px;color:#6b7280;border:1px solid #e5e7eb">No users found</td></tr>' :
-              users.map(u => \`<tr>
-                <td style="padding:8px;border:1px solid #e5e7eb;font-family:monospace;font-size:11px">\${esc(u.id)}</td>
-                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.email)}</td>
-                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.role||'authenticated')}</td>
-                <td style="padding:8px;border:1px solid #e5e7eb">\${esc(u.created)}</td>
-              </tr>\`).join('')}
-          </tbody>
-        </table>
-
-        <div style="padding:16px;background:#f9fafb;border-radius:8px;max-width:400px">
-          <div style="font-weight:600;margin-bottom:12px">Create User</div>
-          <div style="margin-bottom:8px">
-            <label style="display:block;font-size:13px;margin-bottom:4px">Email</label>
-            <input id="auth-email" type="email" value="\${esc(email)}" placeholder="user@example.com"
-              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
-          </div>
-          <div style="margin-bottom:12px">
-            <label style="display:block;font-size:13px;margin-bottom:4px">Password</label>
-            <input id="auth-password" type="password" value="\${esc(password)}" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
-              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
-          </div>
-          <button id="auth-submit"
-            style="padding:8px 16px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px">
-            Create User
-          </button>
-        </div>
-      </div>\`;
-
-    container.querySelector('#auth-email').addEventListener('input', e => { email = e.target.value; });
-    container.querySelector('#auth-password').addEventListener('input', e => { password = e.target.value; });
-    container.querySelector('#auth-submit').addEventListener('click', async () => {
-      if (!email || !password) { message = 'Error: Email and password required'; draw(); return; }
-      const { status, body: j } = await apiJson('/auth/v1/signup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password })
-      });
-      if (j.error) { message = \`Error: \${j.error.message}\`; draw(); return; }
-      if (status >= 400) { message = \`Error: HTTP \${status}\`; draw(); return; }
-      message = \`Created user: \${email}\`; email = ''; password = '';
-      await loadUsers(); draw();
-    });
-  };
-
-  await loadUsers();
-  draw();
-}
-`;
-var init_auth2 = () => {};
-
-// studio/realtime.js
-var realtime_default = `import { esc } from './util.js';
-
-export function render(container) {
-  let ws = null, events = [], connected = false;
-
-  const draw = () => {
-    const scroller = container.querySelector('#rt-events');
-    const scrollTop = scroller ? scroller.scrollTop : 0;
-    container.innerHTML = \`
-      <div style="height:100%;display:flex;flex-direction:column">
-        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
-          <div style="font-size:20px;font-weight:700">Realtime Events</div>
-          <span style="padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;background:\${connected?'#d1fae5':'#fee2e2'};color:\${connected?'#065f46':'#991b1b'}">
-            \${connected ? 'Connected' : 'Disconnected'}
-          </span>
-          <button id="rt-clear" style="margin-left:auto;padding:4px 12px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px">Clear</button>
-          <button id="rt-toggle" style="padding:4px 12px;background:\${connected?'#fee2e2':'#d1fae5'};border:1px solid \${connected?'#fca5a5':'#6ee7b7'};border-radius:6px;cursor:pointer;font-size:13px">
-            \${connected ? 'Disconnect' : 'Connect'}
-          </button>
-          <input id="rt-table" placeholder="table name" aria-label="Table name to subscribe" style="padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px" />
-          <button id="rt-subscribe" style="padding:4px 12px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;cursor:pointer;font-size:13px">Subscribe</button>
-        </div>
-        <div id="rt-events" style="flex:1;overflow:auto;background:#0f172a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px">
-          \${events.length === 0 ? '<div style="color:#475569">Waiting for events...</div>' :
-            events.map(e => \`<div style="margin-bottom:6px;color:#e2e8f0">
-              <span style="color:#64748b">\${e.ts}</span>
-              <span style="color:\${e.type==='INSERT'?'#34d399':e.type==='UPDATE'?'#fbbf24':e.type==='DELETE'?'#f87171':'#a78bfa'};margin:0 6px">\${e.type}</span>
-              <span style="color:#7dd3fc">\${esc(e.table||'*')}</span>
-              <span style="color:#94a3b8;margin-left:6px">\${esc(JSON.stringify(e.payload))}</span>
-            </div>\`).join('')}
-        </div>
-      </div>\`;
-
-    const restored = container.querySelector('#rt-events');
-    if (restored) restored.scrollTop = scrollTop;
-    container.querySelector('#rt-clear').addEventListener('click', () => { events = []; draw(); });
-    container.querySelector('#rt-toggle').addEventListener('click', () => {
-      if (connected) disconnect(); else connect();
-    });
-    container.querySelector('#rt-subscribe')?.addEventListener('click', () => {
-      const input = container.querySelector('#rt-table');
-      const t = input?.value.trim();
-      if (!t || !ws) return;
-      ws.send(JSON.stringify({ type: 'subscribe', table: t }));
-      input.value = '';
-    });
-  };
-
-  const subscribeToTables = async () => {
-    const r = await fetch('/studio/api/tables');
-    if (!r.ok) return;
-    const j = await r.json();
-    const tables = (j.data || []).filter(t => !t.startsWith('_'));
-    if (!ws) return;
-    for (const t of tables) { if (!ws) return; ws.send(JSON.stringify({ type: 'subscribe', table: t })); }
-  };
-
-  const connect = () => {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(\`\${proto}//\${location.host}/realtime/v1/websocket\`);
-    ws.onopen = () => {
-      connected = true;
-      subscribeToTables();
-      draw();
-    };
-    ws.onmessage = e => {
-      try {
-        const msg = JSON.parse(e.data);
-        events.unshift({
-          ts: new Date().toLocaleTimeString(),
-          type: msg.eventType || msg.event,
-          table: msg.table || '',
-          payload: msg.new || msg.old || msg
-        });
-        if (events.length > 200) events = events.slice(0, 200);
-        draw();
-      } catch {}
-    };
-    ws.onclose = () => { connected = false; ws = null; draw(); };
-    ws.onerror = () => { connected = false; draw(); };
-  };
-
-  const disconnect = () => { if (ws) { ws.close(); ws = null; } connected = false; draw(); };
-
-  draw();
-  connect();
-  return () => disconnect();
-}
-`;
-var init_realtime2 = () => {};
-
-// studio/settings.js
-var settings_default = `import { esc } from './util.js';
-
-export async function render(container) {
-  let config = null, error = null;
-
-  const r = await fetch('/studio/config');
-  if (r.ok) { const j = await r.json(); config = j.data || j; }
-  else { error = 'Failed to load config'; }
-
-  const origin = location.origin;
-
-  container.innerHTML = \`
-    <div>
-      <div style="font-size:20px;font-weight:700;margin-bottom:16px">Settings</div>
-      \${error ? \`<div style="color:#ef4444;margin-bottom:12px">\${esc(error)}</div>\` : ''}
-      \${config ? \`
-        <div style="margin-bottom:24px">
-          <div style="font-weight:600;margin-bottom:8px">Server Configuration</div>
-          <table style="border-collapse:collapse;font-size:13px;min-width:400px">
-            <thead><tr style="background:#f9fafb">
-              <th style="text-align:left;padding:8px 12px;border:1px solid #e5e7eb">Key</th>
-              <th style="text-align:left;padding:8px 12px;border:1px solid #e5e7eb">Value</th>
-            </tr></thead>
-            <tbody>
-              \${Object.entries(config).map(([k,v]) => \`<tr>
-                <td style="padding:8px 12px;border:1px solid #e5e7eb;font-family:monospace;font-weight:600">\${esc(k)}</td>
-                <td style="padding:8px 12px;border:1px solid #e5e7eb;font-family:monospace">\${esc(v)}</td>
-              </tr>\`).join('')}
-            </tbody>
-          </table>
-        </div>
-      \` : ''}
-
-      <div style="margin-bottom:24px">
-        <div style="font-weight:600;margin-bottom:8px">SDK Quick Start</div>
-        <pre style="background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;font-size:12px;overflow:auto"><code>import { createClient } from 'busybase';
-
-const db = createClient('\${origin}', 'your-anon-key');
-
-// Email auth
-const { data: { user } } = await db.auth.signUp({ email: 'user@example.com', password: 'password' });
-const { data: { session } } = await db.auth.signInWithPassword({ email: 'user@example.com', password: 'password' });
-
-// CRUD
-const { data } = await db.from('todos').select('*');
-await db.from('todos').insert({ id: crypto.randomUUID(), title: 'Hello' });
-await db.from('todos').update({ title: 'Updated' }).eq('id', '...');
-await db.from('todos').delete().eq('id', '...');
-
-// Realtime
-db.channel('changes')
-  .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'todos' }, row => console.log('New:', row))
-  .subscribe();</code></pre>
-      </div>
-
-      <div>
-        <div style="font-weight:600;margin-bottom:8px">Embedded Mode</div>
-        <pre style="background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;font-size:12px;overflow:auto"><code>import { createEmbedded } from 'busybase/embedded';
-
-const db = await createEmbedded({ dir: './data' });
-const { data } = await db.from('items').select('*');</code></pre>
-      </div>
-    </div>\`;
-}
-`;
-var init_settings = () => {};
-
-// studio/sql.js
-var sql_default = `import { esc, display } from './util.js';
-
-export async function render(container) {
-  let tables = [], selected = '', filter = '', rows = [], cols = [], error = null, loading = false;
-
-  const loadTables = async () => {
-    const r = await fetch('/studio/api/tables');
-    if (!r.ok) return;
-    const j = await r.json();
-    tables = (j.data || []).filter(t => !t.startsWith('_'));
-    if (tables.length > 0 && !selected) selected = tables[0];
-  };
-
-  const runQuery = async () => {
-    if (!selected) return;
-    loading = true; error = null; draw();
-    const rawFilter = filter.trim().replace(/^\\?/, '');
-    const url = rawFilter ? \`/rest/v1/\${encodeURIComponent(selected)}?\${rawFilter}\` : \`/rest/v1/\${encodeURIComponent(selected)}\`;
-    const r = await fetch(encodeURI(url));
-    const j = await r.json().catch(() => ({}));
-    if (j.error) { error = j.error.message; rows = []; cols = []; }
-    else if (!r.ok) { error = \`HTTP \${r.status}\`; rows = []; cols = []; }
-    else {
-      rows = j.data || [];
-      cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
-    }
-    loading = false; draw();
-  };
-
-  const draw = () => {
-    container.innerHTML = \`
-      <div>
-        <div style="font-size:20px;font-weight:700;margin-bottom:16px">Query</div>
-        <div style="display:flex;gap:8px;margin-bottom:12px;align-items:flex-end">
-          <div>
-            <label style="display:block;font-size:12px;color:#6b7280;margin-bottom:4px">Table</label>
-            <select id="sql-table" style="padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;min-width:160px">
-              \${tables.map(t => \`<option value="\${esc(t)}" \${t===selected?'selected':''}>\${esc(t)}</option>\`).join('')}
-            </select>
-          </div>
-          <div style="flex:1">
-            <label style="display:block;font-size:12px;color:#6b7280;margin-bottom:4px">Filter (e.g. eq.name=Alice)</label>
-            <input id="sql-filter" value="\${esc(filter)}" placeholder="eq.status=active"
-              style="width:100%;padding:8px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;box-sizing:border-box" />
-          </div>
-          <button id="sql-run" style="padding:8px 20px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px;white-space:nowrap">
-            \${loading ? 'Running...' : 'Run'}
-          </button>
-        </div>
-        \${error ? \`<div style="padding:8px 12px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:12px;font-size:13px">Error: \${esc(error)}</div>\` : ''}
-        \${rows.length === 0 && !error ? '<div style="color:#6b7280;font-size:13px">No results. Select a table and click Run.</div>' : ''}
-        \${rows.length > 0 ? \`
-          <div style="overflow:auto">
-            <div style="font-size:12px;color:#6b7280;margin-bottom:6px">\${rows.length} row\${rows.length===1?'':'s'}</div>
-            <table style="width:100%;border-collapse:collapse;font-size:12px">
-              <thead><tr style="background:#f9fafb">
-                \${cols.map(c => \`<th style="text-align:left;padding:6px 8px;border:1px solid #e5e7eb;white-space:nowrap">\${esc(c)}</th>\`).join('')}
-              </tr></thead>
-              <tbody>
-                \${rows.map(row => \`<tr>\${cols.map(c => \`<td style="padding:6px 8px;border:1px solid #e5e7eb;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\${esc(display(row[c]))}</td>\`).join('')}</tr>\`).join('')}
-              </tbody>
-            </table>
-          </div>
-        \` : ''}
-      </div>\`;
-
-    container.querySelector('#sql-table')?.addEventListener('change', e => { selected = e.target.value; });
-    container.querySelector('#sql-filter')?.addEventListener('input', e => { filter = e.target.value; });
-    container.querySelector('#sql-filter')?.addEventListener('keydown', e => { if (e.key === 'Enter') runQuery(); });
-    container.querySelector('#sql-run')?.addEventListener('click', runQuery);
-  };
-
-  await loadTables();
-  draw();
-}
-`;
-var init_sql = () => {};
-
-// studio/tables.js
-var tables_default = `import { esc, display, parseCell } from './util.js';
-
-const BASE = '/rest/v1';
-
-async function fetchTables() {
-  const r = await fetch('/studio/api/tables');
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
-  return (j.data || []).filter(t => !t.startsWith('_'));
-}
-
-async function fetchRows(table) {
-  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?count=exact&limit=1000\`);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error?.message || \`HTTP \${r.status}\`);
-  return j.data || [];
-}
-
-async function deleteRow(table, id) {
-  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?eq.id=\${encodeURIComponent(id)}\`, { method: 'DELETE' });
-  const j = await r.json().catch(() => ({}));
-  return j.error ? j.error.message : null;
-}
-
-async function addRow(table, row) {
-  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}\`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(row)
-  });
-  const j = await r.json().catch(() => ({}));
-  return j.error ? j.error.message : null;
-}
-
-async function updateRow(table, id, key, value) {
-  const r = await fetch(\`\${BASE}/\${encodeURIComponent(table)}?eq.id=\${encodeURIComponent(id)}\`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ [key]: value })
-  });
-  const j = await r.json().catch(() => ({}));
-  return j.error ? j.error.message : null;
-}
-
-export async function render(container) {
-  let tables = [], selected = null, rows = [], editCell = null, newRow = {}, message = '';
-
-  const refresh = async () => {
-    if (!selected) return;
-    try { rows = await fetchRows(selected); }
-    catch (e) { message = \`Failed to load rows: \${e.message}\`; rows = []; }
-  };
-
-  const draw = () => {
-    const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
-    container.innerHTML = \`
-      <div style="display:flex;gap:12px;height:100%">
-        <div style="width:180px;border-right:1px solid #e5e7eb;padding-right:12px">
-          <div style="font-weight:600;margin-bottom:8px">Tables</div>
-          \${tables.map(t => \`<div data-table="\${esc(t)}" style="cursor:pointer;padding:4px 8px;border-radius:6px;background:\${t===selected?'#6366f1':'transparent'};color:\${t===selected?'#fff':'inherit'}">\${esc(t)}</div>\`).join('')}
-        </div>
-        <div style="flex:1;overflow:auto">
-          \${!selected ? '<div style="color:#6b7280">Select a table</div>' + (message ? \`<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">\${esc(message)}</div>\` : '') : \`
-            <div style="font-weight:600;margin-bottom:8px">\${esc(selected)} <span style="font-size:12px;color:#6b7280">(\${rows.length} rows)</span></div>
-            \${message ? \`<div style="padding:6px 10px;background:#fee2e2;color:#991b1b;border-radius:6px;margin-bottom:8px;font-size:13px">\${esc(message)}</div>\` : ''}
-            \${rows.length === 0 ? '<div style="color:#6b7280">No rows</div>' : \`
-              <table style="width:100%;border-collapse:collapse;font-size:13px">
-                <thead><tr style="background:#f9fafb">\${cols.map(c=>\`<th style="text-align:left;padding:6px 8px;border:1px solid #e5e7eb">\${esc(c)}</th>\`).join('')}<th style="border:1px solid #e5e7eb">Actions</th></tr></thead>
-                <tbody>\${rows.map(row => \`<tr>\${cols.map(c => {
-                  const isEdit = editCell && editCell.id === row.id && editCell.col === c;
-                  return \`<td style="padding:4px 8px;border:1px solid #e5e7eb" data-row="\${esc(row.id)}" data-col="\${esc(c)}">
-                    \${isEdit ? \`<input value="\${esc(display(row[c]))}" data-save="\${esc(row.id)}" data-key="\${esc(c)}" style="width:100%;border:1px solid #6366f1;border-radius:3px;padding:2px 4px" />\` : \`<span data-edit="\${esc(row.id)}" data-editcol="\${esc(c)}" style="cursor:pointer">\${esc(display(row[c]))}</span>\`}
-                  </td>\`;
-                }).join('')}<td style="padding:4px 8px;border:1px solid #e5e7eb"><button data-del="\${esc(row.id)}" style="color:#ef4444;background:none;border:none;cursor:pointer">Delete</button></td></tr>\`).join('')}</tbody>
-              </table>
-            \`}
-            <div style="margin-top:16px;padding:12px;background:#f9fafb;border-radius:8px">
-              <div style="font-weight:600;margin-bottom:8px">Add Row</div>
-              \${cols.filter(c=>c!=='id'&&c!=='vector').map(c=>\`<input placeholder="\${esc(c)}" data-newkey="\${esc(c)}" value="\${esc(newRow[c]||'')}" style="margin:4px;padding:6px 8px;border:1px solid #e5e7eb;border-radius:6px" />\`).join('')}
-              <button data-addrow="1" style="margin:4px;padding:6px 12px;background:#6366f1;color:#fff;border:none;border-radius:6px;cursor:pointer">Add</button>
-            </div>
-          \`}
-        </div>
-      </div>\`;
-
-    container.querySelectorAll('[data-table]').forEach(el => el.addEventListener('click', async () => {
-      selected = el.dataset.table; editCell = null; newRow = {}; message = ''; await refresh(); draw();
-    }));
-    container.querySelectorAll('[data-del]').forEach(el => el.addEventListener('click', async () => {
-      message = await deleteRow(selected, el.dataset.del) || '';
-      await refresh(); draw();
-    }));
-    container.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', () => {
-      editCell = { id: el.dataset.edit, col: el.dataset.editcol }; draw();
-    }));
-    container.querySelectorAll('[data-save]').forEach(inp => {
-      let saving = false;
-      const save = async () => {
-        if (saving) return;
-        saving = true;
-        const original = rows.find(r => String(r.id) === inp.dataset.save)?.[inp.dataset.key];
-        message = await updateRow(selected, inp.dataset.save, inp.dataset.key, parseCell(inp.value, original)) || '';
-        await refresh(); editCell = null; draw();
-      };
-      inp.addEventListener('blur', save);
-      inp.addEventListener('keydown', e => {
-        if (e.key === 'Enter') save();
-        if (e.key === 'Escape') { saving = true; editCell = null; inp.blur(); draw(); }
-      });
-    });
-    container.querySelectorAll('[data-newkey]').forEach(inp => inp.addEventListener('input', () => { newRow[inp.dataset.newkey] = inp.value; }));
-    container.querySelector('[data-addrow]')?.addEventListener('click', async () => {
-      if (!selected) return;
-      message = await addRow(selected, { id: crypto.randomUUID(), ...newRow }) || '';
-      await refresh(); if (!message) newRow = {}; draw();
-    });
-  };
-
-  try {
-    tables = await fetchTables();
-    if (tables.length && !selected) { selected = tables[0]; await refresh(); }
-  } catch (e) { message = \`Failed to load tables: \${e.message}\`; }
-  draw();
-}
-`;
-var init_tables = () => {};
-
-// studio/util.js
-var util_default = `export function display(v) {
-  if (v === null || v === undefined) return '';
-  return typeof v === 'object' ? JSON.stringify(v) : String(v);
-}
-
-export function parseCell(input, original) {
-  if (typeof original === 'string' || original === undefined) return input;
-  if (input === '' && original === null) return null;
-  try { return JSON.parse(input); } catch { return input; }
-}
-
-export function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-export async function apiJson(url, opts) {
-  const r = await fetch(url, opts);
-  const body = await r.json().catch(() => ({}));
-  return { status: r.status, ok: r.ok, body };
-}
-`;
-var init_util = () => {};
-
 // src/gui.html
 var gui_default = `<!DOCTYPE html>
 <html lang="en">
@@ -5612,7 +5048,16 @@ setInterval(() => { if (!document.hidden) checkHealth(); }, 15000);
 setInterval(() => { if (!document.hidden && ["overview", "realtime", "users"].includes(S.route.page) && !S.menu && !S.dialog) render(); }, 2000);
 setInterval(maybeRefresh, 30 * 60 * 1000);
 
+const adoptUrlToken = () => {
+  const url = new URL(location.href), token = url.searchParams.get("token")?.trim();
+  if (token === undefined) return;
+  url.searchParams.delete("token");
+  history.replaceState(null, "", url.pathname + url.search + url.hash);
+  if (token) { S.studioToken = token; LS.set("studioToken", token); }
+};
+
 const boot = async () => {
+  adoptUrlToken();
   applyTheme();
   document.documentElement.classList.toggle("compact", S.density === "compact");
   S.route = parseRoute();
@@ -6249,7 +5694,7 @@ var docs_default = `<!DOCTYPE html>
       <ul class="sidebar-items">
         <li><a href="#vector-search">Vector Search</a></li>
         <li><a href="#realtime">Realtime (WebSocket)</a></li>
-        <li><a href="#studio">Studio UI</a></li>
+        <li><a href="#studio">Admin dashboard</a></li>
         <li><a href="#embedded">Embedded Mode</a></li>
         <li><a href="#hooks">Hooks System</a></li>
         <li><a href="#email-smtp">Email / SMTP</a></li>
@@ -6982,19 +6427,21 @@ db.removeAllChannels();</code></pre>
 
     <!-- \u2500\u2500 Studio UI \u2500\u2500 -->
     <div class="doc-section" id="studio">
-      <h2>Studio UI</h2>
-      <p>BusyBase includes a zero-dependency browser UI served directly from the running server. Access it at <code>http://localhost:54321/studio</code>.</p>
+      <h2>Admin dashboard</h2>
+      <p>BusyBase includes a self-contained admin dashboard (no CDN, works offline) served directly from the running server at <code>http://localhost:54321/</code>, <code>/gui</code> and the token-gated <code>/studio/</code>. Opening <code>/studio/?token=&lt;BUSYBASE_STUDIO_TOKEN&gt;</code> saves the token in the browser and removes it from the address bar.</p>
 
-      <h3>Panels</h3>
+      <h3>Pages</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Panel</th><th>Description</th></tr></thead>
+          <thead><tr><th>Page</th><th>Description</th></tr></thead>
           <tbody>
-            <tr><td><strong>Tables</strong></td><td>Browse all tables, view rows, inline edit cells, add/delete rows</td></tr>
-            <tr><td><strong>Auth</strong></td><td>List users from <code>_users</code>, create new users via signup form</td></tr>
-            <tr><td><strong>Realtime</strong></td><td>Live event log \u2014 see INSERT/UPDATE/DELETE events in real time via WebSocket</td></tr>
-            <tr><td><strong>SQL</strong></td><td>Query panel with table dropdown and filter syntax input</td></tr>
-            <tr><td><strong>Settings</strong></td><td>View current config (env vars, no secrets exposed) and SDK usage snippet</td></tr>
+            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets</td></tr>
+            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
+            <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
+            <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
+            <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
+            <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
           </tbody>
         </table>
       </div>
@@ -7004,8 +6451,10 @@ db.removeAllChannels();</code></pre>
         <table>
           <thead><tr><th>Route</th><th>Response</th></tr></thead>
           <tbody>
-            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code></td></tr>
-            <tr><td><code>GET /studio/*.js</code></td><td>Serves panel JavaScript modules</td></tr>
+            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
+            <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
+            <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
             <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
             <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>
@@ -8042,7 +7491,7 @@ footer{padding:2.5rem 2rem;max-width:1100px;margin:0 auto;display:flex;align-ite
     <div class="card"><div class="card-icon">&#128268;</div><div class="card-title">Drop-in Supabase SDK</div><div class="card-desc">Same .from().select().eq() API. One-line URL change to migrate.</div><span class="tag">Supabase JS v2</span></div>
     <div class="card"><div class="card-icon">&#128273;</div><div class="card-title">Keypair Auth</div><div class="card-desc">Anonymous-first Ed25519 WebCrypto auth. No passwords needed.</div><span class="tag">WebCrypto</span></div>
     <div class="card"><div class="card-icon">&#129504;</div><div class="card-title">Vector Search</div><div class="card-desc">Store embeddings, query by cosine similarity. Works with any model.</div><span class="tag">native cosine (libSQL)</span></div>
-    <div class="card"><div class="card-icon">&#128295;</div><div class="card-title">Studio UI</div><div class="card-desc">Built-in browser UI at /studio \u2014 browse tables, manage users, watch realtime events.</div><span class="tag">/studio</span></div>
+    <div class="card"><div class="card-icon">&#128295;</div><div class="card-title">Admin dashboard</div><div class="card-desc">Built-in, offline-ready dashboard \u2014 spreadsheet-style table editor, users, realtime inspector, API explorer, command palette.</div><span class="tag">/</span></div>
     <div class="card"><div class="card-icon">&#128193;</div><div class="card-title">File-Based Storage</div><div class="card-desc">Single SQLite file. Back up with cp -r. No migrations.</div><span class="tag">libSQL &middot; SQLite</span></div>
     <div class="card"><div class="card-icon">&#9889;</div><div class="card-title">Realtime Events</div><div class="card-desc">WebSocket subscriptions for INSERT, UPDATE, DELETE. Supabase-compatible channel API.</div><span class="tag">WebSocket</span></div>
     <div class="card"><div class="card-icon">&#128230;</div><div class="card-title">Embedded Mode</div><div class="card-desc">Run in-process with no HTTP server. Same API for CLI tools, desktop apps, serverless.</div><span class="tag">busybase/embedded</span></div>
@@ -8066,8 +7515,8 @@ const { data } = await db.from('todos').insert({ title: 'Buy milk', done: false 
 const { data: todos } = await db.from('todos').select('*').eq('done', false);
 await db.from('todos').update({ done: true }).eq('title', 'Buy milk');
 
-# 4. Open Studio UI
-open http://localhost:54321/studio</pre>
+# 4. Open the admin dashboard
+open http://localhost:54321/</pre>
 </section>
 <hr><section id="auth">
   <div class="label">Authentication</div>
@@ -8172,7 +7621,7 @@ await db.auth.signUp({ email: 'a@b.com', password: 'pass' });</pre>
       <tr><td>Vector search</td><td><span class="ok">&#10003;</span></td><td><span class="half">~ (pgvector)</span></td><td><span class="no">&#10007;</span></td></tr>
       <tr><td>Ed25519 keypair auth</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="no">&#10007;</span></td></tr>
       <tr><td>File-based storage</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
-      <tr><td>Built-in Studio UI</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td></tr>
+      <tr><td>Built-in admin dashboard</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td></tr>
       <tr><td>Zero config startup</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="ok">&#10003;</span></td></tr>
       <tr><td>Realtime (WebSocket)</td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td><td><span class="ok">&#10003;</span></td></tr>
       <tr><td>Embedded (in-process) mode</td><td><span class="ok">&#10003;</span></td><td><span class="no">&#10007;</span></td><td><span class="no">&#10007;</span></td></tr>
@@ -8199,7 +7648,7 @@ await db.auth.signUp({ email: 'a@b.com', password: 'pass' });</pre>
 var init_docs2 = () => {};
 
 // src/server.ts
-var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUEST_BODY_SIZE, db, mime, ext = (p) => p.slice(p.lastIndexOf(".")) || "", assetText = (v) => v, studioFiles, isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127.")), studioAuthorized = (req, searchParams, ip) => {
+var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUEST_BODY_SIZE, db, assetText = (v) => v, isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127.")), studioAuthorized = (req, searchParams, ip) => {
   if (STUDIO_TOKEN) {
     const bearer = bearerToken(req);
     const qtoken = searchParams.get("token");
@@ -8230,13 +7679,6 @@ var init_server = __esm(async () => {
   init_db();
   init_compat();
   init_studio_api();
-  init_studio();
-  init_auth2();
-  init_realtime2();
-  init_settings();
-  init_sql();
-  init_tables();
-  init_util();
   init_gui();
   init_docs();
   init_docs2();
@@ -8258,25 +7700,6 @@ var init_server = __esm(async () => {
   await initAuthTables(db);
   setInterval(() => sweepExpired(), 5 * 60000).unref();
   setInterval(() => restRateLimiter.sweep(), 5 * 60000).unref();
-  mime = {
-    ".js": "text/javascript",
-    ".html": "text/html",
-    ".css": "text/css",
-    ".json": "application/json",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-    ".woff2": "font/woff2"
-  };
-  studioFiles = {
-    "index.html": assetText(studio_default),
-    "auth.js": assetText(auth_default),
-    "realtime.js": assetText(realtime_default),
-    "settings.js": assetText(settings_default),
-    "sql.js": assetText(sql_default),
-    "tables.js": assetText(tables_default),
-    "util.js": assetText(util_default)
-  };
   server = Bun.serve({
     ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
     maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
@@ -8357,7 +7780,7 @@ var init_server = __esm(async () => {
           const res = await handleRestDefault(table, req, restParams, B, ip);
           return wantsPostgrest(req) ? toPostgrest(req, res) : res;
         }
-        if (pathname === "/studio" || pathname === "/studio/" || pathname.startsWith("/studio/")) {
+        if (pathname === "/studio" || pathname.startsWith("/studio/")) {
           if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
             return err("Studio access requires a valid token", 401);
         }
@@ -8391,18 +7814,10 @@ var init_server = __esm(async () => {
           });
         }
         if (pathname === "/studio/") {
-          return new Response(studioFiles["index.html"], { headers: { "Content-Type": "text/html", ...cors } });
+          return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
         }
-        if (pathname.startsWith("/studio/")) {
-          const name = pathname.slice(8);
-          const asset = studioFiles[name];
-          if (asset && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..")) {
-            return new Response(asset, {
-              headers: { "Content-Type": mime[ext(name)] || "application/octet-stream", ...cors }
-            });
-          }
+        if (pathname.startsWith("/studio/"))
           return err("Not found", 404);
-        }
         const staticRoutes = {
           "/": assetText(gui_default),
           "/gui": assetText(gui_default),

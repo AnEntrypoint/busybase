@@ -427,7 +427,7 @@ Filters can be written BusyBase-style (`?eq.title=Buy%20milk`) or PostgREST-styl
 
 ## Admin Dashboard
 
-Open `http://localhost:54321/` once the server runs. The dashboard is a single self-contained page (no CDN, works offline) with:
+Open `http://localhost:54321/` once the server runs (it is also served at `/gui` and, behind the studio token, at `/studio/`; `/studio/?token=…` saves the token in the browser). The dashboard is a single self-contained page (no CDN, works offline) with:
 
 - **Overview** — table and user counts, a sign-ups chart, row counts per table, a live change feed and copy-ready client snippets.
 - **Table editor** — search, a filter builder, multi-column sort, resizable/hideable columns, exact pagination, spreadsheet keyboard navigation (arrows, `Enter` to edit, type to start editing, `Space` to select), typed inline edits with undo, a row panel for JSON and long text, bulk delete with undo, CSV/JSON import (drag a file onto the table; insert or upsert by id) and export, live updates, and an **API** tab that turns the current view into SDK, supabase-js or cURL code. The view (filters, sort, page) lives in the URL, so it can be bookmarked and shared.

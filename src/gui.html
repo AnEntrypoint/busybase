@@ -3129,7 +3129,16 @@ setInterval(() => { if (!document.hidden) checkHealth(); }, 15000);
 setInterval(() => { if (!document.hidden && ["overview", "realtime", "users"].includes(S.route.page) && !S.menu && !S.dialog) render(); }, 2000);
 setInterval(maybeRefresh, 30 * 60 * 1000);
 
+const adoptUrlToken = () => {
+  const url = new URL(location.href), token = url.searchParams.get("token")?.trim();
+  if (token === undefined) return;
+  url.searchParams.delete("token");
+  history.replaceState(null, "", url.pathname + url.search + url.hash);
+  if (token) { S.studioToken = token; LS.set("studioToken", token); }
+};
+
 const boot = async () => {
+  adoptUrlToken();
   applyTheme();
   document.documentElement.classList.toggle("compact", S.density === "compact");
   S.route = parseRoute();

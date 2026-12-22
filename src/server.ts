@@ -5,13 +5,6 @@ import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
 import { wantsPostgrest, wantsGotrue, toPostgrest, toGotrue } from './compat.ts';
 import { handleStudioApi } from './studio-api.ts';
-import studioIndex from '../studio/index.html' with { type: 'text' };
-import studioAuth from '../studio/auth.js' with { type: 'text' };
-import studioRealtime from '../studio/realtime.js' with { type: 'text' };
-import studioSettings from '../studio/settings.js' with { type: 'text' };
-import studioSql from '../studio/sql.js' with { type: 'text' };
-import studioTables from '../studio/tables.js' with { type: 'text' };
-import studioUtil from '../studio/util.js' with { type: 'text' };
 import guiPage from './gui.html' with { type: 'text' };
 import docsPage from '../docs/docs.html' with { type: 'text' };
 import sitePage from '../docs/index.html' with { type: 'text' };
@@ -36,29 +29,7 @@ await initAuthTables(db);
 setInterval(() => sweepExpired(), 5 * 60_000).unref();
 setInterval(() => restRateLimiter.sweep(), 5 * 60_000).unref();
 
-const mime: Record<string, string> = {
-  '.js': 'text/javascript',
-  '.html': 'text/html',
-  '.css': 'text/css',
-  '.json': 'application/json',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-};
-const ext = (p: string) => p.slice(p.lastIndexOf('.')) || '';
-
 const assetText = (v: unknown): string => v as string;
-
-const studioFiles: Record<string, string> = {
-  'index.html': assetText(studioIndex),
-  'auth.js': assetText(studioAuth),
-  'realtime.js': assetText(studioRealtime),
-  'settings.js': assetText(studioSettings),
-  'sql.js': assetText(studioSql),
-  'tables.js': assetText(studioTables),
-  'util.js': assetText(studioUtil),
-};
 
 const isLoopback = (ip: string | null | undefined): boolean =>
   !!ip && (ip === '::1' || ip === '::ffff:127.0.0.1' || ip.startsWith('127.'));
@@ -150,7 +121,7 @@ const server = Bun.serve({
       return wantsPostgrest(req) ? toPostgrest(req, res) : res;
     }
 
-    if (pathname === '/studio' || pathname === '/studio/' || pathname.startsWith('/studio/')) {
+    if (pathname === '/studio' || pathname.startsWith('/studio/')) {
       if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
         return err('Studio access requires a valid token', 401);
     }
@@ -189,19 +160,10 @@ const server = Bun.serve({
     }
 
     if (pathname === '/studio/') {
-      return new Response(studioFiles['index.html'], { headers: { 'Content-Type': 'text/html', ...cors } });
+      return new Response(assetText(guiPage), { headers: { 'Content-Type': 'text/html', ...cors } });
     }
 
-    if (pathname.startsWith('/studio/')) {
-      const name = pathname.slice(8);
-      const asset = studioFiles[name];
-      if (asset && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes('..')) {
-        return new Response(asset, {
-          headers: { 'Content-Type': mime[ext(name)] || 'application/octet-stream', ...cors },
-        });
-      }
-      return err('Not found', 404);
-    }
+    if (pathname.startsWith('/studio/')) return err('Not found', 404);
 
     const staticRoutes: Record<string, string> = {
       '/': assetText(guiPage),

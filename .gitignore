@@ -36,3 +36,4 @@ busybase-test
 src/*.js
 # gm run logs
 runs/
+.gm/run-code/
