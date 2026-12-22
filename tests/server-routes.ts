@@ -66,7 +66,10 @@ async function run() {
       (res.headers.get("Content-Type") || "").includes("text/html"),
       "GET /studio/ Content-Type is HTML"
     );
-    await res.text();
+    const studioBody = await res.text();
+    const guiBody = await (await fetch(`${BASE}/gui`)).text();
+    assert(studioBody === guiBody, "GET /studio/ serves the same admin GUI as /gui");
+    assert(studioBody.includes("adoptUrlToken"), "The GUI adopts a ?token= from its own URL");
   }
 
    
@@ -104,11 +107,7 @@ async function run() {
    
   {
     const res = await fetch(`${BASE}/studio/tables.js`);
-    assert(res.status === 200, "GET /studio/tables.js → 200");
-    assert(
-      (res.headers.get("Content-Type") || "").includes("javascript"),
-      "GET /studio/tables.js Content-Type is JavaScript"
-    );
+    assert(res.status === 404, "Retired studio panel /studio/tables.js → 404", `got ${res.status}`);
     await res.text();
   }
 
@@ -280,6 +279,9 @@ async function run() {
     assert(noToken.status === 401, "Studio without token → 401", `got ${noToken.status}`);
     const qToken = await fetch(`${TOKEN_BASE}/studio/?token=s3cret`);
     assert(qToken.status === 200, "Studio with ?token → 200", `got ${qToken.status}`);
+    assert((await qToken.text()).includes("adoptUrlToken"), "Token-gated /studio/ serves the GUI");
+    const redirect = await fetch(`${TOKEN_BASE}/studio?token=s3cret`, { redirect: "manual" });
+    assert(redirect.status === 301 && redirect.headers.get("Location") === "/studio/?token=s3cret", "/studio redirect keeps the token", `${redirect.status} ${redirect.headers.get("Location")}`);
     const bearer = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer s3cret" } });
     assert(bearer.status === 200, "Studio API with bearer token → 200", `got ${bearer.status}`);
     const wrong = await fetch(`${TOKEN_BASE}/studio/api/users`, { headers: { Authorization: "Bearer nope" } });

@@ -72,22 +72,11 @@ Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it
 
 ## Studio
 
-BusyBase Studio is a zero-dependency browser UI served directly from the running server at `/studio`.
-
-### Studio Files (studio/)
-- `index.html` — Shell: sidebar nav (Tables/Auth/Realtime/SQL/Settings), dynamically loads panel modules into `#app` via ES module imports. No build step.
-- `tables.js` — Table browser: lists tables via `/studio/api/tables`, shows rows, supports inline cell edit, add row, delete row. Object/array cells render as JSON; an edit to a non-string cell is JSON-parsed (`parseCell` in `util.js`) so numbers, booleans and JSON keep their type.
-- `auth.js` — User management: lists users from `/studio/api/users`, create user form posting to `/auth/v1/signup`.
-- `realtime.js` — Live event log: WebSocket connection to `/realtime/v1/websocket`, scrolling log of INSERT/UPDATE/DELETE events with timestamp and payload.
-- `sql.js` — Query panel: table dropdown, SQL WHERE clause input, Run button, results table.
-- `settings.js` — Config viewer: fetches `/studio/config`, shows env var table and SDK usage snippet.
-
-Panels may return a cleanup function from `render(container)`; the shell calls it before switching panels (the realtime panel returns its disconnect). Shared helpers (`esc`, `apiJson`) live in `studio/util.js`.
+`/studio/` serves the admin GUI (`src/gui.html`, see below), gated like every `/studio*` route. The older five-panel Studio (`studio/*.js`) was retired in its favour.
 
 ### Studio Server Routes (server.ts)
-- `GET /studio` — 301 redirects to `/studio/` (its panel modules resolve relative imports against the request URL, so the trailing slash is required)
-- `GET /studio/` — serves `studio/index.html`
-- `GET /studio/*.js` — serves studio JS panel files
+- `GET /studio` — 301 redirects to `/studio/`, keeping the query string (so `?token=` survives)
+- `GET /studio/` — serves the admin GUI; any other non-API `/studio/*` path is 404
 - `GET /studio/config` — returns `{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
 - `GET /studio/api/tables` — returns `{ data: string[] }` of all table names via `tableNames()` from db.ts
 - `GET /studio/api/users` — returns `{ data }` of all `_users` rows with `pw` and `pubkey` stripped (`clean()`); gated like every `/studio*` route
@@ -95,13 +84,13 @@ Panels may return a cleanup function from `render(container)`; the shell calls i
 
 ## GUI
 
-`src/gui.html`, served at `/` and `/gui` (server.ts `staticRoutes`, imported as text, so restart the server to see edits), is a separate single-page admin app from Studio. It is one self-contained file with no external requests: inline CSS (shadcn neutral oklch tokens, light/dark, `compact` density) and one inline ES module containing a small keyed virtual DOM (`h`, `patch`, `patchKids`; props `key`, `ref`, `onmount`, `html`; `on*` handlers are delegated through `el.__on`), lucide icon paths, and the app. The look follows the shadcn `dashboard-01` block (v0 "Shadcn Dashboard" template): inset sidebar, KPI section cards, interactive area chart, data table.
+`src/gui.html`, served at `/`, `/gui` and `/studio/` (imported as text in server.ts, so restart the server to see edits), is the single-page admin app. It is one self-contained file with no external requests: inline CSS (shadcn neutral oklch tokens, light/dark, `compact` density) and one inline ES module containing a small keyed virtual DOM (`h`, `patch`, `patchKids`; props `key`, `ref`, `onmount`, `html`; `on*` handlers are delegated through `el.__on`), lucide icon paths, and the app. The look follows the shadcn `dashboard-01` block (v0 "Shadcn Dashboard" template): inset sidebar, KPI section cards, interactive area chart, data table.
 
 State lives in one module-level `S` object; `render()` batches a redraw per animation frame. Routing is hash-based: `#/`, `#/users`, `#/realtime`, `#/api`, `#/logs`, `#/settings`, `#/tables/<name>?tab&page&size&order&q&f=col.op.value` (the table view is kept in the URL with `history.replaceState`). Preferences persist in `localStorage` under `bb.*`; the session and keypair keep the old keys `_bb_gui_session`, `_bb_privkey`, `_bb_pubkey`.
 
 - **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events.
 - **Overview, Users, Realtime, API Explorer, Request Log, Settings** pages; command palette (`Ctrl/⌘ K`); shortcuts dialog (`?`).
-- Tables, users, schema and table/column creation need the studio admin API (`/studio/api/*`), so they work from localhost or with the studio token saved in Settings (sent as `?token=`). Without it the GUI still browses and edits any table opened by name.
+- Tables, users, schema and table/column creation need the studio admin API (`/studio/api/*`), so they work from localhost or with the studio token saved in Settings (sent as `?token=`). A `?token=` in the page's own URL (e.g. `/studio/?token=…`) is saved the same way and stripped from the address bar (`adoptUrlToken`). Without it the GUI still browses and edits any table opened by name.
 
 Overlay focus: `refocus()` restores focus one frame later and skips when another overlay opened meanwhile; keyboard shortcuts are gated on state (`S.menu`, `S.dialog`, …), not on what is in the DOM, because the DOM updates a frame late.
 

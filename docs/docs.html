@@ -616,7 +616,7 @@
       <ul class="sidebar-items">
         <li><a href="#vector-search">Vector Search</a></li>
         <li><a href="#realtime">Realtime (WebSocket)</a></li>
-        <li><a href="#studio">Studio UI</a></li>
+        <li><a href="#studio">Admin dashboard</a></li>
         <li><a href="#embedded">Embedded Mode</a></li>
         <li><a href="#hooks">Hooks System</a></li>
         <li><a href="#email-smtp">Email / SMTP</a></li>
@@ -1349,19 +1349,21 @@ db.removeAllChannels();</code></pre>
 
     <!-- ── Studio UI ── -->
     <div class="doc-section" id="studio">
-      <h2>Studio UI</h2>
-      <p>BusyBase includes a zero-dependency browser UI served directly from the running server. Access it at <code>http://localhost:54321/studio</code>.</p>
+      <h2>Admin dashboard</h2>
+      <p>BusyBase includes a self-contained admin dashboard (no CDN, works offline) served directly from the running server at <code>http://localhost:54321/</code>, <code>/gui</code> and the token-gated <code>/studio/</code>. Opening <code>/studio/?token=&lt;BUSYBASE_STUDIO_TOKEN&gt;</code> saves the token in the browser and removes it from the address bar.</p>
 
-      <h3>Panels</h3>
+      <h3>Pages</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Panel</th><th>Description</th></tr></thead>
+          <thead><tr><th>Page</th><th>Description</th></tr></thead>
           <tbody>
-            <tr><td><strong>Tables</strong></td><td>Browse all tables, view rows, inline edit cells, add/delete rows</td></tr>
-            <tr><td><strong>Auth</strong></td><td>List users from <code>_users</code>, create new users via signup form</td></tr>
-            <tr><td><strong>Realtime</strong></td><td>Live event log — see INSERT/UPDATE/DELETE events in real time via WebSocket</td></tr>
-            <tr><td><strong>SQL</strong></td><td>Query panel with table dropdown and filter syntax input</td></tr>
-            <tr><td><strong>Settings</strong></td><td>View current config (env vars, no secrets exposed) and SDK usage snippet</td></tr>
+            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets</td></tr>
+            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
+            <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
+            <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
+            <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
+            <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
           </tbody>
         </table>
       </div>
@@ -1371,8 +1373,10 @@ db.removeAllChannels();</code></pre>
         <table>
           <thead><tr><th>Route</th><th>Response</th></tr></thead>
           <tbody>
-            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code></td></tr>
-            <tr><td><code>GET /studio/*.js</code></td><td>Serves panel JavaScript modules</td></tr>
+            <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
+            <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
+            <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
             <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
             <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>

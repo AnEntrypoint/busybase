@@ -46,18 +46,11 @@ async function run() {
    
    
    
-  section("Studio JS files serve correct content");
-  const studioFiles = ["tables.js", "auth.js", "realtime.js", "sql.js", "settings.js"];
-  for (const file of studioFiles) {
+  section("Studio serves the admin GUI; retired panel files are gone");
+  for (const file of ["tables.js", "auth.js", "realtime.js", "sql.js", "settings.js", "util.js", "index.html"]) {
     const res = await fetch(`${BASE}/studio/${file}`);
-    assert(res.status === 200, `GET /studio/${file} -> 200`, `got ${res.status}`);
-    const ct = res.headers.get("Content-Type") || "";
-    assert(ct.includes("javascript"), `GET /studio/${file} Content-Type includes javascript`, `got ${ct}`);
-    const body = await res.text();
-    assert(
-      body.includes("export") || body.includes("function"),
-      `GET /studio/${file} body contains JS code`
-    );
+    assert(res.status === 404, `GET /studio/${file} -> 404`, `got ${res.status}`);
+    await res.text();
   }
 
    
@@ -69,8 +62,8 @@ async function run() {
     assert(res.status === 200, "GET /studio -> 200");
     const body = await res.text();
     assert(
-      body.includes("BusyBase") || body.includes("Studio") || body.includes("<div"),
-      "GET /studio body contains BusyBase or Studio or HTML element"
+      body.includes("BusyBase") && body.includes('<script type="module">'),
+      "GET /studio serves the admin GUI"
     );
   }
 
@@ -265,22 +258,8 @@ async function run() {
    
    
    
-  section("MIME type handling for studio files");
+  section("Unknown studio paths");
   {
-    const res1 = await fetch(`${BASE}/studio/tables.js`);
-    const ct1 = res1.headers.get("Content-Type") || "";
-    assert(ct1.includes("text/javascript"), "GET /studio/tables.js -> text/javascript", `got ${ct1}`);
-    await res1.text();
-
-    const res2 = await fetch(`${BASE}/studio/index.html`);
-    if (res2.status === 200) {
-      const ct2 = res2.headers.get("Content-Type") || "";
-      assert(ct2.includes("text/html"), "GET /studio/index.html -> text/html", `got ${ct2}`);
-    } else {
-      assert(true, "GET /studio/index.html -> served or handled");
-    }
-    await res2.text();
-
     const res3 = await fetch(`${BASE}/studio/nonexistent.css`);
     assert(res3.status === 404, "GET /studio/nonexistent.css -> 404", `got ${res3.status}`);
     await res3.text();
