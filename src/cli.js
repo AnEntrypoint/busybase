@@ -239,6 +239,341 @@ var quoteListValue = (v) => {
   return op === "eq" ? String(v) === raw || c === 0 && v !== null : op === "neq" ? !(String(v) === raw || c === 0 && v !== null) : op === "gt" ? c > 0 : op === "gte" ? c >= 0 : op === "lt" ? c < 0 : c <= 0;
 }, listenerMatches = (h, p) => h.table === p.table && (h.event === "*" || h.event === p.eventType) && matchesChangeFilter(h.filter, p);
 
+// src/sdk.ts
+var b64 = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0;i < bytes.length; i += 32768)
+    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+}, unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0)), genKeypair = async () => {
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const [pub, priv] = await Promise.all([
+    crypto.subtle.exportKey("raw", kp.publicKey),
+    crypto.subtle.exportKey("pkcs8", kp.privateKey)
+  ]);
+  return { pubkey: b64(pub), privkey: b64(priv) };
+}, sign = async (privkeyB64, message) => {
+  const key = await crypto.subtle.importKey("pkcs8", unb64(privkeyB64), { name: "Ed25519" }, false, ["sign"]);
+  return b64(await crypto.subtle.sign("Ed25519", key, new TextEncoder().encode(message)));
+}, memoryStore = () => {
+  const m = new Map;
+  return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => {
+    m.set(k, v);
+  }, removeItem: (k) => {
+    m.delete(k);
+  } };
+}, defaultStore = () => {
+  try {
+    const ls = globalThis.localStorage;
+    if (!ls)
+      return memoryStore();
+    ls.setItem("_bb_", "1");
+    ls.removeItem("_bb_");
+    return ls;
+  } catch {
+    return memoryStore();
+  }
+}, REFRESH_MARGIN_MS, errorOf = (e) => ({ message: e instanceof Error ? e.message : String(e) }), BB = (url, key, options = {}) => {
+  let token = null;
+  let session = null;
+  const authListeners = [];
+  const base = url.replace(/\/$/, "");
+  const persist = options.auth?.persistSession !== false;
+  const autoRefresh = options.auth?.autoRefreshToken !== false;
+  const store = options.auth?.storage ?? (persist ? defaultStore() : memoryStore());
+  const fetchImpl = options.global?.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const extraHeaders = options.global?.headers ?? {};
+  const emit = (event, s) => authListeners.forEach((cb) => {
+    try {
+      cb(event, s);
+    } catch {}
+  });
+  const setSession_ = (s) => {
+    session = s;
+    token = s?.access_token ?? null;
+    try {
+      if (s)
+        store.setItem("_bb_session", JSON.stringify(s));
+      else
+        store.removeItem("_bb_session");
+    } catch {}
+  };
+  try {
+    const raw = store.getItem("_bb_session");
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now()))
+        setSession_(saved);
+      else
+        store.removeItem("_bb_session");
+    }
+  } catch {}
+  const headers = (extra = {}) => ({
+    apikey: key,
+    Authorization: `Bearer ${token || key}`,
+    "Content-Type": "application/json",
+    ...extraHeaders,
+    ...extra
+  });
+  const req = async (path, opts = {}) => {
+    let r;
+    try {
+      r = await fetchImpl(`${base}/${path}`, { ...opts, headers: headers(opts.headers) });
+    } catch (e) {
+      return { data: null, error: errorOf(e) };
+    }
+    const text = await r.text().catch(() => "");
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    if (parsed && typeof parsed === "object")
+      return parsed;
+    if (!r.ok)
+      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status } };
+    return { data: parsed, error: null };
+  };
+  let refreshing = null;
+  const refreshWith = (rt) => req("auth/v1/token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: rt }) }).then((r) => {
+    if (r.data?.session) {
+      setSession_(r.data.session);
+      emit("TOKEN_REFRESHED", session);
+    }
+    return r;
+  });
+  const maybeRefresh = async () => {
+    if (!autoRefresh || !session?.refresh_token || !session.expires_at)
+      return;
+    if (session.expires_at * 1000 - Date.now() > REFRESH_MARGIN_MS)
+      return;
+    refreshing ??= refreshWith(session.refresh_token).finally(() => {
+      refreshing = null;
+    });
+    await refreshing;
+  };
+  const exec = async (st) => {
+    await maybeRefresh();
+    const qs = toQueryString(st);
+    const hasBody = st.body !== undefined && st.method !== "GET" && st.method !== "HEAD";
+    let r;
+    try {
+      r = await fetchImpl(`${base}/rest/v1/${encodeURIComponent(st.table)}${qs ? `?${qs}` : ""}`, {
+        method: st.method,
+        headers: headers(preferHeader(st)),
+        body: hasBody ? JSON.stringify(st.body) : undefined,
+        signal: st.signal
+      });
+    } catch (e) {
+      return { data: null, error: errorOf(e), status: 0 };
+    }
+    const count = parseContentRangeTotal(r.headers.get("Content-Range"));
+    if (st.method === "HEAD" || r.status === 204) {
+      return { data: null, error: r.ok ? null : { message: `Request failed (${r.status})`, code: r.status }, count, status: r.status };
+    }
+    const text = await r.text().catch(() => "");
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (("data" in parsed) || ("error" in parsed))) {
+      return { data: parsed.data ?? null, error: parsed.error ?? null, count: parsed.count ?? count, status: r.status };
+    }
+    if (!r.ok)
+      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status }, count, status: r.status };
+    return { data: parsed, error: null, count, status: r.status };
+  };
+  const keypair = {
+    generate: genKeypair,
+    signIn: async (privkeyB64, pubkeyB64) => {
+      let privkey = privkeyB64 ?? store.getItem("_bb_privkey");
+      let pubkey = pubkeyB64 ?? store.getItem("_bb_pubkey");
+      if (privkeyB64 && !pubkeyB64 && store.getItem("_bb_privkey") && store.getItem("_bb_privkey") !== privkeyB64) {
+        return { data: null, error: { message: "Pubkey missing for a different private key \u2014 call keypair.restore(privkey, pubkey)" } };
+      }
+      if (!privkey) {
+        const kp = await genKeypair();
+        privkey = kp.privkey;
+        pubkey = kp.pubkey;
+        store.setItem("_bb_privkey", privkey);
+        store.setItem("_bb_pubkey", pubkey);
+      } else if (!pubkey) {
+        return { data: null, error: { message: "Pubkey missing \u2014 call keypair.restore(privkey, pubkey)" } };
+      }
+      const nonceRes = await req("auth/v1/keypair");
+      if (nonceRes.error)
+        return nonceRes;
+      const nonce = nonceRes.data.nonce;
+      let signature;
+      try {
+        signature = await sign(privkey, nonce);
+      } catch (e) {
+        return { data: null, error: errorOf(e) };
+      }
+      const r = await req("auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature }) });
+      if (r.data?.session) {
+        setSession_(r.data.session);
+        store.setItem("_bb_privkey", privkey);
+        store.setItem("_bb_pubkey", pubkey);
+        emit("SIGNED_IN", session);
+      }
+      return r;
+    },
+    restore: async (privkey, pubkey) => {
+      store.setItem("_bb_privkey", privkey);
+      store.setItem("_bb_pubkey", pubkey);
+      return keypair.signIn(privkey);
+    },
+    export: () => ({ privkey: store.getItem("_bb_privkey"), pubkey: store.getItem("_bb_pubkey") }),
+    forget: () => {
+      store.removeItem("_bb_privkey");
+      store.removeItem("_bb_pubkey");
+    }
+  };
+  const signedIn = (event) => (r) => {
+    if (r.data?.session) {
+      setSession_(r.data.session);
+      emit(event, session);
+    }
+    return r;
+  };
+  const auth = {
+    signIn: () => keypair.signIn(),
+    signUp: ({ email, password, options }) => req("auth/v1/signup", { method: "POST", body: JSON.stringify({ email, password, data: options?.data }) }).then(signedIn("SIGNED_IN")),
+    signInWithPassword: ({ email, password }) => req("auth/v1/token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password }) }).then(signedIn("SIGNED_IN")),
+    signOut: (opts = {}) => req(`auth/v1/logout${opts.scope ? `?scope=${encodeURIComponent(opts.scope)}` : ""}`, { method: "POST" }).then((r) => {
+      if (opts.scope !== "others") {
+        setSession_(null);
+        emit("SIGNED_OUT", null);
+      }
+      return r;
+    }),
+    getUser: async (jwt) => {
+      if (!jwt)
+        await maybeRefresh();
+      return req("auth/v1/user", jwt ? { headers: { Authorization: `Bearer ${jwt}` } } : {});
+    },
+    getSession: async () => {
+      await maybeRefresh().catch(() => {});
+      return { data: { session }, error: null };
+    },
+    refreshSession: (arg) => {
+      const rt = typeof arg === "string" ? arg : arg?.refresh_token ?? session?.refresh_token;
+      if (!rt)
+        return Promise.resolve({ data: { user: null, session: null }, error: { message: "No refresh token available" } });
+      return refreshWith(rt);
+    },
+    updateUser: (attrs) => req("auth/v1/user", { method: "PUT", body: JSON.stringify(attrs) }).then((r) => {
+      if (r.data?.user) {
+        if (session)
+          setSession_({ ...session, user: r.data.user });
+        emit("USER_UPDATED", session);
+      }
+      return r;
+    }),
+    setSession: (s) => {
+      setSession_(s);
+      emit("SIGNED_IN", s);
+      return Promise.resolve({ data: { session: s }, error: null });
+    },
+    resetPasswordForEmail: (email) => req("auth/v1/recover", { method: "POST", body: JSON.stringify({ email }) }),
+    verifyOtp: ({ token, type = "recovery", password }) => req("auth/v1/verify", { method: "POST", body: JSON.stringify({ token, type, password }) }).then(signedIn("PASSWORD_RECOVERY")),
+    onAuthStateChange: (cb) => {
+      authListeners.push(cb);
+      try {
+        cb("INITIAL_SESSION", session);
+      } catch {}
+      return { data: { subscription: { unsubscribe: () => {
+        const i = authListeners.indexOf(cb);
+        if (i > -1)
+          authListeners.splice(i, 1);
+      } } } };
+    },
+    keypair
+  };
+  const channels = new Map;
+  const channel = (name) => {
+    const handlers = [];
+    let ws = null;
+    let manualClose = false;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    const wsUrl = base.replace(/^http/, "ws") + "/realtime/v1/websocket";
+    const ch = {
+      topic: name,
+      on: (type, opts, cb) => {
+        if (type === "postgres_changes" && opts?.table)
+          handlers.push({ event: opts.event ?? "*", table: opts.table, filter: opts.filter, cb });
+        return ch;
+      },
+      subscribe: (statusCb) => {
+        manualClose = false;
+        const connectWs = () => {
+          const target = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
+          ws = new globalThis.WebSocket(target);
+          ws.onopen = () => {
+            reconnectAttempt = 0;
+            for (const t of new Set(handlers.map((h) => h.table)))
+              ws.send(JSON.stringify({ type: "subscribe", table: t }));
+            statusCb?.("SUBSCRIBED");
+          };
+          ws.onmessage = (e) => {
+            let msg;
+            try {
+              msg = JSON.parse(typeof e.data === "string" ? e.data : e.data.toString());
+            } catch {
+              return;
+            }
+            for (const h of handlers)
+              if (listenerMatches(h, msg)) {
+                try {
+                  h.cb(msg);
+                } catch {}
+              }
+          };
+          ws.onerror = () => statusCb?.("CHANNEL_ERROR");
+          ws.onclose = () => {
+            if (manualClose) {
+              statusCb?.("CLOSED");
+              return;
+            }
+            statusCb?.("TIMED_OUT");
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectWs, Math.min(1000 * 2 ** reconnectAttempt, 30000));
+            reconnectAttempt++;
+          };
+        };
+        connectWs();
+        channels.set(name, ch);
+        return ch;
+      },
+      unsubscribe: () => {
+        manualClose = true;
+        clearTimeout(reconnectTimer);
+        try {
+          ws?.close();
+        } catch {}
+        channels.delete(name);
+        return Promise.resolve("ok");
+      }
+    };
+    return ch;
+  };
+  const removeChannel = (ch) => ch?.unsubscribe?.() ?? Promise.resolve("ok");
+  const removeAllChannels = () => Promise.all([...channels.values()].map((ch) => ch.unsubscribe()));
+  const getChannels = () => [...channels.values()];
+  const from = (table) => makeTable(exec, table);
+  return { from, auth, channel, removeChannel, removeAllChannels, getChannels };
+}, sdk_default;
+var init_sdk = __esm(() => {
+  REFRESH_MARGIN_MS = 24 * 60 * 60 * 1000;
+  sdk_default = BB;
+});
+
+// package.json
+var version = "1.0.0";
+var init_package = () => {};
+
 // src/hooks.ts
 var smtpHost, smtpPort, smtpUser, smtpPass, smtpFrom, b64e = (s) => Buffer.from(s).toString("base64"), cleanHeader = (v) => v.replace(/[\r\n]+/g, " "), dotStuff = (body) => body.replace(/^\./gm, ".."), smtpSend = async (to, subject, html) => {
   if (!smtpHost)
@@ -333,7 +668,7 @@ ${dotStuff(html)}\r
     } catch {}
   }
   return true;
-}, hooksFile, userHooks, hooks, fireHookOn = async (h, name, ...args) => {
+}, hooksFile, userHooks, hooksLoadError = null, hooks, fireHookOn = async (h, name, ...args) => {
   const fn = h[name];
   if (!fn)
     return null;
@@ -392,7 +727,9 @@ var init_hooks = __esm(async () => {
       userHooks = mod.default ?? mod.hooks ?? mod;
       console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
     } catch (e) {
-      console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
+      hooksLoadError = e;
+      console.error(`[BusyBase] Could not load hooks file: ${hooksFile}
+  ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   hooks = userHooks;
@@ -1827,6 +2164,197 @@ var init_compat = __esm(() => {
   };
 });
 
+// src/typegen.ts
+var tsType = (declared) => {
+  const t = declared.toUpperCase();
+  if (t === "JSON")
+    return "Json";
+  if (t.startsWith("BOOL"))
+    return "boolean";
+  if (/INT|REAL|FLOA|DOUB|NUM|DEC/.test(t))
+    return "number";
+  if (t.includes("BLOB"))
+    return "unknown";
+  return "string";
+}, key = (name) => /^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name), fields = (t, optional) => t.columns.map((c) => {
+  const base = tsType(c.type);
+  const type = c.name === "id" ? base : `${base} | null`;
+  return `          ${key(c.name)}${optional ? "?" : ""}: ${type}`;
+}).join(`
+`), tableBlock = (t) => `      ${key(t.name)}: {
+        Row: {
+${fields(t, false)}
+        }
+        Insert: {
+${fields(t, true)}
+        }
+        Update: {
+${fields(t, true)}
+        }
+        Relationships: []
+      }`, generateTypes = (tables) => `export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[]
+
+export type Database = {
+  public: {
+    Tables: {
+${tables.length ? tables.map(tableBlock).join(`
+`) : "      [_ in never]: never"}
+    }
+    Views: { [_ in never]: never }
+    Functions: { [_ in never]: never }
+    Enums: { [_ in never]: never }
+    CompositeTypes: { [_ in never]: never }
+  }
+}
+
+export type Tables<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Row"]
+export type TablesInsert<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Insert"]
+export type TablesUpdate<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Update"]
+`;
+
+// src/sql-console.ts
+import { open, mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join as join2 } from "path";
+var MAX_SQL_ROWS = 1000, splitSql = (sql) => {
+  const out = [];
+  let start = 0, i = 0, code = "";
+  const push = (end) => {
+    if (code.trim())
+      out.push(sql.slice(start, end).trim());
+    code = "";
+  };
+  while (i < sql.length) {
+    const two = sql.slice(i, i + 2), ch = sql[i];
+    if (two === "--") {
+      const nl = sql.indexOf(`
+`, i);
+      i = nl < 0 ? sql.length : nl;
+      continue;
+    }
+    if (two === "/*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      code += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] !== close) {
+          j++;
+          continue;
+        }
+        if (close !== "]" && sql[j + 1] === close) {
+          j += 2;
+          continue;
+        }
+        break;
+      }
+      i = j + 1;
+      code += "?";
+      continue;
+    }
+    if (ch === ";") {
+      const inTrigger = /^\s*create\s+(temp\s+|temporary\s+)?trigger\b/i.test(code) && !/\bend\s*$/i.test(code);
+      if (!inTrigger) {
+        push(i);
+        i++;
+        start = i;
+        continue;
+      }
+    }
+    code += ch;
+    i++;
+  }
+  push(sql.length);
+  return out;
+}, stripLeading = (s) => s.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, ""), refusal = (statement) => {
+  const s = stripLeading(statement);
+  const word = /^[A-Za-z]+/.exec(s)?.[0].toUpperCase() ?? "";
+  if (word === "ATTACH" || word === "DETACH")
+    return `${word} is not available in the SQL console`;
+  if (word === "VACUUM")
+    return "VACUUM is not available in the SQL console; use a backup instead";
+  if (["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"].includes(word))
+    return `${word} is not needed: all statements of one run already share a transaction`;
+  if (/^pragma\s+(?:\w+\.)?query_only\b/i.test(s))
+    return "query_only is managed by the SQL console";
+  return null;
+}, plain = (v) => typeof v === "bigint" ? v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? `<${v.byteLength} bytes>` : v, runSql = async (sql, write) => {
+  const statements = splitSql(sql);
+  if (!statements.length)
+    return "Nothing to run";
+  for (const s of statements) {
+    const no = refusal(s);
+    if (no)
+      return no;
+  }
+  const client = openClient(DIR);
+  try {
+    await client.execute("PRAGMA busy_timeout=5000");
+    if (!write)
+      await client.execute("PRAGMA query_only=ON");
+    const t0 = performance.now();
+    const results = await client.batch(statements, write ? "write" : "deferred");
+    const ms = Math.round((performance.now() - t0) * 100) / 100;
+    const last = results.findLast((r) => r.columns.length) ?? results[results.length - 1];
+    return {
+      columns: last.columns,
+      rows: last.rows.slice(0, MAX_SQL_ROWS).map((r) => last.columns.map((_, i) => plain(r[i]))),
+      rowCount: last.rows.length,
+      truncated: last.rows.length > MAX_SQL_ROWS,
+      rowsAffected: results.reduce((n, r) => n + r.rowsAffected, 0),
+      statements: statements.length,
+      ms
+    };
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).replace(/^(?:SQLITE_\w+: )+/, "");
+    return /readonly database/i.test(message) ? "This run is read-only. Allow writes to change data." : message;
+  } finally {
+    client.close();
+  }
+}, backupResponse = async (headers) => {
+  const dir = await mkdtemp(join2(tmpdir(), "busybase-backup-"));
+  const path = join2(dir, "db.sqlite");
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    const client = openClient(DIR);
+    try {
+      await client.execute({ sql: "VACUUM INTO ?", args: [path] });
+    } finally {
+      client.close();
+    }
+    const file = await open(path, "r");
+    const { size } = await file.stat();
+    const finish = async () => {
+      await file.close().catch(() => {});
+      await cleanup();
+    };
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { bytesRead, buffer } = await file.read(new Uint8Array(1 << 18), 0, 1 << 18);
+        if (!bytesRead) {
+          await finish();
+          controller.close();
+          return;
+        }
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      },
+      cancel: finish
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    return new Response(body, { headers: { ...headers, "Content-Type": "application/vnd.sqlite3", "X-Backup-Size": String(size), "Content-Disposition": `attachment; filename="busybase-${stamp}.sqlite"` } });
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
+};
+var init_sql_console = __esm(() => {
+  init_db();
+});
+
 // src/studio-api.ts
 var COLUMN_TYPES, SAMPLE, columnType = (t) => {
   const u = typeof t === "string" ? t.trim().toUpperCase() : "";
@@ -1858,6 +2386,16 @@ var COLUMN_TYPES, SAMPLE, columnType = (t) => {
 }, handleStudioApi = async (client, req, pathname, body) => {
   if (pathname === "/studio/api/schema" && req.method === "GET")
     return ok(await schemaIn(client));
+  if (pathname === "/studio/api/types" && req.method === "GET")
+    return new Response(generateTypes(await schemaIn(client)), { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } });
+  if (pathname === "/studio/api/backup" && req.method === "GET")
+    return backupResponse(cors);
+  if (pathname === "/studio/api/sql" && req.method === "POST") {
+    if (typeof body?.sql !== "string")
+      return err("sql must be a string", 400);
+    const result = await runSql(body.sql, body.write === true);
+    return typeof result === "string" ? err(result, 400) : ok(result);
+  }
   if (pathname === "/studio/api/tables" && req.method === "POST") {
     const name = typeof body?.name === "string" ? body.name.trim() : "";
     if (!validId(name))
@@ -1912,6 +2450,7 @@ var COLUMN_TYPES, SAMPLE, columnType = (t) => {
 };
 var init_studio_api = __esm(() => {
   init_db();
+  init_sql_console();
   COLUMN_TYPES = ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
   SAMPLE = { TEXT: "", INTEGER: 0, REAL: 0.5, BOOLEAN: false, JSON: {} };
 });
@@ -2609,6 +3148,7 @@ const S = {
   logErrors: false,
   logOpen: null,
   api: { method: "GET", path: "/rest/v1/", body: "", headers: [{ k: "", v: "" }], res: null, busy: false, tab: "body", resTab: "body", history: LS.get("apiHistory", []) },
+  sql: { text: LS.get("sqlText", ""), write: false, res: null, error: null, busy: false, history: LS.get("sqlHistory", []) },
   menu: null,
   popover: null,
   dialog: null,
@@ -2887,6 +3427,7 @@ const PAGES = [
   { id: "overview", label: "Overview", icon: "dashboard", hash: "#/" },
   { id: "users", label: "Users", icon: "users", hash: "#/users" },
   { id: "realtime", label: "Realtime", icon: "radio", hash: "#/realtime" },
+  { id: "sql", label: "SQL Editor", icon: "braces", hash: "#/sql" },
   { id: "api", label: "API Explorer", icon: "code", hash: "#/api" },
   { id: "logs", label: "Request Log", icon: "list", hash: "#/logs" },
   { id: "settings", label: "Settings", icon: "settings", hash: "#/settings" },
@@ -3451,7 +3992,6 @@ const Sidebar = () => {
         S.schemaState === "error" ? h("div", { class: "sb-note" }, "Couldn't list tables: ", S.schemaError) : null)),
     h("div", { class: "sb-footer" },
       navItem(PAGES.find(p => p.id === "settings")),
-      h("a", { class: "sb-item", href: "/studio/", target: "_blank", rel: "noopener" }, icon("layers"), "Studio", icon("external", "sm muted")),
       h("a", { class: "sb-item", href: "/docs", target: "_blank", rel: "noopener" }, icon("book"), "Docs", icon("external", "sm muted")),
       NavUser()));
 };
@@ -4141,6 +4681,89 @@ const ApiPage = () => {
     }) : null);
 };
 
+const sqlSelection = () => {
+  const el = document.querySelector("#sql-input");
+  const part = el && el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : "";
+  return part.trim() ? part : S.sql.text;
+};
+const runSql = async (text = sqlSelection(), write = S.sql.write) => {
+  const q = S.sql;
+  if (q.busy || !text.trim()) return;
+  q.busy = true; q.error = null; render();
+  const r = await api("/studio/api/sql", { method: "POST", body: { sql: text, write } });
+  q.busy = false;
+  q.last = text;
+  q.error = r.error ? { message: r.error.message, readonly: !write && /read-only/i.test(r.error.message) } : null;
+  q.res = r.error ? null : r.data;
+  if (!r.error) {
+    q.history = [{ q: text.trim(), at: Date.now() }, ...q.history.filter(x => x.q !== text.trim())].slice(0, 30);
+    LS.set("sqlHistory", q.history);
+    if (write) loadSchema();
+  }
+  render();
+};
+const setSql = text => { S.sql.text = text; LS.set("sqlText", text); render(); setTimeout(() => document.querySelector("#sql-input")?.focus(), 60); };
+const sqlName = t => /^[A-Za-z_]\\w*$/.test(t) ? t : \`"\${t.replace(/"/g, '""')}"\`;
+const sqlCsv = r => [r.columns, ...r.rows].map(row => row.map(csvCell).join(",")).join("\\n");
+const SqlPage = () => {
+  const q = S.sql, r = q.res;
+  const locked = S.schemaState === "locked";
+  const tables = tableList();
+  return h("div", { class: "content", key: "p-sql" },
+    h("div", { class: "page-head" },
+      h("div", null, h("h1", null, "SQL Editor"), h("p", null, "Runs directly on the database as admin. Hooks and realtime do not see these changes.")),
+      Btn({ v: "outline", size: "sm", disabled: !tables.length, onclick: e => openMenu(e, () => [{ heading: true, label: "Start from a table" }, ...tables.map(t => ({ label: t, icon: "table", run: () => setSql(\`select * from \${sqlName(t)} limit 100\`) }))], { align: "end" }) }, icon("table"), "Tables", icon("chevron-down", "sm"))),
+    locked ? LockedCard("Running SQL") : Card({
+      key: "sql-in", class: "tight",
+      body: h("div", { style: "display:grid;gap:.75rem" },
+        h("textarea", { id: "sql-input", class: "textarea mono", rows: 8, spellcheck: "false", autocapitalize: "off", placeholder: \`select * from \${tables[0] ? sqlName(tables[0]) : "todos"} limit 100\`, value: q.text, "aria-label": "SQL", oninput: e => { q.text = e.target.value; LS.set("sqlText", q.text); render(); } }),
+        h("div", { class: "row wrap" },
+          h("label", { class: "row grow", style: "font-size:.875rem;cursor:pointer" },
+            h("input", { type: "checkbox", class: "check", checked: q.write, onchange: e => { q.write = e.target.checked; render(); } }), "Allow writes",
+            h("span", { class: "hint hide-sm" }, q.write ? "Statements can change and delete data" : "Read-only. Select part of the text to run just that part")),
+          Btn({ submit: true, disabled: q.busy || !q.text.trim(), onclick: () => runSql(), title: \`Run  \${MOD} \u21B5\` }, q.busy ? icon("loader", "spin") : icon("play"), "Run"))),
+    }),
+    q.error ? Alert("error", q.error.readonly ? "This statement changes data" : "The query failed", q.error.message,
+      q.error.readonly ? Btn({ v: "outline", size: "sm", title: "Allows writes for this run only", onclick: () => runSql(q.last, true) }, "Allow writes and run") : null) : null,
+    r ? Card({
+      key: "sql-out", class: "tight", title: r.columns.length ? plural(r.rowCount, "row") : "Done",
+      desc: [r.rowsAffected ? \`\${plural(r.rowsAffected, "row")} changed\` : null, r.truncated ? \`showing the first \${num(r.rows.length)}\` : null, \`\${r.ms} ms\`].filter(Boolean).join(" \xB7 "),
+      action: r.rows.length ? h("div", { class: "row" },
+        Btn({ v: "ghost", size: "xs", onclick: () => copy(sqlCsv(r), "Result copied as CSV") }, icon("copy"), "Copy"),
+        Btn({ v: "ghost", size: "xs", onclick: () => download(\`busybase-query-\${stampName()}.csv\`, sqlCsv(r), "text/csv") }, icon("download"), "CSV")) : null,
+      body: r.rows.length ? h("div", { class: "table-wrap", style: "max-height:32rem", tabindex: "0", "aria-label": "Query result" },
+        h("table", { class: "tbl" },
+          h("thead", null, h("tr", null, r.columns.map((c, i) => h("th", { key: i, scope: "col", class: typeof r.rows.find(row => row[i] !== null)?.[i] === "number" ? "num" : null }, c)))),
+          h("tbody", null, r.rows.map((row, i) => h("tr", { key: i }, row.map((v, j) => h("td", { key: j, class: clsx("mono", typeof v === "number" && "num"), title: v === null ? null : cellText(v).slice(0, 500) }, v === null ? h("span", { class: "muted" }, "NULL") : cellText(v).slice(0, 300)))))))) 
+        : h("p", { class: "muted" }, r.columns.length ? "The query returned no rows." : \`\${plural(r.statements, "statement")} ran.\`),
+    }) : null,
+    q.history.length && !locked ? Card({
+      key: "sql-hist", class: "tight", title: "History", desc: "Queries that ran, kept in this browser.",
+      action: Btn({ v: "ghost", size: "sm", onclick: () => { q.history = []; LS.set("sqlHistory", []); render(); } }, "Clear"),
+      body: h("div", { class: "table-wrap", style: "max-height:16rem" }, q.history.map((x, i) => h("div", { key: "sh" + i, class: "list-row clickable", role: "button", tabindex: "0", onclick: () => setSql(x.q), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); setSql(x.q); } } },
+        h("span", { class: "mono truncate grow", style: "font-size:.8125rem" }, x.q.replace(/\\s+/g, " ")),
+        h("span", { class: "muted hide-sm", style: "font-size:.75rem" }, ago(x.at))))),
+    }) : null);
+};
+const fetchTypes = async () => {
+  try {
+    const r = await fetch(withStudio("/studio/api/types"));
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || \`HTTP \${r.status}\`);
+    return await r.text();
+  } catch (e) { toast.error("Could not generate types", e.message); return null; }
+};
+const copyTypes = async () => { const t = await fetchTypes(); if (t) copy(t, "TypeScript types copied"); };
+const downloadBackup = () => {
+  if (S.schemaState === "locked") { toast.error("Studio API is locked", "Add your studio token in Settings first."); return; }
+  const a = document.createElement("a");
+  a.href = withStudio("/studio/api/backup");
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast.ok("Backup started", { desc: "The file holds password hashes, so keep it private." });
+};
+
 const LogsPage = () => {
   const q = S.logQuery.trim().toLowerCase();
   const list = S.logs.filter(l => (!S.logErrors || l.status === 0 || l.status >= 400) && (!q || \`\${l.method} \${l.path} \${l.status}\`.toLowerCase().includes(q)));
@@ -4215,6 +4838,12 @@ const SettingsPage = () => {
       Card({
         key: "keys", title: "Keyboard shortcuts", desc: "Press ? anywhere to see them.",
         action: Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "shortcuts" }) }, icon("keyboard"), "Show shortcuts"),
+      }),
+      Card({
+        key: "data", title: "Database", desc: "Generate TypeScript types from your tables, or save a consistent copy of the whole database while it runs.",
+        action: h("div", { class: "row wrap" },
+          Btn({ v: "outline", size: "sm", onclick: copyTypes }, icon("braces"), "Copy types"),
+          Btn({ v: "outline", size: "sm", onclick: downloadBackup }, icon("download"), "Backup")),
       }),
       Card({
         key: "reset", title: "Reset", desc: "Clears theme, column widths, hidden columns, history and other GUI preferences in this browser. Your session and keypair are kept.",
@@ -4659,7 +5288,7 @@ const SessionDialog = d => {
 
 const SHORTCUTS = [
   ["General", [[[MOD, "K"], "Search tables, pages and actions"], [[MOD, "B"], "Toggle sidebar"], [["?"], "Show shortcuts"], [["/"], "Focus search"], [["Esc"], "Close the topmost panel"], [[MOD, "\u21B5"], "Submit the open form, or send in API Explorer"]]],
-  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
+  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "Q"], "SQL Editor"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
   ["Table editor", [[["N"], "Add row"], [["R"], "Refresh"], [["F"], "Filters"], [["["], "Previous page"], [["]"], "Next page"], [["\u2191", "\u2193", "\u2190", "\u2192"], "Move between cells"], [["\u21B5"], "Edit cell (or type to start)"], [["\u21E7", "\u21B5"], "Open the row"], [["Space"], "Select row (\u21E7 for a range)"], [["Del"], "Delete row"], [[MOD, "C"], "Copy cell"]]],
   ["While editing a cell", [[["\u21B5"], "Save and move down"], [["Tab"], "Save and move right"], [["Esc"], "Cancel"]]],
 ];
@@ -4888,11 +5517,12 @@ const paletteItems = q => {
       { label: "Use the system theme", icon: "monitor", run: () => setTheme("system") },
       { label: \`\${S.density === "compact" ? "Comfortable" : "Compact"} density\`, icon: "columns", run: () => setDensity(S.density === "compact" ? "comfortable" : "compact") },
       { label: "Toggle sidebar", icon: "panel", run: toggleSidebar },
+      { label: "Copy TypeScript types", icon: "braces", run: copyTypes },
+      { label: "Download a database backup", icon: "download", run: downloadBackup },
       { label: "Copy server URL", icon: "copy", run: () => copy(ORIGIN, "Server URL copied") },
     ].filter(Boolean)],
     ["Help", [
       { label: "Keyboard shortcuts", icon: "keyboard", run: () => openDialog({ kind: "shortcuts" }) },
-      { label: "Open Studio", icon: "layers", run: () => open("/studio/", "_blank", "noopener") },
       { label: "Open the docs", icon: "book", run: () => open("/docs", "_blank", "noopener") },
     ]],
   ];
@@ -4950,6 +5580,7 @@ const Page = () => {
     case "table": return TablePage();
     case "users": return UsersPage();
     case "realtime": return RealtimePage();
+    case "sql": return SqlPage();
     case "api": return ApiPage();
     case "logs": return LogsPage();
     case "settings": return SettingsPage();
@@ -5006,7 +5637,7 @@ const trapFocus = (e, el) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 };
 let gAt = 0;
-const GO = { o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
+const GO = { q: "#/sql", o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
 document.addEventListener("keydown", e => {
   const k = e.key;
   const mod = e.metaKey || e.ctrlKey;
@@ -5018,6 +5649,7 @@ document.addEventListener("keydown", e => {
     const btn = top?.querySelector("[data-submit]:not(:disabled)");
     if (btn) { e.preventDefault(); btn.click(); return; }
     if (!open && !S.menu && S.route.page === "api") { e.preventDefault(); sendApi(); return; }
+    if (!open && !S.menu && S.route.page === "sql") { e.preventDefault(); runSql(); return; }
   }
   if (k === "Escape") { if (closeTop()) e.preventDefault(); return; }
   if (k === "Tab") { const top = topLayer(); if (top && !top.classList.contains("menu")) trapFocus(e, top); return; }
@@ -6439,6 +7071,7 @@ db.removeAllChannels();</code></pre>
             <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
             <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
             <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; selections, CSV, history</td></tr>
             <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
             <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
             <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
@@ -6453,6 +7086,9 @@ db.removeAllChannels();</code></pre>
           <tbody>
             <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
             <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>POST /studio/api/sql</code></td><td><code>{ sql, write? }</code> \u2192 <code>{ columns, rows, rowCount, truncated, rowsAffected, statements, ms }</code>. Read-only unless <code>write</code> is true; one transaction; at most 1000 rows returned</td></tr>
+            <tr><td><code>GET /studio/api/types</code></td><td>TypeScript types for every table</td></tr>
+            <tr><td><code>GET /studio/api/backup</code></td><td>A consistent copy of the database file</td></tr>
             <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
             <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
@@ -6464,7 +7100,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
+        Studio is reachable from localhost without a token for zero-config local use. Requests from other websites, other origins, proxies and remote machines are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 
@@ -7087,49 +7723,41 @@ const { data, count } = await db.from("posts")
     <!-- \u2500\u2500 CLI Reference \u2500\u2500 -->
     <div class="doc-section" id="cli">
       <h2>CLI Reference</h2>
-      <p>The BusyBase CLI uses the same SDK client for all operations \u2014 making it a first-class test runner and operational tool.</p>
+      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. Output is JSON; add <code>--table</code> or <code>--csv</code> for the other formats.</p>
 
-      <h3>busybase serve</h3>
-      <p>Start the HTTP server. Reads <code>BUSYBASE_PORT</code>, <code>BUSYBASE_DIR</code>, <code>BUSYBASE_HOOKS</code>.</p>
-<pre><code class="language-bash">busybase serve
-BUSYBASE_PORT=8080 BUSYBASE_DIR=./data BUSYBASE_HOOKS=./hooks.ts busybase serve</code></pre>
+      <h3>Server</h3>
+<pre><code class="language-bash">busybase serve --port 8080 --dir ./data --log
+busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks file changes
+busybase init                    # starter .env, hooks file and .gitignore entries
+busybase status
+busybase open                    # open the dashboard
+busybase test                    # SDK self-test against a running server</code></pre>
 
-      <h3>busybase test</h3>
-      <p>Run the full SDK end-to-end test suite against a live server. Tests all auth flows, CRUD, filters, modifiers, vector search, and HTTP compatibility headers.</p>
-<pre><code class="language-bash">busybase test
-BUSYBASE_URL=http://localhost:54321 busybase test</code></pre>
+      <h3>Data</h3>
+<pre><code class="language-bash">busybase tables
+busybase schema todos
+busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
+busybase insert todos '{"title":"Buy milk"}'     # or @rows.json, or - for stdin
+busybase update todos '{"done":true}' id=42
+busybase delete todos done=true
+busybase vec articles '[0.9,0.1,0.0,0.0]' 5
+busybase watch todos             # print changes as they happen
+busybase sql 'select count(*) from todos'        # read-only unless --write</code></pre>
+      <p>Filters: <code>col=v</code>, <code>col!=v</code>, <code>col&gt;v</code>, <code>col&gt;=v</code>, <code>col&lt;v</code>, <code>col&lt;=v</code>, <code>col~text</code> (contains), <code>col:null</code>, <code>col:!null</code>.</p>
 
-      <h3>busybase signup &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signup user@example.com mypassword
-# \u2192 { data: { user: {...}, session: null }, error: null }</code></pre>
+      <h3>Import, export, backup</h3>
+<pre><code class="language-bash">busybase import contacts contacts.csv --upsert   # CSV, JSON or NDJSON
+busybase export todos --out todos.csv
+busybase backup nightly.sqlite                   # consistent copy while the server runs
+busybase restore nightly.sqlite --dir ./data     # stop the server first</code></pre>
 
-      <h3>busybase signin &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signin user@example.com mypassword
-# \u2192 { data: { user: {...}, session: { access_token: "..." } }, error: null }</code></pre>
-
-      <h3>busybase user</h3>
-<pre><code class="language-bash">busybase user
-# \u2192 { data: { user: {...} }, error: null }</code></pre>
-
-      <h3>busybase insert &lt;table&gt; &lt;json&gt;</h3>
-<pre><code class="language-bash">busybase insert todos '{"title":"Buy milk","done":false}'
-busybase insert todos '[{"title":"A"},{"title":"B"}]'</code></pre>
-
-      <h3>busybase query &lt;table&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase query todos
-busybase query todos done=false
-busybase query todos done=false status=active</code></pre>
-
-      <h3>busybase update &lt;table&gt; &lt;json&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase update todos '{"done":true}' title=Buy\\ milk</code></pre>
-
-      <h3>busybase delete &lt;table&gt; &lt;col=val&gt; ...</h3>
-<pre><code class="language-bash">busybase delete todos done=true
-busybase delete todos title=Buy\\ milk</code></pre>
-
-      <h3>busybase vec &lt;table&gt; &lt;json-vec&gt; [limit]</h3>
-<pre><code class="language-bash">busybase vec articles '[0.9,0.1,0.0,0.0]' 5
-# \u2192 sorted by _distance, top 5 results</code></pre>
+      <h3>Types and auth</h3>
+<pre><code class="language-bash">busybase types --out src/database.types.ts       # use with createClient&lt;Database&gt;()
+busybase signup user@example.com mypassword
+busybase signin user@example.com mypassword      # later commands run as this user
+busybase user
+busybase signout</code></pre>
+      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
     </div>
 
     <!-- \u2500\u2500 Self-hosting \u2500\u2500 -->
@@ -7648,13 +8276,27 @@ await db.auth.signUp({ email: 'a@b.com', password: 'pass' });</pre>
 var init_docs2 = () => {};
 
 // src/server.ts
-var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUEST_BODY_SIZE, db, assetText = (v) => v, isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127.")), studioAuthorized = (req, searchParams, ip) => {
+var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUEST_BODY_SIZE, db, assetText = (v) => v, isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127.")), PROXY_HEADERS, isLocalHostname = (h) => h === "localhost" || h.endsWith(".localhost") || h === "[::1]" || /^127(\.\d{1,3}){3}$/.test(h), hostOf = (origin) => {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return null;
+  }
+}, studioDenial = (req, url, ip) => {
   if (STUDIO_TOKEN) {
     const bearer = bearerToken(req);
-    const qtoken = searchParams.get("token");
-    return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    const qtoken = url.searchParams.get("token");
+    const valid = !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    return valid ? null : "Studio access requires a valid token";
   }
-  return !!UNIX_SOCKET || isLoopback(ip);
+  if (UNIX_SOCKET)
+    return null;
+  if (!isLoopback(ip) || !isLocalHostname(url.hostname) || PROXY_HEADERS.some((h) => req.headers.has(h)))
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio only answers on localhost. Set a token to use it remotely or behind a proxy.";
+  const origin = req.headers.get("Origin");
+  if (origin && hostOf(origin) !== url.host)
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio refuses requests from other websites. Set a token to call it from another origin.";
+  return null;
 }, clientIp = (req) => {
   if (TRUST_PROXY) {
     const forwarded = req.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || req.headers.get("X-Real-IP")?.trim();
@@ -7662,7 +8304,161 @@ var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUE
       return forwarded;
   }
   return server.requestIP(req)?.address || "unknown";
-}, server, shuttingDown = false, shutdown = async (signal) => {
+}, LOG_REQUESTS, handle = async (req) => {
+  try {
+    const url = new URL(req.url);
+    const { pathname, searchParams } = url;
+    if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
+      if (hooks.onRequest) {
+        const response = await hooks.onRequest(req);
+        if (response)
+          return response;
+      }
+      const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
+      const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
+      const vsn = searchParams.get("vsn");
+      const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
+      return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
+    }
+    if (req.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: cors });
+    if (pathname === "/healthz")
+      return Response.json({ status: "ok" }, { headers: cors });
+    if (hooks.onRequest) {
+      const r = await hooks.onRequest(req);
+      if (r)
+        return r;
+    }
+    const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
+    let B = {};
+    if (hasBody) {
+      const text = await req.text().catch(() => "");
+      if (text) {
+        try {
+          B = JSON.parse(text);
+        } catch {
+          return err("Invalid JSON body");
+        }
+      }
+    }
+    if (pathname.startsWith("/auth/v1/")) {
+      const action = pathname.split("/")[3];
+      const result = await handleAuthDefault(action, req, B, clientIp(req));
+      if (!result)
+        return err("Not found", 404);
+      return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
+    }
+    if (pathname.startsWith("/rest/v1/")) {
+      let table;
+      try {
+        table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+      } catch {
+        return err("Invalid table name");
+      }
+      if (!table)
+        return err("Table required");
+      const ip = clientIp(req);
+      const restParams = {};
+      for (const [k, v] of searchParams) {
+        if (k in restParams)
+          return err(`Duplicate query parameter: ${k}`);
+        restParams[k] = v;
+      }
+      const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
+      if (range && restParams.offset === undefined && restParams.limit === undefined) {
+        const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
+        if (to === null)
+          restParams.offset = String(from);
+        else if (to >= from) {
+          restParams.offset = String(from);
+          restParams.limit = String(to - from + 1);
+        }
+      }
+      if (req.method === "HEAD") {
+        const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
+        return new Response(null, { status: res.status, headers: res.headers });
+      }
+      const res = await handleRestDefault(table, req, restParams, B, ip);
+      return wantsPostgrest(req) ? toPostgrest(req, res) : res;
+    }
+    if (pathname === "/studio" || pathname.startsWith("/studio/")) {
+      const denial = studioDenial(req, url, server.requestIP(req)?.address);
+      if (denial)
+        return err(denial, 401);
+    }
+    if (pathname.startsWith("/studio/api/")) {
+      const handled = await handleStudioApi(db, req, pathname, B);
+      if (handled)
+        return handled;
+    }
+    if (pathname === "/studio/config") {
+      const data = {
+        version,
+        BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
+        BUSYBASE_PORT: String(PORT),
+        BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
+      };
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/tables") {
+      const data = await tableNames();
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/users") {
+      const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
+      return Response.json({ data: clean(rows), error: null }, { headers: cors });
+    }
+    if (pathname === "/studio") {
+      const redirectUrl = new URL(req.url);
+      redirectUrl.pathname = "/studio/";
+      return new Response(null, {
+        status: 301,
+        headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
+      });
+    }
+    if (pathname === "/studio/") {
+      return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    if (pathname.startsWith("/studio/"))
+      return err("Not found", 404);
+    const staticRoutes = {
+      "/": assetText(gui_default),
+      "/gui": assetText(gui_default),
+      "/docs": assetText(docs_default),
+      "/site": assetText(docs_default2)
+    };
+    if (pathname in staticRoutes) {
+      return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    return err("Not found", 404);
+  } catch (e) {
+    console.error("[BusyBase] Unhandled request error:", e);
+    return err("Internal server error", 500);
+  }
+}, logged = async (req) => {
+  const t0 = performance.now();
+  const res = await handle(req);
+  const { pathname } = new URL(req.url);
+  console.log(`${new Date().toISOString().slice(11, 23)} ${req.method.padEnd(6)} ${res?.status ?? 101} ${pathname} ${(performance.now() - t0).toFixed(1)}ms`);
+  return res;
+}, listen = () => {
+  try {
+    return Bun.serve({
+      ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
+      maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
+      websocket: wsHandlers,
+      fetch: LOG_REQUESTS ? logged : handle
+    });
+  } catch (e) {
+    if (e?.code === "EADDRINUSE")
+      console.error(`[BusyBase] ${UNIX_SOCKET ? `Socket ${UNIX_SOCKET}` : `Port ${PORT}`} is already in use. BusyBase may already be running; otherwise pick another with BUSYBASE_PORT (or "busybase serve --port ${PORT + 1}").`);
+    else if (e?.code === "EACCES")
+      console.error(`[BusyBase] No permission to listen on ${UNIX_SOCKET || `${HOST}:${PORT}`}. Ports below 1024 usually need extra privileges.`);
+    else
+      console.error(`[BusyBase] Could not start on ${UNIX_SOCKET || `${HOST}:${PORT}`}:`, e?.message ?? e);
+    process.exit(1);
+  }
+}, server, hookNames, local, shuttingDown = false, shutdown = async (signal) => {
   if (shuttingDown)
     return;
   shuttingDown = true;
@@ -7676,6 +8472,7 @@ var PORT, HOST, UNIX_SOCKET, STUDIO_TOKEN, TRUST_PROXY, parsedMaxBody, MAX_REQUE
   process.exit(0);
 };
 var init_server = __esm(async () => {
+  init_package();
   init_db();
   init_compat();
   init_studio_api();
@@ -7696,145 +8493,31 @@ var init_server = __esm(async () => {
   parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || "");
   MAX_REQUEST_BODY_SIZE = Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
   if (!process.env.BUSYBASE_CORS_ORIGIN && false) {}
+  if (hooksLoadError) {
+    console.error("[BusyBase] Not starting: the hooks file holds access rules, so running without it could expose data. Fix BUSYBASE_HOOKS or unset it.");
+    process.exit(1);
+  }
   db = getDb();
   await initAuthTables(db);
   setInterval(() => sweepExpired(), 5 * 60000).unref();
   setInterval(() => restRateLimiter.sweep(), 5 * 60000).unref();
-  server = Bun.serve({
-    ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
-    maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
-    websocket: wsHandlers,
-    fetch: async (req) => {
-      try {
-        const { pathname, searchParams } = new URL(req.url);
-        if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
-          if (hooks.onRequest) {
-            const response = await hooks.onRequest(req);
-            if (response)
-              return response;
-          }
-          const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
-          const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
-          const vsn = searchParams.get("vsn");
-          const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
-          return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
-        }
-        if (req.method === "OPTIONS")
-          return new Response(null, { status: 204, headers: cors });
-        if (pathname === "/healthz")
-          return Response.json({ status: "ok" }, { headers: cors });
-        if (hooks.onRequest) {
-          const r = await hooks.onRequest(req);
-          if (r)
-            return r;
-        }
-        const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-        let B = {};
-        if (hasBody) {
-          const text = await req.text().catch(() => "");
-          if (text) {
-            try {
-              B = JSON.parse(text);
-            } catch {
-              return err("Invalid JSON body");
-            }
-          }
-        }
-        if (pathname.startsWith("/auth/v1/")) {
-          const action = pathname.split("/")[3];
-          const result = await handleAuthDefault(action, req, B, clientIp(req));
-          if (!result)
-            return err("Not found", 404);
-          return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
-        }
-        if (pathname.startsWith("/rest/v1/")) {
-          let table;
-          try {
-            table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
-          } catch {
-            return err("Invalid table name");
-          }
-          if (!table)
-            return err("Table required");
-          const ip = clientIp(req);
-          const restParams = {};
-          for (const [k, v] of searchParams) {
-            if (k in restParams)
-              return err(`Duplicate query parameter: ${k}`);
-            restParams[k] = v;
-          }
-          const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
-          if (range && restParams.offset === undefined && restParams.limit === undefined) {
-            const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
-            if (to === null)
-              restParams.offset = String(from);
-            else if (to >= from) {
-              restParams.offset = String(from);
-              restParams.limit = String(to - from + 1);
-            }
-          }
-          if (req.method === "HEAD") {
-            const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
-            return new Response(null, { status: res.status, headers: res.headers });
-          }
-          const res = await handleRestDefault(table, req, restParams, B, ip);
-          return wantsPostgrest(req) ? toPostgrest(req, res) : res;
-        }
-        if (pathname === "/studio" || pathname.startsWith("/studio/")) {
-          if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
-            return err("Studio access requires a valid token", 401);
-        }
-        if (pathname.startsWith("/studio/api/")) {
-          const handled = await handleStudioApi(db, req, pathname, B);
-          if (handled)
-            return handled;
-        }
-        if (pathname === "/studio/config") {
-          const data = {
-            BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
-            BUSYBASE_PORT: String(PORT),
-            BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
-          };
-          return Response.json({ data, error: null }, { headers: cors });
-        }
-        if (pathname === "/studio/api/tables") {
-          const data = await tableNames();
-          return Response.json({ data, error: null }, { headers: cors });
-        }
-        if (pathname === "/studio/api/users") {
-          const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
-          return Response.json({ data: clean(rows), error: null }, { headers: cors });
-        }
-        if (pathname === "/studio") {
-          const redirectUrl = new URL(req.url);
-          redirectUrl.pathname = "/studio/";
-          return new Response(null, {
-            status: 301,
-            headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
-          });
-        }
-        if (pathname === "/studio/") {
-          return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
-        }
-        if (pathname.startsWith("/studio/"))
-          return err("Not found", 404);
-        const staticRoutes = {
-          "/": assetText(gui_default),
-          "/gui": assetText(gui_default),
-          "/docs": assetText(docs_default),
-          "/site": assetText(docs_default2)
-        };
-        if (pathname in staticRoutes) {
-          return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
-        }
-        return err("Not found", 404);
-      } catch (e) {
-        console.error("[BusyBase] Unhandled request error:", e);
-        return err("Internal server error", 500);
-      }
-    }
-  });
-  console.log(`BusyBase: http://localhost:${PORT}  |  Studio: http://localhost:${PORT}/studio`);
+  PROXY_HEADERS = ["Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"];
+  LOG_REQUESTS = /^(1|true|yes)$/i.test(process.env.BUSYBASE_LOG || "");
+  server = listen();
+  hookNames = Object.entries(hooks).filter(([, v]) => typeof v === "function").map(([k]) => k);
+  local = `http://localhost:${PORT}`;
+  console.log([
+    `BusyBase ${version}`,
+    ...UNIX_SOCKET ? [`  Socket     ${UNIX_SOCKET}`] : [
+      `  Dashboard  ${local}/`,
+      `  REST       ${local}/rest/v1`,
+      ...HOST === "127.0.0.1" || HOST === "localhost" ? [] : [`  Listening  ${HOST}:${PORT}`]
+    ],
+    `  Data       ${process.env.BUSYBASE_DIR || "busybase_data"}/db.sqlite`,
+    ...hookNames.length ? [`  Hooks      ${hookNames.join(", ")}`] : [],
+    `  Admin API  ${STUDIO_TOKEN ? "token required" : UNIX_SOCKET ? "open on the socket" : "this machine only (set BUSYBASE_STUDIO_TOKEN for remote access)"}`
+  ].join(`
+`));
   process.on("SIGINT", () => {
     shutdown("SIGINT");
   });
@@ -7843,434 +8526,9 @@ var init_server = __esm(async () => {
   });
 });
 
-// src/sdk.ts
-var b64 = (buf) => {
-  const bytes = new Uint8Array(buf);
-  let s = "";
-  for (let i = 0;i < bytes.length; i += 32768)
-    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  return btoa(s);
-};
-var unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-var genKeypair = async () => {
-  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-  const [pub, priv] = await Promise.all([
-    crypto.subtle.exportKey("raw", kp.publicKey),
-    crypto.subtle.exportKey("pkcs8", kp.privateKey)
-  ]);
-  return { pubkey: b64(pub), privkey: b64(priv) };
-};
-var sign = async (privkeyB64, message) => {
-  const key = await crypto.subtle.importKey("pkcs8", unb64(privkeyB64), { name: "Ed25519" }, false, ["sign"]);
-  return b64(await crypto.subtle.sign("Ed25519", key, new TextEncoder().encode(message)));
-};
-var memoryStore = () => {
-  const m = new Map;
-  return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => {
-    m.set(k, v);
-  }, removeItem: (k) => {
-    m.delete(k);
-  } };
-};
-var defaultStore = () => {
-  try {
-    const ls = globalThis.localStorage;
-    if (!ls)
-      return memoryStore();
-    ls.setItem("_bb_", "1");
-    ls.removeItem("_bb_");
-    return ls;
-  } catch {
-    return memoryStore();
-  }
-};
-var REFRESH_MARGIN_MS = 24 * 60 * 60 * 1000;
-var errorOf = (e) => ({ message: e instanceof Error ? e.message : String(e) });
-var BB = (url, key, options = {}) => {
-  let token = null;
-  let session = null;
-  const authListeners = [];
-  const base = url.replace(/\/$/, "");
-  const persist = options.auth?.persistSession !== false;
-  const autoRefresh = options.auth?.autoRefreshToken !== false;
-  const store = options.auth?.storage ?? (persist ? defaultStore() : memoryStore());
-  const fetchImpl = options.global?.fetch ?? ((input, init) => globalThis.fetch(input, init));
-  const extraHeaders = options.global?.headers ?? {};
-  const emit = (event, s) => authListeners.forEach((cb) => {
-    try {
-      cb(event, s);
-    } catch {}
-  });
-  const setSession_ = (s) => {
-    session = s;
-    token = s?.access_token ?? null;
-    try {
-      if (s)
-        store.setItem("_bb_session", JSON.stringify(s));
-      else
-        store.removeItem("_bb_session");
-    } catch {}
-  };
-  try {
-    const raw = store.getItem("_bb_session");
-    if (raw) {
-      const saved = JSON.parse(raw);
-      if (saved?.access_token && (!saved.expires_at || saved.expires_at * 1000 > Date.now()))
-        setSession_(saved);
-      else
-        store.removeItem("_bb_session");
-    }
-  } catch {}
-  const headers = (extra = {}) => ({
-    apikey: key,
-    Authorization: `Bearer ${token || key}`,
-    "Content-Type": "application/json",
-    ...extraHeaders,
-    ...extra
-  });
-  const req = async (path, opts = {}) => {
-    let r;
-    try {
-      r = await fetchImpl(`${base}/${path}`, { ...opts, headers: headers(opts.headers) });
-    } catch (e) {
-      return { data: null, error: errorOf(e) };
-    }
-    const text = await r.text().catch(() => "");
-    let parsed = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {}
-    if (parsed && typeof parsed === "object")
-      return parsed;
-    if (!r.ok)
-      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status } };
-    return { data: parsed, error: null };
-  };
-  let refreshing = null;
-  const refreshWith = (rt) => req("auth/v1/token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: rt }) }).then((r) => {
-    if (r.data?.session) {
-      setSession_(r.data.session);
-      emit("TOKEN_REFRESHED", session);
-    }
-    return r;
-  });
-  const maybeRefresh = async () => {
-    if (!autoRefresh || !session?.refresh_token || !session.expires_at)
-      return;
-    if (session.expires_at * 1000 - Date.now() > REFRESH_MARGIN_MS)
-      return;
-    refreshing ??= refreshWith(session.refresh_token).finally(() => {
-      refreshing = null;
-    });
-    await refreshing;
-  };
-  const exec = async (st) => {
-    await maybeRefresh();
-    const qs = toQueryString(st);
-    const hasBody = st.body !== undefined && st.method !== "GET" && st.method !== "HEAD";
-    let r;
-    try {
-      r = await fetchImpl(`${base}/rest/v1/${encodeURIComponent(st.table)}${qs ? `?${qs}` : ""}`, {
-        method: st.method,
-        headers: headers(preferHeader(st)),
-        body: hasBody ? JSON.stringify(st.body) : undefined,
-        signal: st.signal
-      });
-    } catch (e) {
-      return { data: null, error: errorOf(e), status: 0 };
-    }
-    const count = parseContentRangeTotal(r.headers.get("Content-Range"));
-    if (st.method === "HEAD" || r.status === 204) {
-      return { data: null, error: r.ok ? null : { message: `Request failed (${r.status})`, code: r.status }, count, status: r.status };
-    }
-    const text = await r.text().catch(() => "");
-    let parsed = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {}
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (("data" in parsed) || ("error" in parsed))) {
-      return { data: parsed.data ?? null, error: parsed.error ?? null, count: parsed.count ?? count, status: r.status };
-    }
-    if (!r.ok)
-      return { data: null, error: { message: text || `Request failed (${r.status})`, code: r.status }, count, status: r.status };
-    return { data: parsed, error: null, count, status: r.status };
-  };
-  const keypair = {
-    generate: genKeypair,
-    signIn: async (privkeyB64, pubkeyB64) => {
-      let privkey = privkeyB64 ?? store.getItem("_bb_privkey");
-      let pubkey = pubkeyB64 ?? store.getItem("_bb_pubkey");
-      if (privkeyB64 && !pubkeyB64 && store.getItem("_bb_privkey") && store.getItem("_bb_privkey") !== privkeyB64) {
-        return { data: null, error: { message: "Pubkey missing for a different private key \u2014 call keypair.restore(privkey, pubkey)" } };
-      }
-      if (!privkey) {
-        const kp = await genKeypair();
-        privkey = kp.privkey;
-        pubkey = kp.pubkey;
-        store.setItem("_bb_privkey", privkey);
-        store.setItem("_bb_pubkey", pubkey);
-      } else if (!pubkey) {
-        return { data: null, error: { message: "Pubkey missing \u2014 call keypair.restore(privkey, pubkey)" } };
-      }
-      const nonceRes = await req("auth/v1/keypair");
-      if (nonceRes.error)
-        return nonceRes;
-      const nonce = nonceRes.data.nonce;
-      let signature;
-      try {
-        signature = await sign(privkey, nonce);
-      } catch (e) {
-        return { data: null, error: errorOf(e) };
-      }
-      const r = await req("auth/v1/keypair", { method: "POST", body: JSON.stringify({ pubkey, nonce, signature }) });
-      if (r.data?.session) {
-        setSession_(r.data.session);
-        store.setItem("_bb_privkey", privkey);
-        store.setItem("_bb_pubkey", pubkey);
-        emit("SIGNED_IN", session);
-      }
-      return r;
-    },
-    restore: async (privkey, pubkey) => {
-      store.setItem("_bb_privkey", privkey);
-      store.setItem("_bb_pubkey", pubkey);
-      return keypair.signIn(privkey);
-    },
-    export: () => ({ privkey: store.getItem("_bb_privkey"), pubkey: store.getItem("_bb_pubkey") }),
-    forget: () => {
-      store.removeItem("_bb_privkey");
-      store.removeItem("_bb_pubkey");
-    }
-  };
-  const signedIn = (event) => (r) => {
-    if (r.data?.session) {
-      setSession_(r.data.session);
-      emit(event, session);
-    }
-    return r;
-  };
-  const auth = {
-    signIn: () => keypair.signIn(),
-    signUp: ({ email, password, options }) => req("auth/v1/signup", { method: "POST", body: JSON.stringify({ email, password, data: options?.data }) }).then(signedIn("SIGNED_IN")),
-    signInWithPassword: ({ email, password }) => req("auth/v1/token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password }) }).then(signedIn("SIGNED_IN")),
-    signOut: (opts = {}) => req(`auth/v1/logout${opts.scope ? `?scope=${encodeURIComponent(opts.scope)}` : ""}`, { method: "POST" }).then((r) => {
-      if (opts.scope !== "others") {
-        setSession_(null);
-        emit("SIGNED_OUT", null);
-      }
-      return r;
-    }),
-    getUser: async (jwt) => {
-      if (!jwt)
-        await maybeRefresh();
-      return req("auth/v1/user", jwt ? { headers: { Authorization: `Bearer ${jwt}` } } : {});
-    },
-    getSession: async () => {
-      await maybeRefresh().catch(() => {});
-      return { data: { session }, error: null };
-    },
-    refreshSession: (arg) => {
-      const rt = typeof arg === "string" ? arg : arg?.refresh_token ?? session?.refresh_token;
-      if (!rt)
-        return Promise.resolve({ data: { user: null, session: null }, error: { message: "No refresh token available" } });
-      return refreshWith(rt);
-    },
-    updateUser: (attrs) => req("auth/v1/user", { method: "PUT", body: JSON.stringify(attrs) }).then((r) => {
-      if (r.data?.user) {
-        if (session)
-          setSession_({ ...session, user: r.data.user });
-        emit("USER_UPDATED", session);
-      }
-      return r;
-    }),
-    setSession: (s) => {
-      setSession_(s);
-      emit("SIGNED_IN", s);
-      return Promise.resolve({ data: { session: s }, error: null });
-    },
-    resetPasswordForEmail: (email) => req("auth/v1/recover", { method: "POST", body: JSON.stringify({ email }) }),
-    verifyOtp: ({ token, type = "recovery", password }) => req("auth/v1/verify", { method: "POST", body: JSON.stringify({ token, type, password }) }).then(signedIn("PASSWORD_RECOVERY")),
-    onAuthStateChange: (cb) => {
-      authListeners.push(cb);
-      try {
-        cb("INITIAL_SESSION", session);
-      } catch {}
-      return { data: { subscription: { unsubscribe: () => {
-        const i = authListeners.indexOf(cb);
-        if (i > -1)
-          authListeners.splice(i, 1);
-      } } } };
-    },
-    keypair
-  };
-  const channels = new Map;
-  const channel = (name) => {
-    const handlers = [];
-    let ws = null;
-    let manualClose = false;
-    let reconnectTimer = null;
-    let reconnectAttempt = 0;
-    const wsUrl = base.replace(/^http/, "ws") + "/realtime/v1/websocket";
-    const ch = {
-      topic: name,
-      on: (type, opts, cb) => {
-        if (type === "postgres_changes" && opts?.table)
-          handlers.push({ event: opts.event ?? "*", table: opts.table, filter: opts.filter, cb });
-        return ch;
-      },
-      subscribe: (statusCb) => {
-        manualClose = false;
-        const connectWs = () => {
-          const target = token ? `${wsUrl}?token=${encodeURIComponent(token)}` : wsUrl;
-          ws = new globalThis.WebSocket(target);
-          ws.onopen = () => {
-            reconnectAttempt = 0;
-            for (const t of new Set(handlers.map((h) => h.table)))
-              ws.send(JSON.stringify({ type: "subscribe", table: t }));
-            statusCb?.("SUBSCRIBED");
-          };
-          ws.onmessage = (e) => {
-            let msg;
-            try {
-              msg = JSON.parse(typeof e.data === "string" ? e.data : e.data.toString());
-            } catch {
-              return;
-            }
-            for (const h of handlers)
-              if (listenerMatches(h, msg)) {
-                try {
-                  h.cb(msg);
-                } catch {}
-              }
-          };
-          ws.onerror = () => statusCb?.("CHANNEL_ERROR");
-          ws.onclose = () => {
-            if (manualClose) {
-              statusCb?.("CLOSED");
-              return;
-            }
-            statusCb?.("TIMED_OUT");
-            clearTimeout(reconnectTimer);
-            reconnectTimer = setTimeout(connectWs, Math.min(1000 * 2 ** reconnectAttempt, 30000));
-            reconnectAttempt++;
-          };
-        };
-        connectWs();
-        channels.set(name, ch);
-        return ch;
-      },
-      unsubscribe: () => {
-        manualClose = true;
-        clearTimeout(reconnectTimer);
-        try {
-          ws?.close();
-        } catch {}
-        channels.delete(name);
-        return Promise.resolve("ok");
-      }
-    };
-    return ch;
-  };
-  const removeChannel = (ch) => ch?.unsubscribe?.() ?? Promise.resolve("ok");
-  const removeAllChannels = () => Promise.all([...channels.values()].map((ch) => ch.unsubscribe()));
-  const getChannels = () => [...channels.values()];
-  const from = (table) => makeTable(exec, table);
-  return { from, auth, channel, removeChannel, removeAllChannels, getChannels };
-};
-var sdk_default = BB;
-
-// src/cli.ts
-var BASE_URL = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
-var KEY = process.env.BUSYBASE_KEY || "local";
-var [cmd, ...args] = process.argv.slice(2);
-var db2 = sdk_default(BASE_URL, KEY);
-var done = (r) => {
-  console.log(JSON.stringify(r, null, 2));
-  if (r?.error)
-    process.exit(1);
-};
-var die = (msg) => {
-  console.error("Error:", msg);
-  process.exit(1);
-};
-var parseFilter = (q, filters) => {
-  for (const f of filters) {
-    const eq = f.indexOf("=");
-    if (eq < 1)
-      die(`Invalid filter "${f}" (expected col=value)`);
-    q.eq(f.slice(0, eq), f.slice(eq + 1));
-  }
-  return q;
-};
-var parseJsonArg = (s, label) => {
-  try {
-    return JSON.parse(s);
-  } catch (e) {
-    die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`);
-  }
-};
-if (cmd === "serve") {
-  await init_server().then(() => ({}));
-} else if (cmd === "signup") {
-  const [email, password] = args;
-  if (!email || !password)
-    die("Usage: busybase signup <email> <password>");
-  const r = await db2.auth.signUp({ email, password });
-  done(r);
-} else if (cmd === "signin") {
-  const [email, password] = args;
-  if (!email || !password)
-    die("Usage: busybase signin <email> <password>");
-  const r = await db2.auth.signInWithPassword({ email, password });
-  done(r);
-} else if (cmd === "user") {
-  const r = await db2.auth.getUser();
-  done(r);
-} else if (cmd === "insert") {
-  const [table, jsonStr] = args;
-  if (!table || !jsonStr)
-    die("Usage: busybase insert <table> <json>");
-  const data = parseJsonArg(jsonStr, "insert body");
-  const r = await db2.from(table).insert(data);
-  done(r);
-} else if (cmd === "query") {
-  const [table, ...filters] = args;
-  if (!table)
-    die("Usage: busybase query <table> [col=val ...]");
-  let q = db2.from(table).select("*");
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-} else if (cmd === "update") {
-  const [table, jsonStr, ...filters] = args;
-  if (!table || !jsonStr)
-    die("Usage: busybase update <table> <json> [col=val ...]");
-  const data = parseJsonArg(jsonStr, "update body");
-  let q = db2.from(table).update(data);
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-} else if (cmd === "delete") {
-  const [table, ...filters] = args;
-  if (!table || !filters.length)
-    die("Usage: busybase delete <table> <col=val> ...");
-  let q = db2.from(table).delete();
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-} else if (cmd === "vec") {
-  const [table, jsonStr, limitStr] = args;
-  if (!table || !jsonStr)
-    die("Usage: busybase vec <table> <embedding-json> [limit]");
-  const embedding = parseJsonArg(jsonStr, "embedding");
-  if (!Array.isArray(embedding) || !embedding.every((n) => typeof n === "number"))
-    die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
-  const vecLimit = limitStr === undefined ? 10 : parseInt(limitStr, 10);
-  if (!Number.isFinite(vecLimit) || vecLimit < 0)
-    die(`Invalid limit: ${limitStr}`);
-  const r = await db2.from(table).select("*").vec(embedding, vecLimit);
-  done(r);
-} else if (cmd === "test") {
+// src/selftest.ts
+var selftest = async (BASE_URL, KEY) => {
+  const db = sdk_default(BASE_URL, KEY, { auth: { persistSession: false } });
   let pass = 0, fail = 0;
   const check = (name, ok, got) => {
     if (ok) {
@@ -8285,7 +8543,7 @@ if (cmd === "serve") {
 Testing against ${BASE_URL}
 `);
   console.log("[auth.keypair \u2014 anonymous sign-in]");
-  const kp1 = await db2.auth.keypair.signIn();
+  const kp1 = await db.auth.keypair.signIn();
   check("keypair signIn returns {data,error}", kp1.data !== undefined && "error" in kp1, kp1);
   check("keypair user.id exists", !!kp1.data?.user?.id, kp1.data?.user);
   check("keypair session.access_token", !!kp1.data?.session?.access_token, kp1.data?.session);
@@ -8293,9 +8551,9 @@ Testing against ${BASE_URL}
   check("keypair session.expires_at is number", typeof kp1.data?.session?.expires_at === "number", kp1.data?.session);
   console.log(`
 [auth.keypair \u2014 same key = same user]`);
-  const exported = db2.auth.keypair.export();
-  const db22 = sdk_default(BASE_URL, "local");
-  const kp2 = await db22.auth.keypair.restore(exported.privkey, exported.pubkey);
+  const exported = db.auth.keypair.export();
+  const db2 = sdk_default(BASE_URL, "local");
+  const kp2 = await db2.auth.keypair.restore(exported.privkey, exported.pubkey);
   check("restore returns same user.id", kp2.data?.user?.id === kp1.data?.user?.id, { kp1: kp1.data?.user?.id, kp2: kp2.data?.user?.id });
   console.log(`
 [auth.keypair \u2014 new keypair = new user]`);
@@ -8312,7 +8570,7 @@ Testing against ${BASE_URL}
   console.log(`
 [auth.signUp]`);
   const rawEmail = `Test_${Date.now()}@BB.com`;
-  const su = await db2.auth.signUp({ email: rawEmail, password: "pass123" });
+  const su = await db.auth.signUp({ email: rawEmail, password: "pass123" });
   check("returns {data,error}", su.data !== undefined && "error" in su, su);
   check("data.user has id", !!su.data?.user?.id, su.data);
   check("email lowercased", su.data?.user?.email === rawEmail.toLowerCase(), su.data?.user);
@@ -8323,7 +8581,7 @@ Testing against ${BASE_URL}
   const email = su.data?.user?.email;
   console.log(`
 [auth.signInWithPassword]`);
-  const si = await db2.auth.signInWithPassword({ email, password: "pass123" });
+  const si = await db.auth.signInWithPassword({ email, password: "pass123" });
   check("returns {data,error}", si.data !== undefined && "error" in si, si);
   check("data.session.access_token", !!si.data?.session?.access_token, si.data);
   check("data.session.refresh_token", !!si.data?.session?.refresh_token, si.data?.session);
@@ -8333,28 +8591,28 @@ Testing against ${BASE_URL}
   check("data.user.last_sign_in_at", !!si.data?.user?.last_sign_in_at, si.data?.user);
   console.log(`
 [auth.signInWithPassword - bad creds]`);
-  const bad = await db2.auth.signInWithPassword({ email, password: "wrong" });
+  const bad = await db.auth.signInWithPassword({ email, password: "wrong" });
   check("error on bad creds", !!bad.error, bad);
   console.log(`
 [auth.getUser]`);
-  const gu = await db2.auth.getUser();
+  const gu = await db.auth.getUser();
   check("returns {data,error}", gu.data !== undefined && "error" in gu, gu);
   check("data.user.email matches", gu.data?.user?.email === email, gu.data);
   console.log(`
 [auth.getSession]`);
-  const gs = await db2.auth.getSession();
+  const gs = await db.auth.getSession();
   check("returns {data,error}", gs.data !== undefined && "error" in gs, gs);
   check("data.session.access_token", !!gs.data?.session?.access_token, gs.data);
   check("data.session.refresh_token", !!gs.data?.session?.refresh_token, gs.data?.session);
   console.log(`
 [auth.updateUser]`);
-  const uu = await db2.auth.updateUser({ data: { name: "Alice" } });
+  const uu = await db.auth.updateUser({ data: { name: "Alice" } });
   check("returns {data,error}", uu.data !== undefined && "error" in uu, uu);
   check("user_metadata updated", uu.data?.user?.user_metadata?.name === "Alice", uu.data?.user);
   console.log(`
 [auth.onAuthStateChange]`);
   let fired = false;
-  const { data: { subscription } } = db2.auth.onAuthStateChange((event, sess) => {
+  const { data: { subscription } } = db.auth.onAuthStateChange((event, sess) => {
     fired = true;
   });
   await Bun.sleep(10);
@@ -8363,83 +8621,83 @@ Testing against ${BASE_URL}
   const tbl = `test_${Date.now()}`;
   console.log(`
 [from.insert \u2014 table: ${tbl}]`);
-  const ins1 = await db2.from(tbl).insert({ name: "Alice", score: "10" });
+  const ins1 = await db.from(tbl).insert({ name: "Alice", score: "10" });
   check("returns {data,error}", ins1.data !== undefined && "error" in ins1, ins1);
   check("data[0].name = Alice", ins1.data?.[0]?.name === "Alice", ins1.data);
-  const ins2 = await db2.from(tbl).insert([{ name: "Bob", score: "20" }, { name: "Carol", score: "30" }]);
+  const ins2 = await db.from(tbl).insert([{ name: "Bob", score: "20" }, { name: "Carol", score: "30" }]);
   check("batch insert data.length=2", ins2.data?.length === 2, ins2.data);
   console.log(`
 [from.select]`);
-  const all = await db2.from(tbl).select("*");
+  const all = await db.from(tbl).select("*");
   check("returns {data,error}", all.data !== undefined && "error" in all, all);
   check("data.length=3", all.data?.length === 3, all.data);
   console.log(`
 [filters]`);
-  const feq = await db2.from(tbl).select("*").eq("name", "Alice");
+  const feq = await db.from(tbl).select("*").eq("name", "Alice");
   check(".eq \u2014 1 row", feq.data?.length === 1, feq.data);
-  const fneq = await db2.from(tbl).select("*").neq("name", "Alice");
+  const fneq = await db.from(tbl).select("*").neq("name", "Alice");
   check(".neq \u2014 2 rows", fneq.data?.length === 2, fneq.data);
-  const fin = await db2.from(tbl).select("*").in("name", ["Alice", "Bob"]);
+  const fin = await db.from(tbl).select("*").in("name", ["Alice", "Bob"]);
   check(".in \u2014 2 rows", fin.data?.length === 2, fin.data);
-  const flike = await db2.from(tbl).select("*").like("name", "Ali%");
+  const flike = await db.from(tbl).select("*").like("name", "Ali%");
   check(".like \u2014 1 row", flike.data?.length === 1, flike.data);
-  const for_ = await db2.from(tbl).select("*").or("name.eq.Alice,name.eq.Bob");
+  const for_ = await db.from(tbl).select("*").or("name.eq.Alice,name.eq.Bob");
   check(".or \u2014 2 rows", for_.data?.length === 2, for_.data);
-  const fnot = await db2.from(tbl).select("*").not("name", "eq", "Alice");
+  const fnot = await db.from(tbl).select("*").not("name", "eq", "Alice");
   check(".not \u2014 2 rows", fnot.data?.length === 2, fnot.data);
   console.log(`
 [modifiers]`);
-  const ord = await db2.from(tbl).select("*").order("name", { ascending: true });
+  const ord = await db.from(tbl).select("*").order("name", { ascending: true });
   check(".order asc \u2014 first=Alice", ord.data?.[0]?.name === "Alice", ord.data);
-  const lim = await db2.from(tbl).select("*").limit(2);
+  const lim = await db.from(tbl).select("*").limit(2);
   check(".limit(2) \u2014 2 rows", lim.data?.length === 2, lim.data);
-  const off = await db2.from(tbl).select("*").order("name", { ascending: true }).offset(1).limit(1);
+  const off = await db.from(tbl).select("*").order("name", { ascending: true }).offset(1).limit(1);
   check(".offset(1) \u2014 Bob", off.data?.[0]?.name === "Bob", off.data);
-  const rng = await db2.from(tbl).select("*").order("name", { ascending: true }).range(0, 1);
+  const rng = await db.from(tbl).select("*").order("name", { ascending: true }).range(0, 1);
   check(".range(0,1) \u2014 2 rows", rng.data?.length === 2, rng.data);
-  const cnt = await db2.from(tbl).select("*").count("exact");
+  const cnt = await db.from(tbl).select("*").count("exact");
   check(".count \u2014 count=3", cnt.count === 3, cnt);
-  const sng = await db2.from(tbl).select("*").eq("name", "Alice").single();
+  const sng = await db.from(tbl).select("*").eq("name", "Alice").single();
   check(".single() \u2014 returns object", !Array.isArray(sng.data) && sng.data?.name === "Alice", sng.data);
-  const ms = await db2.from(tbl).select("*").eq("name", "Nobody").maybeSingle();
+  const ms = await db.from(tbl).select("*").eq("name", "Nobody").maybeSingle();
   check(".maybeSingle() \u2014 null if no rows", ms.data === null && !ms.error, ms);
-  const sel = await db2.from(tbl).select("name");
+  const sel = await db.from(tbl).select("name");
   check(".select(cols) \u2014 only name key", sel.data?.[0] && Object.keys(sel.data[0]).length === 1, sel.data?.[0]);
   console.log(`
 [vector search]`);
   const vecTbl = `vec_${Date.now()}`;
-  await db2.from(vecTbl).insert([
+  await db.from(vecTbl).insert([
     { label: "cats", vector: JSON.stringify([0.9, 0.1, 0, 0]) },
     { label: "dogs", vector: JSON.stringify([0.1, 0.9, 0, 0]) },
     { label: "no_vector" }
   ]);
-  const vecRes = await db2.from(vecTbl).select("*").vec([0.85, 0.15, 0, 0], 5);
+  const vecRes = await db.from(vecTbl).select("*").vec([0.85, 0.15, 0, 0], 5);
   check(".vec \u2014 returns {data,error}", vecRes.data !== undefined && "error" in vecRes, vecRes);
   check(".vec \u2014 closest match is cats", vecRes.data?.[0]?.label === "cats", vecRes.data);
   check(".vec \u2014 includes _distance", typeof vecRes.data?.[0]?._distance === "number", vecRes.data?.[0]);
   check(".vec \u2014 excludes rows without a vector", vecRes.data?.every((r) => r.label !== "no_vector"), vecRes.data);
   check(".vec \u2014 sorted ascending by _distance", (vecRes.data?.length ?? 0) < 2 || vecRes.data[0]._distance <= vecRes.data[1]._distance, vecRes.data);
-  const vecLimited = await db2.from(vecTbl).select("*").vec([0.85, 0.15, 0, 0], 1);
+  const vecLimited = await db.from(vecTbl).select("*").vec([0.85, 0.15, 0, 0], 1);
   check(".vec \u2014 limit respected", vecLimited.data?.length === 1, vecLimited.data);
   console.log(`
 [column validation]`);
-  const badSelectNonEmpty = await db2.from(tbl).select("bogus_col");
+  const badSelectNonEmpty = await db.from(tbl).select("bogus_col");
   check("select unknown column (non-empty result set) \u2014 400", !!badSelectNonEmpty.error, badSelectNonEmpty);
-  const badOrderNonEmpty = await db2.from(tbl).select("*").order("bogus_col");
+  const badOrderNonEmpty = await db.from(tbl).select("*").order("bogus_col");
   check("order unknown column (non-empty result set) \u2014 400", !!badOrderNonEmpty.error, badOrderNonEmpty);
-  const badSelectEmpty = await db2.from(tbl).select("bogus_col").eq("name", "NoSuchPersonAtAll");
+  const badSelectEmpty = await db.from(tbl).select("bogus_col").eq("name", "NoSuchPersonAtAll");
   check("select unknown column (empty result set) \u2014 400", !!badSelectEmpty.error, badSelectEmpty);
-  const badOrderEmpty = await db2.from(tbl).select("*").eq("name", "NoSuchPersonAtAll").order("bogus_col");
+  const badOrderEmpty = await db.from(tbl).select("*").eq("name", "NoSuchPersonAtAll").order("bogus_col");
   check("order unknown column (empty result set) \u2014 400", !!badOrderEmpty.error, badOrderEmpty);
-  const goodSelectEmpty = await db2.from(tbl).select("name").eq("name", "NoSuchPersonAtAll");
+  const goodSelectEmpty = await db.from(tbl).select("name").eq("name", "NoSuchPersonAtAll");
   check("select known column (empty result set) \u2014 ok", !goodSelectEmpty.error, goodSelectEmpty);
   console.log(`
 [update + delete]`);
-  const upd = await db2.from(tbl).update({ score: "99" }).eq("name", "Alice");
+  const upd = await db.from(tbl).update({ score: "99" }).eq("name", "Alice");
   check(".update.eq \u2014 score=99", upd.data?.[0]?.score === "99", upd.data);
-  const del = await db2.from(tbl).delete().eq("name", "Carol");
+  const del = await db.from(tbl).delete().eq("name", "Carol");
   check(".delete.eq \u2014 ok", !del.error, del);
-  const afterDel = await db2.from(tbl).select("*");
+  const afterDel = await db.from(tbl).select("*");
   check("2 rows remain after delete", afterDel.data?.length === 2, afterDel.data);
   console.log(`
 [Prefer: return=minimal]`);
@@ -8455,14 +8713,14 @@ Testing against ${BASE_URL}
   check("Content-Range header present", crRes.headers.has("content-range"), crRes.headers.get("content-range"));
   console.log(`
 [auth.signOut]`);
-  await db2.auth.signOut();
-  const afterOut = await db2.auth.getUser();
+  await db.auth.signOut();
+  const afterOut = await db.auth.getUser();
   check("getUser after signOut = error", !!afterOut.error, afterOut);
   console.log(`
 [auth.setSession]`);
-  const ss = await db2.auth.setSession({ access_token: "fake", refresh_token: "fake" });
+  const ss = await db.auth.setSession({ access_token: "fake", refresh_token: "fake" });
   check("setSession returns {data,error}", ss.data !== undefined && "error" in ss, ss);
-  const rpf = await db2.auth.resetPasswordForEmail("anyone@example.com");
+  const rpf = await db.auth.resetPasswordForEmail("anyone@example.com");
   check("resetPasswordForEmail hits real /auth/v1/recover endpoint", !rpf.error, rpf);
   const rtTbl = `rt_${Date.now()}`;
   console.log(`
@@ -8485,7 +8743,7 @@ Testing against ${BASE_URL}
       res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString()));
     };
   });
-  await db2.from(rtTbl).insert({ name: "rt_alice", score: "1" });
+  await db.from(rtTbl).insert({ name: "rt_alice", score: "1" });
   let rtMsg;
   try {
     rtMsg = await recv1;
@@ -8503,7 +8761,7 @@ Testing against ${BASE_URL}
       res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString()));
     };
   });
-  await db2.from(rtTbl).update({ score: "99" }).eq("name", "rt_alice");
+  await db.from(rtTbl).update({ score: "99" }).eq("name", "rt_alice");
   let rtUpd;
   try {
     rtUpd = await recv2;
@@ -8520,7 +8778,7 @@ Testing against ${BASE_URL}
       res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString()));
     };
   });
-  await db2.from(rtTbl).delete().eq("name", "rt_alice");
+  await db.from(rtTbl).delete().eq("name", "rt_alice");
   let rtDel;
   try {
     rtDel = await recv3;
@@ -8532,7 +8790,7 @@ Testing against ${BASE_URL}
   check("realtime DELETE old.name=rt_alice", rtDel?.old?.name === "rt_alice", rtDel);
   ws1.close();
   const rtAuthTbl = `rtauth_${Date.now()}`;
-  const kpReauth = await db2.auth.keypair.signIn();
+  const kpReauth = await db.auth.keypair.signIn();
   const authToken = kpReauth.data?.session?.access_token;
   const ws2 = new globalThis.WebSocket(`${wsUrl}?token=${authToken}`);
   await wsWait(ws2, "open");
@@ -8544,7 +8802,7 @@ Testing against ${BASE_URL}
       res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString()));
     };
   });
-  await db2.from(rtAuthTbl).insert({ name: "auth_probe" });
+  await db.from(rtAuthTbl).insert({ name: "auth_probe" });
   let rtAuthMsg;
   try {
     rtAuthMsg = await recv4;
@@ -8555,39 +8813,855 @@ Testing against ${BASE_URL}
   ws2.close();
   const rtTbl2 = `rt2_${Date.now()}`;
   const chEvents = [];
-  const ch = db2.channel("test-ch").on("postgres_changes", { event: "*", schema: "public", table: rtTbl2 }, (payload) => chEvents.push(payload)).subscribe();
+  const ch = db.channel("test-ch").on("postgres_changes", { event: "*", schema: "public", table: rtTbl2 }, (payload) => chEvents.push(payload)).subscribe();
   await Bun.sleep(200);
-  await db2.from(rtTbl2).insert({ label: "sdk_test" });
+  await db.from(rtTbl2).insert({ label: "sdk_test" });
   await Bun.sleep(300);
   check("SDK channel INSERT event received", chEvents.some((e) => e.eventType === "INSERT" && e.new?.label === "sdk_test"), chEvents);
   ch.unsubscribe();
   console.log(`
 ${"=".repeat(40)}`);
   console.log(`${pass} passed, ${fail} failed`);
-  if (fail > 0)
-    process.exit(1);
-} else if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-  console.log(`BusyBase CLI
+  return fail === 0;
+};
+var init_selftest = __esm(() => {
+  init_sdk();
+});
+
+// src/cli.ts
+init_sdk();
+init_package();
+import { parseArgs } from "util";
+import { chmodSync, existsSync, mkdirSync as mkdirSync2, readFileSync, renameSync, rmSync, watch as watchFile, writeFileSync } from "fs";
+import { copyFile, open as open2 } from "fs/promises";
+import { homedir } from "os";
+import { dirname, join as join3, resolve } from "path";
+
+// src/tabular.ts
+var cellText = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+var csvCell = (v) => {
+  const s = cellText(v);
+  return /[",\r\n]/.test(s) || s !== s.trim() ? `"${s.replace(/"/g, '""')}"` : s;
+};
+var csvLine = (values) => values.map(csvCell).join(",");
+var columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))];
+var toCsv = (rows, columns = columnsOf(rows)) => [csvLine(columns), ...rows.map((r) => csvLine(columns.map((c) => r[c])))].join(`
+`);
+var parseCsv = (text) => {
+  const src = text.replace(/^\uFEFF/, "");
+  const rows = [];
+  let row = [], cell = "", quoted = false, i = 0;
+  const endCell = () => {
+    row.push(cell);
+    cell = "";
+  };
+  const endRow = () => {
+    endCell();
+    if (row.length > 1 || row[0] !== "")
+      rows.push(row);
+    row = [];
+  };
+  while (i < src.length) {
+    const ch = src[i];
+    if (quoted) {
+      if (ch !== '"')
+        cell += ch;
+      else if (src[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else
+        quoted = false;
+    } else if (ch === '"' && cell === "")
+      quoted = true;
+    else if (ch === ",")
+      endCell();
+    else if (ch === `
+`)
+      endRow();
+    else if (ch !== "\r" || src[i + 1] !== `
+`)
+      cell += ch;
+    i++;
+  }
+  if (quoted)
+    throw new Error("Unclosed quote in CSV");
+  if (cell !== "" || row.length)
+    endRow();
+  return rows;
+};
+var NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+var isSafeNumber = (s) => NUMBER.test(s) && (!/^-?\d+$/.test(s) || Number.isSafeInteger(Number(s)));
+var isJson = (s) => {
+  if (!/^[[{]/.test(s))
+    return false;
+  try {
+    JSON.parse(s);
+    return true;
+  } catch {
+    return false;
+  }
+};
+var converterFor = (values, declared) => {
+  const filled = values.filter((v) => v !== "");
+  if (declared === "TEXT" || !filled.length)
+    return (s) => s;
+  if (filled.every(isSafeNumber))
+    return Number;
+  if (filled.every((v) => v === "true" || v === "false"))
+    return (s) => s === "true";
+  if (filled.every(isJson))
+    return (s) => JSON.parse(s);
+  return (s) => s;
+};
+var csvToRows = (text, types = {}) => {
+  const [header, ...body] = parseCsv(text);
+  if (!header)
+    return [];
+  const columns = header.map((c) => c.trim());
+  const wrong = body.findIndex((r) => r.length !== columns.length);
+  if (wrong >= 0)
+    throw new Error(`Row ${wrong + 1} has ${body[wrong].length} cells, the header has ${columns.length}`);
+  const convert = columns.map((c, i) => c === "id" ? (s) => s : converterFor(body.map((r) => r[i]), types[c]));
+  return body.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i] === "" ? null : convert[i](r[i])]).filter(([c, v]) => c !== "id" || v !== null)));
+};
+var parseRows = (text, format, types) => {
+  if (format === "csv")
+    return csvToRows(text, types);
+  const parsed = format === "ndjson" ? text.split(`
+`).filter((l) => l.trim()).map((l, i) => {
+    try {
+      return JSON.parse(l);
+    } catch {
+      throw new Error(`Line ${i + 1} is not valid JSON`);
+    }
+  }) : JSON.parse(text);
+  const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.data) ? parsed.data : [parsed];
+  if (rows.some((r) => !r || typeof r !== "object" || Array.isArray(r)))
+    throw new Error("Every row must be a JSON object");
+  return rows;
+};
+var formatOf = (path) => /\.csv$/i.test(path) ? "csv" : /\.(ndjson|jsonl)$/i.test(path) ? "ndjson" : /\.json$/i.test(path) ? "json" : null;
+var toTable = (rows, columns = columnsOf(rows), maxWidth = 40) => {
+  if (!columns.length)
+    return "(no rows)";
+  const clip = (s) => {
+    const flat = s.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+    return Bun.stringWidth(flat) > maxWidth ? flat.slice(0, maxWidth - 1) + "\u2026" : flat;
+  };
+  const cells = rows.map((r) => columns.map((c) => clip(r[c] === null || r[c] === undefined ? "NULL" : cellText(r[c]))));
+  const widths = columns.map((c, i) => Math.max(Bun.stringWidth(c), ...cells.map((r) => Bun.stringWidth(r[i]))));
+  const numeric = columns.map((c) => rows.length > 0 && rows.every((r) => r[c] === null || typeof r[c] === "number"));
+  const pad = (s, i) => {
+    const gap = " ".repeat(Math.max(0, widths[i] - Bun.stringWidth(s)));
+    return numeric[i] ? gap + s : s + gap;
+  };
+  const line = (r) => r.map(pad).join("  ").trimEnd();
+  return [line(columns), widths.map((w) => "\u2500".repeat(w)).join("  "), ...cells.map(line)].join(`
+`);
+};
+
+// src/cli.ts
+var OPTIONS = {
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+  url: { type: "string" },
+  key: { type: "string" },
+  token: { type: "string" },
+  table: { type: "boolean", short: "t" },
+  csv: { type: "boolean" },
+  json: { type: "boolean" },
+  port: { type: "string", short: "p" },
+  host: { type: "string" },
+  dir: { type: "string", short: "d" },
+  hooks: { type: "string" },
+  log: { type: "boolean" },
+  watch: { type: "boolean", short: "w" },
+  open: { type: "boolean" },
+  select: { type: "string", short: "s" },
+  order: { type: "string", short: "o" },
+  limit: { type: "string", short: "l" },
+  offset: { type: "string" },
+  count: { type: "boolean" },
+  out: { type: "string" },
+  format: { type: "string", short: "f" },
+  upsert: { type: "boolean" },
+  write: { type: "boolean" },
+  force: { type: "boolean" }
+};
+var die = (msg) => {
+  console.error("Error:", msg);
+  process.exit(1);
+};
+var parsed = (() => {
+  try {
+    return parseArgs({ args: process.argv.slice(2), options: OPTIONS, allowPositionals: true, strict: true });
+  } catch (e) {
+    return die(`${e instanceof Error ? e.message : String(e)}
+Run "busybase help" to see every command and option.`);
+  }
+})();
+var opt = parsed.values;
+var [cmd, ...args] = parsed.positionals;
+var BASE_URL = (opt.url || process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`).replace(/\/+$/, "");
+var KEY = opt.key || process.env.BUSYBASE_KEY || "local";
+var STUDIO_TOKEN2 = opt.token || process.env.BUSYBASE_STUDIO_TOKEN;
+var HOME = process.env.BUSYBASE_HOME || join3(homedir(), ".busybase");
+var fileStore = () => {
+  const path = join3(HOME, "sessions.json");
+  const read = () => {
+    try {
+      return JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      return {};
+    }
+  };
+  const write = (all) => {
+    mkdirSync2(HOME, { recursive: true, mode: 448 });
+    writeFileSync(path, JSON.stringify(all, null, 2), { mode: 384 });
+    chmodSync(path, 384);
+  };
+  return {
+    getItem: (k) => read()[BASE_URL]?.[k] ?? null,
+    setItem: (k, v) => {
+      const all = read();
+      all[BASE_URL] = { ...all[BASE_URL], [k]: v };
+      write(all);
+    },
+    removeItem: (k) => {
+      const all = read();
+      if (all[BASE_URL]?.[k] === undefined)
+        return;
+      delete all[BASE_URL][k];
+      if (!Object.keys(all[BASE_URL]).length)
+        delete all[BASE_URL];
+      write(all);
+    }
+  };
+};
+var client = null;
+var db2 = () => client ??= sdk_default(BASE_URL, KEY, { auth: { storage: fileStore() } });
+var unreachable = (message) => /ECONNREFUSED|Unable to connect|fetch failed|ConnectionRefused/i.test(message);
+var startHint = () => `No BusyBase server answered at ${BASE_URL}. Start one with "busybase serve", or point elsewhere with --url.`;
+var asRows = (data) => {
+  const list = Array.isArray(data) ? data : data === null || data === undefined ? [] : [data];
+  return list.map((r) => r && typeof r === "object" ? r : { value: r });
+};
+var show = (rows, json, prefer = "json") => {
+  if (opt.csv)
+    console.log(toCsv(rows));
+  else if (opt.json || !(opt.table || prefer === "table" && process.stdout.isTTY))
+    console.log(JSON.stringify(json, null, 2));
+  else
+    console.log(toTable(rows));
+};
+var done = (r, hint) => {
+  if (!r?.error)
+    return show(asRows(r?.data), r);
+  console.log(JSON.stringify(r, null, 2));
+  if (unreachable(r.error.message ?? ""))
+    console.error(startHint());
+  else if (hint)
+    console.error(hint);
+  process.exitCode = 1;
+};
+var studio = async (path, init = {}) => {
+  const headers = { "Content-Type": "application/json", ...STUDIO_TOKEN2 ? { Authorization: `Bearer ${STUDIO_TOKEN2}` } : {} };
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers }).catch(() => die(startHint()));
+  if (res.ok)
+    return res;
+  const message = await res.json().then((b) => b?.error?.message, () => null) ?? `Request failed (${res.status})`;
+  if (res.status === 401)
+    return die(`${message}
+Pass the token with --token or BUSYBASE_STUDIO_TOKEN.`);
+  return die(path === "/studio/api/sql" && !opt.write && /read-only/.test(message) ? "This statement changes data. Run it again with --write to allow that." : message);
+};
+var studioData = async (path, init) => (await (await studio(path, init)).json()).data;
+var usageError = (name) => die(`Usage: busybase ${COMMANDS[name].usage}`);
+var parseJsonArg = (s, label) => {
+  try {
+    return JSON.parse(s);
+  } catch (e) {
+    return die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+};
+var readInput = async (source) => {
+  if (source === "-")
+    return Bun.stdin.text();
+  if (!existsSync(source))
+    return die(`File not found: ${source}`);
+  return Bun.file(source).text();
+};
+var jsonInput = async (arg, label) => parseJsonArg(arg === "-" || arg.startsWith("@") ? await readInput(arg === "-" ? arg : arg.slice(1)) : arg, label);
+var applyFilters = (q, filters) => {
+  for (const f of filters) {
+    const nullish = /^([A-Za-z_]\w*):(!?)null$/.exec(f);
+    if (nullish) {
+      nullish[2] ? q.not(nullish[1], "is", null) : q.is(nullish[1], null);
+      continue;
+    }
+    const m = /^([^=<>!~]+)(>=|<=|!=|=|>|<|~)([\s\S]*)$/.exec(f);
+    if (!m)
+      die(`Invalid filter "${f}" (expected col=value, col!=value, col>value, col>=value, col<value, col<=value, col~text, col:null or col:!null)`);
+    const [, col, op, value] = m;
+    if (op === "=")
+      q.eq(col, value);
+    else if (op === "!=")
+      q.neq(col, value);
+    else if (op === ">")
+      q.gt(col, value);
+    else if (op === ">=")
+      q.gte(col, value);
+    else if (op === "<")
+      q.lt(col, value);
+    else if (op === "<=")
+      q.lte(col, value);
+    else
+      q.ilike(col, `%${value}%`);
+  }
+  return q;
+};
+var wholeNumber = (value, label) => {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : die(`Invalid ${label}: ${value}`);
+};
+var applyOrder = (q) => {
+  for (const part of opt.order?.split(",") ?? []) {
+    const [col, dir = "asc"] = part.trim().split(/[.:\s]+/);
+    if (!col || !/^(asc|desc)$/i.test(dir))
+      die(`Invalid --order "${part}" (expected col, col.asc or col.desc)`);
+    q.order(col, { ascending: dir.toLowerCase() === "asc" });
+  }
+  return q;
+};
+var chooseFormat = (path, fallback) => {
+  if (opt.format && !["json", "ndjson", "csv"].includes(opt.format))
+    die(`Unknown --format "${opt.format}" (use json, ndjson or csv)`);
+  return opt.format ?? (opt.csv ? "csv" : path ? formatOf(path) : null) ?? fallback;
+};
+var openBrowser = (url) => {
+  const command = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["cmd", "/c", "start", "", url] : ["xdg-open", url];
+  try {
+    Bun.spawn(command, { stdout: "ignore", stderr: "ignore" }).unref();
+  } catch {}
+  console.log(url);
+};
+var HOOKS_TEMPLATE = `export default {
+  canAccess({ user, table, method }) {
+    return true;
+  },
+
+  beforeInsert(table, rows, { user }) {
+    for (const row of rows) row.created_at ??= new Date().toISOString();
+  },
+};
+`;
+var serve = async () => {
+  if (opt.port) {
+    const n = Number(opt.port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535)
+      die(`Invalid port: ${opt.port}`);
+    process.env.BUSYBASE_PORT = String(n);
+  }
+  if (opt.host)
+    process.env.BUSYBASE_HOST = opt.host;
+  if (opt.dir)
+    process.env.BUSYBASE_DIR = opt.dir;
+  if (opt.token)
+    process.env.BUSYBASE_STUDIO_TOKEN = opt.token;
+  if (opt.hooks)
+    process.env.BUSYBASE_HOOKS = /^[.\/]|^[A-Za-z]:/.test(opt.hooks) ? opt.hooks : `./${opt.hooks}`;
+  if (opt.log)
+    process.env.BUSYBASE_LOG = "1";
+  const dashboard = `http://localhost:${process.env.BUSYBASE_PORT || 54321}/`;
+  if (!opt.watch) {
+    await init_server().then(() => ({}));
+    if (opt.open)
+      openBrowser(dashboard);
+    return;
+  }
+  const hooksFile = process.env.BUSYBASE_HOOKS ? resolve(process.env.BUSYBASE_HOOKS) : die("--watch restarts the server when the hooks file changes; name one with --hooks");
+  if (!existsSync(hooksFile))
+    die(`File not found: ${hooksFile}`);
+  const compiled = /^(\/\$bunfs|[A-Za-z]:[\\/]~BUN)/.test(Bun.main);
+  const start = () => Bun.spawn([process.execPath, ...compiled ? [] : [Bun.main], "serve"], { stdio: ["inherit", "inherit", "inherit"], env: process.env });
+  let child = start(), timer, restarting = null;
+  const restart = async () => {
+    console.log("[BusyBase] Hooks changed, restarting");
+    child.kill();
+    await child.exited;
+    child = start();
+    restarting = null;
+  };
+  const name = hooksFile.split(/[\\/]/).pop();
+  watchFile(dirname(hooksFile), (_, changed) => {
+    if (changed && changed !== name)
+      return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      restarting ??= restart();
+    }, 100);
+  });
+  const stop = async () => {
+    clearTimeout(timer);
+    await restarting;
+    child.kill();
+    process.exit(await child.exited);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  if (opt.open)
+    openBrowser(dashboard);
+};
+var importRows = async (table, source) => {
+  const format = chooseFormat(source === "-" ? undefined : source, "json");
+  const text = await readInput(source);
+  let types = {};
+  if (format === "csv") {
+    const res = await fetch(`${BASE_URL}/studio/api/tables/${encodeURIComponent(table)}`, { headers: STUDIO_TOKEN2 ? { Authorization: `Bearer ${STUDIO_TOKEN2}` } : {} }).catch(() => die(startHint()));
+    const schema = res.ok ? await res.json() : null;
+    types = Object.fromEntries((schema?.data?.columns ?? []).map((c) => [c.name, c.type]));
+  }
+  let rows;
+  try {
+    rows = parseRows(text, format, types);
+  } catch (e) {
+    return die(`Could not read ${source === "-" ? "stdin" : source} as ${format}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const BATCH = 500;
+  for (let i = 0;i < rows.length; i += BATCH) {
+    const part = rows.slice(i, i + BATCH);
+    const r = await (opt.upsert ? db2().from(table).upsert(part) : db2().from(table).insert(part));
+    if (r.error)
+      die(`${unreachable(r.error.message) ? startHint() : r.error.message}
+${i} of ${rows.length} rows were imported before this error (failed in rows ${i + 1}-${i + part.length}).`);
+    if (process.stderr.isTTY)
+      process.stderr.write(`\r${i + part.length}/${rows.length}`);
+  }
+  if (process.stderr.isTTY && rows.length)
+    process.stderr.write("\r\x1B[K");
+  console.log(`Imported ${rows.length} ${rows.length === 1 ? "row" : "rows"} into ${table}`);
+};
+var exportRows = async (table, filters) => {
+  const format = chooseFormat(opt.out, "json");
+  const PAGE = 1000;
+  const max = opt.limit === undefined ? Infinity : wholeNumber(opt.limit, "limit");
+  const base = opt.offset === undefined ? 0 : wholeNumber(opt.offset, "offset");
+  const page = (from, size) => {
+    const q = applyFilters(db2().from(table).select(opt.select ?? "*"), filters);
+    return applyOrder(q).offset(base + from).limit(size);
+  };
+  const first = await page(0, Math.min(PAGE, max));
+  if (first.error)
+    die(unreachable(first.error.message) ? startHint() : first.error.message);
+  const temp = opt.out ? `${opt.out}.partial` : null;
+  const file = temp ? await open2(temp, "w") : null;
+  const write = async (s) => {
+    if (file)
+      await file.write(s);
+    else
+      await Bun.write(Bun.stdout, s);
+  };
+  const columns = first.data.length ? Object.keys(first.data[0]) : [];
+  let total = 0, data = first.data;
+  if (format === "csv")
+    await write(csvLine(columns) + `
+`);
+  if (format === "json")
+    await write("[");
+  while (data.length) {
+    const lines = data.map((r) => format === "csv" ? csvLine(columns.map((c) => r[c])) : JSON.stringify(r));
+    await write(format === "json" ? (total ? `,
+` : `
+`) + lines.join(`,
+`) : lines.join(`
+`) + `
+`);
+    total += data.length;
+    if (data.length < PAGE || total >= max)
+      break;
+    const next = await page(total, Math.min(PAGE, max - total));
+    if (next.error) {
+      await file?.close();
+      if (temp)
+        rmSync(temp, { force: true });
+      die(next.error.message);
+    }
+    data = next.data;
+  }
+  if (format === "json")
+    await write(`
+]
+`);
+  await file?.close();
+  if (temp) {
+    renameSync(temp, opt.out);
+    console.error(`Exported ${total} ${total === 1 ? "row" : "rows"} to ${opt.out}`);
+  }
+};
+var restore = async (source) => {
+  if (!existsSync(source))
+    die(`File not found: ${source}`);
+  const header = await Bun.file(source).slice(0, 15).text();
+  if (header !== "SQLite format 3")
+    die(`${source} is not a SQLite database`);
+  const dir = opt.dir || process.env.BUSYBASE_DIR || "busybase_data";
+  const target = join3(dir, "db.sqlite");
+  if (resolve(source) === resolve(target))
+    die("The backup and the target are the same file");
+  const running = await fetch(`${BASE_URL}/studio/config`, { headers: STUDIO_TOKEN2 ? { Authorization: `Bearer ${STUDIO_TOKEN2}` } : {} }).then((r) => r.ok ? r.json() : null, () => null);
+  if (running?.data?.BUSYBASE_DIR && resolve(running.data.BUSYBASE_DIR) === resolve(dir))
+    die(`A server is using ${dir}. Stop it first, then restore.`);
+  mkdirSync2(dir, { recursive: true });
+  if (existsSync(target)) {
+    if (!opt.force)
+      die(`${target} already exists. Pass --force to replace it (the current database is kept next to it).`);
+    const kept = `${target}.before-restore-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}`;
+    for (const suffix of ["", "-wal", "-shm"])
+      if (existsSync(target + suffix))
+        renameSync(target + suffix, kept + suffix);
+    console.log(`Kept the previous database as ${kept}`);
+  }
+  await copyFile(source, target);
+  console.log(`Restored ${source} to ${target}`);
+};
+var init = () => {
+  const files = {
+    ".env": `BUSYBASE_PORT=54321
+BUSYBASE_DIR=busybase_data
+BUSYBASE_HOOKS=./busybase.hooks.js
+`,
+    "busybase.hooks.js": HOOKS_TEMPLATE
+  };
+  for (const [name, content] of Object.entries(files)) {
+    if (existsSync(name))
+      console.log(`  kept     ${name} (already exists)`);
+    else {
+      writeFileSync(name, content);
+      console.log(`  created  ${name}`);
+    }
+  }
+  const ignored = existsSync(".gitignore") ? readFileSync(".gitignore", "utf8") : "";
+  const missing = ["busybase_data/", ".env"].filter((l) => !ignored.split(/\r?\n/).includes(l));
+  if (missing.length) {
+    writeFileSync(".gitignore", ignored + (ignored && !ignored.endsWith(`
+`) ? `
+` : "") + missing.join(`
+`) + `
+`);
+    console.log(`  updated  .gitignore`);
+  }
+  console.log(`
+Next: busybase serve --watch --log --open`);
+};
+var COMMANDS = {
+  serve: {
+    group: "Server",
+    usage: "serve [--port n] [--dir path] [--hooks file]",
+    about: "Start the server",
+    notes: `  -p, --port <n>       Port (default 54321)
+      --host <addr>    Bind address (default 127.0.0.1)
+  -d, --dir <path>     Data directory (default busybase_data)
+      --hooks <file>   Hooks file
+      --token <token>  Token required for the admin API
+      --log            Print every request
+  -w, --watch          Restart when the hooks file changes
+      --open           Open the dashboard in a browser`,
+    examples: ["serve", "serve --port 8080 --dir ./data --log", "serve --hooks ./busybase.hooks.js --watch"],
+    run: serve
+  },
+  init: { group: "Server", usage: "init", about: "Create a starter .env, hooks file and .gitignore entries here", run: init },
+  status: {
+    group: "Server",
+    usage: "status",
+    about: "Check the server and show what it holds",
+    run: async () => {
+      const [config, tables] = await Promise.all([studioData("/studio/config"), studioData("/studio/api/schema")]);
+      const rows = tables.reduce((n, t) => n + t.count, 0);
+      const info = { url: BASE_URL, version: config.version, data: config.BUSYBASE_DIR, tables: tables.length, rows };
+      if (opt.json)
+        return console.log(JSON.stringify(info, null, 2));
+      for (const [k, v] of Object.entries(info))
+        console.log(`${k.padEnd(8)} ${v}`);
+    }
+  },
+  open: { group: "Server", usage: "open", about: "Open the dashboard in a browser", run: () => openBrowser(`${BASE_URL}/`) },
+  test: {
+    group: "Server",
+    usage: "test",
+    about: "Run the SDK self-test against a running server",
+    run: async () => {
+      const up = await fetch(`${BASE_URL}/healthz`).then((r) => r.ok, () => false);
+      if (!up)
+        die(startHint());
+      await Promise.resolve().then(() => init_selftest());
+      process.exit(await selftest(BASE_URL, KEY) ? 0 : 1);
+    }
+  },
+  tables: {
+    group: "Data",
+    usage: "tables",
+    about: "List tables with row counts",
+    run: async () => {
+      const list = (await studioData("/studio/api/schema")).map((t) => ({ table: t.name, rows: t.count, columns: t.columns.length }));
+      show(list, list, "table");
+    }
+  },
+  schema: {
+    group: "Data",
+    usage: "schema <table>",
+    about: "Show a table's columns and types",
+    run: async ([table]) => {
+      if (!table)
+        usageError("schema");
+      const s = await studioData(`/studio/api/tables/${encodeURIComponent(table)}`);
+      show(s.columns, s, "table");
+    }
+  },
+  query: {
+    group: "Data",
+    usage: "query <table> [filter ...]",
+    about: "Read rows",
+    notes: `  Filters: col=v  col!=v  col>v  col>=v  col<v  col<=v  col~text (contains)  col:null  col:!null
+  Quote filters that hold <, > or !, so the shell leaves them alone.
+
+  -s, --select <cols>  Columns to return
+  -o, --order <cols>   Sort, e.g. created.desc,name
+  -l, --limit <n>      Most rows to return (default 1000)
+      --offset <n>     Rows to skip
+      --count          Include the total count`,
+    examples: ["query todos done=false", "query todos 'priority>=2' --order priority.desc --limit 10 --table"],
+    run: async ([table, ...filters]) => {
+      if (!table)
+        usageError("query");
+      const q = applyOrder(applyFilters(db2().from(table).select(opt.select ?? "*", opt.count ? { count: "exact" } : undefined), filters));
+      if (opt.limit !== undefined)
+        q.limit(wholeNumber(opt.limit, "limit"));
+      if (opt.offset !== undefined)
+        q.offset(wholeNumber(opt.offset, "offset"));
+      const r = await q;
+      done(r);
+      if (opt.count && !r.error && (opt.table || opt.csv))
+        console.error(`${r.count} rows match`);
+    }
+  },
+  insert: {
+    group: "Data",
+    usage: "insert <table> <json | @file | ->",
+    about: "Insert one row or an array of rows",
+    examples: [`insert todos '{"title":"Buy milk"}'`, "insert todos @rows.json", "cat rows.json | busybase insert todos -"],
+    run: async ([table, json]) => {
+      if (!table || !json)
+        usageError("insert");
+      done(await db2().from(table).insert(await jsonInput(json, "insert body")));
+    }
+  },
+  update: {
+    group: "Data",
+    usage: "update <table> <json> [filter ...]",
+    about: "Update matching rows",
+    examples: [`update todos '{"done":true}' id=42`],
+    run: async ([table, json, ...filters]) => {
+      if (!table || !json)
+        usageError("update");
+      done(await applyFilters(db2().from(table).update(await jsonInput(json, "update body")), filters));
+    }
+  },
+  delete: {
+    group: "Data",
+    usage: "delete <table> <filter> ...",
+    about: "Delete matching rows (a filter is required)",
+    examples: ["delete todos done=true"],
+    run: async ([table, ...filters]) => {
+      if (!table || !filters.length)
+        usageError("delete");
+      done(await applyFilters(db2().from(table).delete(), filters));
+    }
+  },
+  vec: {
+    group: "Data",
+    usage: "vec <table> <embedding-json> [limit]",
+    about: "Vector similarity search",
+    run: async ([table, json, limit = "10"]) => {
+      if (!table || !json)
+        usageError("vec");
+      const embedding = await jsonInput(json, "embedding");
+      if (!Array.isArray(embedding) || !embedding.every((n) => typeof n === "number"))
+        die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
+      done(await db2().from(table).select("*").vec(embedding, wholeNumber(limit, "limit")));
+    }
+  },
+  watch: {
+    group: "Data",
+    usage: "watch <table>",
+    about: "Print changes to a table as they happen",
+    run: ([table]) => {
+      if (!table)
+        usageError("watch");
+      db2().channel(`cli-${table}`).on("postgres_changes", { event: "*", schema: "public", table }, (p) => {
+        if (opt.json)
+          console.log(JSON.stringify(p));
+        else
+          console.log(`${p.commit_timestamp.slice(11, 23)} ${p.eventType.padEnd(6)} ${JSON.stringify(p.new ?? p.old)}`);
+      }).subscribe();
+      console.error(`Watching ${table} at ${BASE_URL} (Ctrl+C to stop)`);
+    }
+  },
+  sql: {
+    group: "Data",
+    usage: "sql <statements | @file | -> [--write]",
+    about: "Run SQL (read-only unless --write)",
+    notes: "      --write          Allow statements that change data. Hooks and realtime do not see these changes.",
+    examples: ["sql 'select count(*) from todos'", "sql 'delete from todos where done' --write"],
+    run: async ([input]) => {
+      if (!input)
+        usageError("sql");
+      const text = input === "-" || input.startsWith("@") ? await readInput(input === "-" ? input : input.slice(1)) : input;
+      const r = await studioData("/studio/api/sql", { method: "POST", body: JSON.stringify({ sql: text, write: !!opt.write }) });
+      if (!r.columns.length)
+        return console.log(`OK, ${r.rowsAffected} ${r.rowsAffected === 1 ? "row" : "rows"} changed`);
+      const rows = r.rows.map((v) => Object.fromEntries(r.columns.map((c, i) => [c, v[i]])));
+      show(rows, rows, "table");
+      if (r.truncated)
+        console.error(`Showing the first ${r.rows.length} of ${r.rowCount} rows`);
+    }
+  },
+  import: {
+    group: "Move data",
+    usage: "import <table> <file | -> [--upsert]",
+    about: "Load a CSV, JSON or NDJSON file",
+    notes: `      --upsert         Replace rows whose id already exists
+  -f, --format <fmt>   json, ndjson or csv (default: from the file name)`,
+    examples: ["import contacts contacts.csv", "import todos todos.json --upsert"],
+    run: ([table, file]) => table && file ? importRows(table, file) : usageError("import")
+  },
+  export: {
+    group: "Move data",
+    usage: "export <table> [filter ...] [--out file]",
+    about: "Save rows as JSON, NDJSON or CSV",
+    notes: `      --out <file>     Write to a file (default: stdout)
+  -f, --format <fmt>   json, ndjson or csv (default: from the file name)
+      Takes the same filters, --select, --order and --limit as query.`,
+    examples: ["export todos --out todos.csv", "export todos done=true -f ndjson"],
+    run: ([table, ...filters]) => table ? exportRows(table, filters) : usageError("export")
+  },
+  backup: {
+    group: "Move data",
+    usage: "backup [file]",
+    about: "Save a consistent copy of the whole database, while it runs",
+    run: async ([file]) => {
+      const target = file ?? `busybase-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.sqlite`;
+      if (existsSync(target) && !opt.force)
+        die(`${target} already exists. Pass --force to overwrite it.`);
+      const res = await studio("/studio/api/backup");
+      const temp = `${target}.partial`;
+      writeFileSync(temp, "", { mode: 384 });
+      const expected = Number(res.headers.get("X-Backup-Size"));
+      const handle = await open2(temp, "w", 384);
+      let written = 0;
+      for await (const chunk of res.body) {
+        await handle.write(chunk);
+        written += chunk.length;
+      }
+      await handle.close();
+      if (written !== expected) {
+        rmSync(temp, { force: true });
+        die(`The backup stopped early (${written} of ${expected} bytes)`);
+      }
+      renameSync(temp, target);
+      console.log(`Saved ${target} (${(written / 1024).toFixed(0)} KB). It holds password hashes, so keep it private.`);
+    }
+  },
+  restore: {
+    group: "Move data",
+    usage: "restore <file> [--dir path] [--force]",
+    about: "Put a backup in place (stop the server first)",
+    run: ([file]) => file ? restore(file) : usageError("restore")
+  },
+  types: {
+    group: "Code",
+    usage: "types [--out file]",
+    about: "Generate TypeScript types from your tables",
+    examples: ["types --out src/database.types.ts"],
+    run: async () => {
+      const text = await (await studio("/studio/api/types")).text();
+      if (!opt.out)
+        return process.stdout.write(text);
+      writeFileSync(opt.out, text);
+      console.error(`Wrote ${opt.out}`);
+    }
+  },
+  signup: {
+    group: "Auth",
+    usage: "signup <email> <password>",
+    about: "Register a user",
+    run: async ([email, password]) => {
+      if (!email || !password)
+        usageError("signup");
+      done(await db2().auth.signUp({ email, password }));
+    }
+  },
+  signin: {
+    group: "Auth",
+    usage: "signin <email> <password>",
+    about: "Sign in; later commands run as this user",
+    run: async ([email, password]) => {
+      if (!email || !password)
+        usageError("signin");
+      done(await db2().auth.signInWithPassword({ email, password }));
+    }
+  },
+  signout: { group: "Auth", usage: "signout", about: "Sign out and forget the saved session", run: async () => done(await db2().auth.signOut()) },
+  user: { group: "Auth", usage: "user", about: "Show the signed-in user", run: async () => done(await db2().auth.getUser(), "Sign in first: busybase signin <email> <password>") }
+};
+var overview = () => {
+  const groups = [...new Set(Object.values(COMMANDS).map((c) => c.group))];
+  const width = Math.max(...Object.keys(COMMANDS).map((n) => n.length)) + 2;
+  return `BusyBase ${version}
+
+Usage: busybase <command> [options]
 
 Commands:
-  serve                            Start the server
-  test                             Run full SDK test suite
-  signup <email> <pass>            Register user
-  signin <email> <pass>            Sign in
-  user                             Get current user
-  insert <table> <json>            Insert row(s)
-  query <table> [col=val ...]      Query with filters
-  update <table> <json> [col=val]  Update rows
-  delete <table> <col=val> ...     Delete rows
-  vec <table> <embedding-json> [limit]  Vector similarity search
+${groups.map((g) => `
+  ${g}
+${Object.entries(COMMANDS).filter(([, c]) => c.group === g).map(([n, c]) => `    ${n.padEnd(width)}${c.about}`).join(`
+`)}`).join(`
+`)}
 
-Environment:
-  BUSYBASE_URL   Server URL (default: http://localhost:54321)
-  BUSYBASE_KEY   API key (default: local)
-  BUSYBASE_DIR   Data dir for 'serve' (default: busybase_data)
-  BUSYBASE_PORT  Port for 'serve' (default: 54321)
+Options for every command:
+      --url <url>      Server (default ${BASE_URL})
+      --token <token>  Admin API token, for a server that needs one
+  -t, --table          Print rows as a table
+      --csv            Print rows as CSV
+      --json           Print JSON
+  -h, --help           Show help; "busybase help <command>" shows more
+  -v, --version        Show the version
+
+BUSYBASE_URL, BUSYBASE_KEY and BUSYBASE_STUDIO_TOKEN set the same things from the environment or a .env file.`;
+};
+var distance = (a, b) => {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1;i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1;j <= b.length; j++)
+      row[j] = Math.min(row[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+};
+var unknownCommand = (name) => {
+  const [closest, d] = Object.keys(COMMANDS).map((n) => [n, distance(name, n)]).sort((a, b) => a[1] - b[1])[0];
+  return die(`Unknown command: ${name}${d <= 2 ? `. Did you mean "${closest}"?` : ""}
+Run "busybase help" to see every command.`);
+};
+var helpFor = (name) => {
+  const c = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : unknownCommand(name);
+  return [c.about, "", `Usage: busybase ${c.usage}`, ...c.notes ? ["", c.notes] : [], ...c.examples ? ["", "Examples:", ...c.examples.map((e) => e.startsWith("cat ") ? `  ${e}` : `  busybase ${e}`)] : []].join(`
 `);
-} else {
-  console.error(`Unknown command: ${cmd}`);
-  process.exit(1);
-}
+};
+if (opt.version)
+  console.log(version);
+else if (cmd === "help" || opt.help || !cmd) {
+  const topic = cmd === "help" ? args[0] : cmd;
+  console.log(topic ? helpFor(topic) : overview());
+} else
+  await (Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : unknownCommand(cmd)).run(args);

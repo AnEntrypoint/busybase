@@ -13,9 +13,9 @@ export interface EmbeddedConfig {
 
 export type BackendFactory = (cfg: { url: string; dir: string }) => Client | Promise<Client>;
 
-export interface EmbeddedClient extends BBClient {
+export interface EmbeddedClient<DB = unknown> extends BBClient<DB> {
   close(): Promise<void>;
 }
 
 export declare function registerBackend(name: string, factory: BackendFactory): void;
-export declare function createEmbedded(config?: EmbeddedConfig): Promise<EmbeddedClient>;
+export declare function createEmbedded<DB = unknown>(config?: EmbeddedConfig): Promise<EmbeddedClient<DB>>;

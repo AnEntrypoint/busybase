@@ -1,5 +1,7 @@
 import type { Client } from "@libsql/client";
-import { ok, err, validId, qid, tableExistsIn, tableNamesIn, getColumnsIn, countRowsIn, ensureTableIn, ensureColsIn } from "./db.ts";
+import { cors, ok, err, validId, qid, tableExistsIn, tableNamesIn, getColumnsIn, countRowsIn, ensureTableIn, ensureColsIn } from "./db.ts";
+import { generateTypes } from "./typegen.ts";
+import { runSql, backupResponse } from "./sql-console.ts";
 
 export const COLUMN_TYPES = ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"] as const;
 type ColumnType = typeof COLUMN_TYPES[number];
@@ -41,6 +43,14 @@ const parseColumns = (raw: unknown): { name: string; type: ColumnType }[] | stri
 
 export const handleStudioApi = async (client: Client, req: Request, pathname: string, body: any): Promise<Response | null> => {
   if (pathname === "/studio/api/schema" && req.method === "GET") return ok(await schemaIn(client));
+  if (pathname === "/studio/api/types" && req.method === "GET")
+    return new Response(generateTypes(await schemaIn(client)), { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } });
+  if (pathname === "/studio/api/backup" && req.method === "GET") return backupResponse(cors);
+  if (pathname === "/studio/api/sql" && req.method === "POST") {
+    if (typeof body?.sql !== "string") return err("sql must be a string", 400);
+    const result = await runSql(body.sql, body.write === true);
+    return typeof result === "string" ? err(result, 400) : ok(result);
+  }
 
   if (pathname === "/studio/api/tables" && req.method === "POST") {
     const name = typeof body?.name === "string" ? body.name.trim() : "";

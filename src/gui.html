@@ -690,6 +690,7 @@ const S = {
   logErrors: false,
   logOpen: null,
   api: { method: "GET", path: "/rest/v1/", body: "", headers: [{ k: "", v: "" }], res: null, busy: false, tab: "body", resTab: "body", history: LS.get("apiHistory", []) },
+  sql: { text: LS.get("sqlText", ""), write: false, res: null, error: null, busy: false, history: LS.get("sqlHistory", []) },
   menu: null,
   popover: null,
   dialog: null,
@@ -968,6 +969,7 @@ const PAGES = [
   { id: "overview", label: "Overview", icon: "dashboard", hash: "#/" },
   { id: "users", label: "Users", icon: "users", hash: "#/users" },
   { id: "realtime", label: "Realtime", icon: "radio", hash: "#/realtime" },
+  { id: "sql", label: "SQL Editor", icon: "braces", hash: "#/sql" },
   { id: "api", label: "API Explorer", icon: "code", hash: "#/api" },
   { id: "logs", label: "Request Log", icon: "list", hash: "#/logs" },
   { id: "settings", label: "Settings", icon: "settings", hash: "#/settings" },
@@ -1532,7 +1534,6 @@ const Sidebar = () => {
         S.schemaState === "error" ? h("div", { class: "sb-note" }, "Couldn't list tables: ", S.schemaError) : null)),
     h("div", { class: "sb-footer" },
       navItem(PAGES.find(p => p.id === "settings")),
-      h("a", { class: "sb-item", href: "/studio/", target: "_blank", rel: "noopener" }, icon("layers"), "Studio", icon("external", "sm muted")),
       h("a", { class: "sb-item", href: "/docs", target: "_blank", rel: "noopener" }, icon("book"), "Docs", icon("external", "sm muted")),
       NavUser()));
 };
@@ -2222,6 +2223,89 @@ const ApiPage = () => {
     }) : null);
 };
 
+const sqlSelection = () => {
+  const el = document.querySelector("#sql-input");
+  const part = el && el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : "";
+  return part.trim() ? part : S.sql.text;
+};
+const runSql = async (text = sqlSelection(), write = S.sql.write) => {
+  const q = S.sql;
+  if (q.busy || !text.trim()) return;
+  q.busy = true; q.error = null; render();
+  const r = await api("/studio/api/sql", { method: "POST", body: { sql: text, write } });
+  q.busy = false;
+  q.last = text;
+  q.error = r.error ? { message: r.error.message, readonly: !write && /read-only/i.test(r.error.message) } : null;
+  q.res = r.error ? null : r.data;
+  if (!r.error) {
+    q.history = [{ q: text.trim(), at: Date.now() }, ...q.history.filter(x => x.q !== text.trim())].slice(0, 30);
+    LS.set("sqlHistory", q.history);
+    if (write) loadSchema();
+  }
+  render();
+};
+const setSql = text => { S.sql.text = text; LS.set("sqlText", text); render(); setTimeout(() => document.querySelector("#sql-input")?.focus(), 60); };
+const sqlName = t => /^[A-Za-z_]\w*$/.test(t) ? t : `"${t.replace(/"/g, '""')}"`;
+const sqlCsv = r => [r.columns, ...r.rows].map(row => row.map(csvCell).join(",")).join("\n");
+const SqlPage = () => {
+  const q = S.sql, r = q.res;
+  const locked = S.schemaState === "locked";
+  const tables = tableList();
+  return h("div", { class: "content", key: "p-sql" },
+    h("div", { class: "page-head" },
+      h("div", null, h("h1", null, "SQL Editor"), h("p", null, "Runs directly on the database as admin. Hooks and realtime do not see these changes.")),
+      Btn({ v: "outline", size: "sm", disabled: !tables.length, onclick: e => openMenu(e, () => [{ heading: true, label: "Start from a table" }, ...tables.map(t => ({ label: t, icon: "table", run: () => setSql(`select * from ${sqlName(t)} limit 100`) }))], { align: "end" }) }, icon("table"), "Tables", icon("chevron-down", "sm"))),
+    locked ? LockedCard("Running SQL") : Card({
+      key: "sql-in", class: "tight",
+      body: h("div", { style: "display:grid;gap:.75rem" },
+        h("textarea", { id: "sql-input", class: "textarea mono", rows: 8, spellcheck: "false", autocapitalize: "off", placeholder: `select * from ${tables[0] ? sqlName(tables[0]) : "todos"} limit 100`, value: q.text, "aria-label": "SQL", oninput: e => { q.text = e.target.value; LS.set("sqlText", q.text); render(); } }),
+        h("div", { class: "row wrap" },
+          h("label", { class: "row grow", style: "font-size:.875rem;cursor:pointer" },
+            h("input", { type: "checkbox", class: "check", checked: q.write, onchange: e => { q.write = e.target.checked; render(); } }), "Allow writes",
+            h("span", { class: "hint hide-sm" }, q.write ? "Statements can change and delete data" : "Read-only. Select part of the text to run just that part")),
+          Btn({ submit: true, disabled: q.busy || !q.text.trim(), onclick: () => runSql(), title: `Run  ${MOD} ↵` }, q.busy ? icon("loader", "spin") : icon("play"), "Run"))),
+    }),
+    q.error ? Alert("error", q.error.readonly ? "This statement changes data" : "The query failed", q.error.message,
+      q.error.readonly ? Btn({ v: "outline", size: "sm", title: "Allows writes for this run only", onclick: () => runSql(q.last, true) }, "Allow writes and run") : null) : null,
+    r ? Card({
+      key: "sql-out", class: "tight", title: r.columns.length ? plural(r.rowCount, "row") : "Done",
+      desc: [r.rowsAffected ? `${plural(r.rowsAffected, "row")} changed` : null, r.truncated ? `showing the first ${num(r.rows.length)}` : null, `${r.ms} ms`].filter(Boolean).join(" · "),
+      action: r.rows.length ? h("div", { class: "row" },
+        Btn({ v: "ghost", size: "xs", onclick: () => copy(sqlCsv(r), "Result copied as CSV") }, icon("copy"), "Copy"),
+        Btn({ v: "ghost", size: "xs", onclick: () => download(`busybase-query-${stampName()}.csv`, sqlCsv(r), "text/csv") }, icon("download"), "CSV")) : null,
+      body: r.rows.length ? h("div", { class: "table-wrap", style: "max-height:32rem", tabindex: "0", "aria-label": "Query result" },
+        h("table", { class: "tbl" },
+          h("thead", null, h("tr", null, r.columns.map((c, i) => h("th", { key: i, scope: "col", class: typeof r.rows.find(row => row[i] !== null)?.[i] === "number" ? "num" : null }, c)))),
+          h("tbody", null, r.rows.map((row, i) => h("tr", { key: i }, row.map((v, j) => h("td", { key: j, class: clsx("mono", typeof v === "number" && "num"), title: v === null ? null : cellText(v).slice(0, 500) }, v === null ? h("span", { class: "muted" }, "NULL") : cellText(v).slice(0, 300)))))))) 
+        : h("p", { class: "muted" }, r.columns.length ? "The query returned no rows." : `${plural(r.statements, "statement")} ran.`),
+    }) : null,
+    q.history.length && !locked ? Card({
+      key: "sql-hist", class: "tight", title: "History", desc: "Queries that ran, kept in this browser.",
+      action: Btn({ v: "ghost", size: "sm", onclick: () => { q.history = []; LS.set("sqlHistory", []); render(); } }, "Clear"),
+      body: h("div", { class: "table-wrap", style: "max-height:16rem" }, q.history.map((x, i) => h("div", { key: "sh" + i, class: "list-row clickable", role: "button", tabindex: "0", onclick: () => setSql(x.q), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); setSql(x.q); } } },
+        h("span", { class: "mono truncate grow", style: "font-size:.8125rem" }, x.q.replace(/\s+/g, " ")),
+        h("span", { class: "muted hide-sm", style: "font-size:.75rem" }, ago(x.at))))),
+    }) : null);
+};
+const fetchTypes = async () => {
+  try {
+    const r = await fetch(withStudio("/studio/api/types"));
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || `HTTP ${r.status}`);
+    return await r.text();
+  } catch (e) { toast.error("Could not generate types", e.message); return null; }
+};
+const copyTypes = async () => { const t = await fetchTypes(); if (t) copy(t, "TypeScript types copied"); };
+const downloadBackup = () => {
+  if (S.schemaState === "locked") { toast.error("Studio API is locked", "Add your studio token in Settings first."); return; }
+  const a = document.createElement("a");
+  a.href = withStudio("/studio/api/backup");
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast.ok("Backup started", { desc: "The file holds password hashes, so keep it private." });
+};
+
 const LogsPage = () => {
   const q = S.logQuery.trim().toLowerCase();
   const list = S.logs.filter(l => (!S.logErrors || l.status === 0 || l.status >= 400) && (!q || `${l.method} ${l.path} ${l.status}`.toLowerCase().includes(q)));
@@ -2296,6 +2380,12 @@ const SettingsPage = () => {
       Card({
         key: "keys", title: "Keyboard shortcuts", desc: "Press ? anywhere to see them.",
         action: Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "shortcuts" }) }, icon("keyboard"), "Show shortcuts"),
+      }),
+      Card({
+        key: "data", title: "Database", desc: "Generate TypeScript types from your tables, or save a consistent copy of the whole database while it runs.",
+        action: h("div", { class: "row wrap" },
+          Btn({ v: "outline", size: "sm", onclick: copyTypes }, icon("braces"), "Copy types"),
+          Btn({ v: "outline", size: "sm", onclick: downloadBackup }, icon("download"), "Backup")),
       }),
       Card({
         key: "reset", title: "Reset", desc: "Clears theme, column widths, hidden columns, history and other GUI preferences in this browser. Your session and keypair are kept.",
@@ -2740,7 +2830,7 @@ const SessionDialog = d => {
 
 const SHORTCUTS = [
   ["General", [[[MOD, "K"], "Search tables, pages and actions"], [[MOD, "B"], "Toggle sidebar"], [["?"], "Show shortcuts"], [["/"], "Focus search"], [["Esc"], "Close the topmost panel"], [[MOD, "↵"], "Submit the open form, or send in API Explorer"]]],
-  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
+  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "Q"], "SQL Editor"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
   ["Table editor", [[["N"], "Add row"], [["R"], "Refresh"], [["F"], "Filters"], [["["], "Previous page"], [["]"], "Next page"], [["↑", "↓", "←", "→"], "Move between cells"], [["↵"], "Edit cell (or type to start)"], [["⇧", "↵"], "Open the row"], [["Space"], "Select row (⇧ for a range)"], [["Del"], "Delete row"], [[MOD, "C"], "Copy cell"]]],
   ["While editing a cell", [[["↵"], "Save and move down"], [["Tab"], "Save and move right"], [["Esc"], "Cancel"]]],
 ];
@@ -2969,11 +3059,12 @@ const paletteItems = q => {
       { label: "Use the system theme", icon: "monitor", run: () => setTheme("system") },
       { label: `${S.density === "compact" ? "Comfortable" : "Compact"} density`, icon: "columns", run: () => setDensity(S.density === "compact" ? "comfortable" : "compact") },
       { label: "Toggle sidebar", icon: "panel", run: toggleSidebar },
+      { label: "Copy TypeScript types", icon: "braces", run: copyTypes },
+      { label: "Download a database backup", icon: "download", run: downloadBackup },
       { label: "Copy server URL", icon: "copy", run: () => copy(ORIGIN, "Server URL copied") },
     ].filter(Boolean)],
     ["Help", [
       { label: "Keyboard shortcuts", icon: "keyboard", run: () => openDialog({ kind: "shortcuts" }) },
-      { label: "Open Studio", icon: "layers", run: () => open("/studio/", "_blank", "noopener") },
       { label: "Open the docs", icon: "book", run: () => open("/docs", "_blank", "noopener") },
     ]],
   ];
@@ -3031,6 +3122,7 @@ const Page = () => {
     case "table": return TablePage();
     case "users": return UsersPage();
     case "realtime": return RealtimePage();
+    case "sql": return SqlPage();
     case "api": return ApiPage();
     case "logs": return LogsPage();
     case "settings": return SettingsPage();
@@ -3087,7 +3179,7 @@ const trapFocus = (e, el) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 };
 let gAt = 0;
-const GO = { o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
+const GO = { q: "#/sql", o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
 document.addEventListener("keydown", e => {
   const k = e.key;
   const mod = e.metaKey || e.ctrlKey;
@@ -3099,6 +3191,7 @@ document.addEventListener("keydown", e => {
     const btn = top?.querySelector("[data-submit]:not(:disabled)");
     if (btn) { e.preventDefault(); btn.click(); return; }
     if (!open && !S.menu && S.route.page === "api") { e.preventDefault(); sendApi(); return; }
+    if (!open && !S.menu && S.route.page === "sql") { e.preventDefault(); runSql(); return; }
   }
   if (k === "Escape") { if (closeTop()) e.preventDefault(); return; }
   if (k === "Tab") { const top = topLayer(); if (top && !top.classList.contains("menu")) trapFocus(e, top); return; }

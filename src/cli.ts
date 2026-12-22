@@ -1,407 +1,500 @@
 #!/usr/bin/env bun
-import BB from "./sdk.ts";
+import { parseArgs } from "node:util";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch as watchFile, writeFileSync } from "node:fs";
+import { copyFile, open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import BB, { type StorageLike } from "./sdk.ts";
+import { version } from "../package.json";
+import { csvLine, formatOf, parseRows, toCsv, toTable, type Format } from "./tabular.ts";
 
-const BASE_URL = process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`;
-const KEY = process.env.BUSYBASE_KEY || "local";
+type Command = { group: string; usage: string; about: string; notes?: string; examples?: string[]; run: (args: string[]) => unknown };
 
-const [cmd, ...args] = process.argv.slice(2);
+const OPTIONS = {
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+  url: { type: "string" },
+  key: { type: "string" },
+  token: { type: "string" },
+  table: { type: "boolean", short: "t" },
+  csv: { type: "boolean" },
+  json: { type: "boolean" },
+  port: { type: "string", short: "p" },
+  host: { type: "string" },
+  dir: { type: "string", short: "d" },
+  hooks: { type: "string" },
+  log: { type: "boolean" },
+  watch: { type: "boolean", short: "w" },
+  open: { type: "boolean" },
+  select: { type: "string", short: "s" },
+  order: { type: "string", short: "o" },
+  limit: { type: "string", short: "l" },
+  offset: { type: "string" },
+  count: { type: "boolean" },
+  out: { type: "string" },
+  format: { type: "string", short: "f" },
+  upsert: { type: "boolean" },
+  write: { type: "boolean" },
+  force: { type: "boolean" },
+} as const;
 
-const db = BB(BASE_URL, KEY);
-
-const print = (x: any) => console.log(JSON.stringify(x, null, 2));
-const done = (r: any): void => { console.log(JSON.stringify(r, null, 2)); if (r?.error) process.exit(1); };
 const die = (msg: string): never => { console.error("Error:", msg); process.exit(1); };
 
-const parseFilter = (q: any, filters: string[]) => {
+const parsed = (() => {
+  try { return parseArgs({ args: process.argv.slice(2), options: OPTIONS, allowPositionals: true, strict: true }); }
+  catch (e) { return die(`${e instanceof Error ? e.message : String(e)}\nRun "busybase help" to see every command and option.`); }
+})();
+const opt = parsed.values;
+const [cmd, ...args] = parsed.positionals;
+
+const BASE_URL = (opt.url || process.env.BUSYBASE_URL || `http://localhost:${process.env.BUSYBASE_PORT || 54321}`).replace(/\/+$/, "");
+const KEY = opt.key || process.env.BUSYBASE_KEY || "local";
+const STUDIO_TOKEN = opt.token || process.env.BUSYBASE_STUDIO_TOKEN;
+const HOME = process.env.BUSYBASE_HOME || join(homedir(), ".busybase");
+
+const fileStore = (): StorageLike => {
+  const path = join(HOME, "sessions.json");
+  const read = (): Record<string, Record<string, string>> => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return {}; } };
+  const write = (all: Record<string, Record<string, string>>) => {
+    mkdirSync(HOME, { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(all, null, 2), { mode: 0o600 });
+    chmodSync(path, 0o600);
+  };
+  return {
+    getItem: k => read()[BASE_URL]?.[k] ?? null,
+    setItem: (k, v) => { const all = read(); all[BASE_URL] = { ...all[BASE_URL], [k]: v }; write(all); },
+    removeItem: k => {
+      const all = read();
+      if (all[BASE_URL]?.[k] === undefined) return;
+      delete all[BASE_URL][k];
+      if (!Object.keys(all[BASE_URL]).length) delete all[BASE_URL];
+      write(all);
+    },
+  };
+};
+
+let client: ReturnType<typeof BB> | null = null;
+const db = () => (client ??= BB(BASE_URL, KEY, { auth: { storage: fileStore() } }));
+
+const unreachable = (message: string) => /ECONNREFUSED|Unable to connect|fetch failed|ConnectionRefused/i.test(message);
+const startHint = () => `No BusyBase server answered at ${BASE_URL}. Start one with "busybase serve", or point elsewhere with --url.`;
+
+const asRows = (data: unknown): Record<string, unknown>[] => {
+  const list = Array.isArray(data) ? data : data === null || data === undefined ? [] : [data];
+  return list.map(r => r && typeof r === "object" ? r as Record<string, unknown> : { value: r });
+};
+
+const show = (rows: Record<string, unknown>[], json: unknown, prefer: "json" | "table" = "json") => {
+  if (opt.csv) console.log(toCsv(rows));
+  else if (opt.json || !(opt.table || (prefer === "table" && process.stdout.isTTY))) console.log(JSON.stringify(json, null, 2));
+  else console.log(toTable(rows));
+};
+
+const done = (r: any, hint?: string) => {
+  if (!r?.error) return show(asRows(r?.data), r);
+  console.log(JSON.stringify(r, null, 2));
+  if (unreachable(r.error.message ?? "")) console.error(startHint());
+  else if (hint) console.error(hint);
+  process.exitCode = 1;
+};
+
+const studio = async (path: string, init: RequestInit = {}): Promise<Response> => {
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...(STUDIO_TOKEN ? { Authorization: `Bearer ${STUDIO_TOKEN}` } : {}) };
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers }).catch(() => die(startHint()));
+  if (res.ok) return res;
+  const message = await res.json().then((b: any) => b?.error?.message, () => null) ?? `Request failed (${res.status})`;
+  if (res.status === 401) return die(`${message}\nPass the token with --token or BUSYBASE_STUDIO_TOKEN.`);
+  return die(path === "/studio/api/sql" && !opt.write && /read-only/.test(message) ? "This statement changes data. Run it again with --write to allow that." : message);
+};
+const studioData = async (path: string, init?: RequestInit): Promise<any> => (await (await studio(path, init)).json() as any).data;
+
+const usageError = (name: string): never => die(`Usage: busybase ${COMMANDS[name].usage}`);
+
+const parseJsonArg = (s: string, label: string): any => {
+  try { return JSON.parse(s); } catch (e) { return die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`); }
+};
+
+const readInput = async (source: string): Promise<string> => {
+  if (source === "-") return Bun.stdin.text();
+  if (!existsSync(source)) return die(`File not found: ${source}`);
+  return Bun.file(source).text();
+};
+const jsonInput = async (arg: string, label: string) =>
+  parseJsonArg(arg === "-" || arg.startsWith("@") ? await readInput(arg === "-" ? arg : arg.slice(1)) : arg, label);
+
+const applyFilters = (q: any, filters: string[]) => {
   for (const f of filters) {
-    const eq = f.indexOf("=");
-    if (eq < 1) die(`Invalid filter "${f}" (expected col=value)`);
-    q.eq(f.slice(0, eq), f.slice(eq + 1));
+    const nullish = /^([A-Za-z_]\w*):(!?)null$/.exec(f);
+    if (nullish) { nullish[2] ? q.not(nullish[1], "is", null) : q.is(nullish[1], null); continue; }
+    const m = /^([^=<>!~]+)(>=|<=|!=|=|>|<|~)([\s\S]*)$/.exec(f);
+    if (!m) die(`Invalid filter "${f}" (expected col=value, col!=value, col>value, col>=value, col<value, col<=value, col~text, col:null or col:!null)`);
+    const [, col, op, value] = m!;
+    if (op === "=") q.eq(col, value);
+    else if (op === "!=") q.neq(col, value);
+    else if (op === ">") q.gt(col, value);
+    else if (op === ">=") q.gte(col, value);
+    else if (op === "<") q.lt(col, value);
+    else if (op === "<=") q.lte(col, value);
+    else q.ilike(col, `%${value}%`);
   }
   return q;
 };
 
-const parseJsonArg = (s: string, label: string): any => {
-  try { return JSON.parse(s); } catch (e) { die(`Invalid JSON for ${label}: ${e instanceof Error ? e.message : String(e)}`); }
+const wholeNumber = (value: string, label: string): number => {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : die(`Invalid ${label}: ${value}`);
 };
 
-if (cmd === "serve") {
-  await import("./server.ts");
-}
+const applyOrder = (q: any) => {
+  for (const part of opt.order?.split(",") ?? []) {
+    const [col, dir = "asc"] = part.trim().split(/[.:\s]+/);
+    if (!col || !/^(asc|desc)$/i.test(dir)) die(`Invalid --order "${part}" (expected col, col.asc or col.desc)`);
+    q.order(col, { ascending: dir.toLowerCase() === "asc" });
+  }
+  return q;
+};
 
-else if (cmd === "signup") {
-  const [email, password] = args;
-  if (!email || !password) die("Usage: busybase signup <email> <password>");
-  const r = await db.auth.signUp({ email, password });
-  done(r);
-}
+const chooseFormat = (path: string | undefined, fallback: Format): Format => {
+  if (opt.format && !["json", "ndjson", "csv"].includes(opt.format)) die(`Unknown --format "${opt.format}" (use json, ndjson or csv)`);
+  return (opt.format as Format | undefined) ?? (opt.csv ? "csv" : path ? formatOf(path) : null) ?? fallback;
+};
 
-else if (cmd === "signin") {
-  const [email, password] = args;
-  if (!email || !password) die("Usage: busybase signin <email> <password>");
-  const r = await db.auth.signInWithPassword({ email, password });
-  done(r);
-}
+const openBrowser = (url: string) => {
+  const command = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["cmd", "/c", "start", "", url] : ["xdg-open", url];
+  try { Bun.spawn(command, { stdout: "ignore", stderr: "ignore" }).unref(); } catch {}
+  console.log(url);
+};
 
-else if (cmd === "user") {
-  const r = await db.auth.getUser();
-  done(r);
-}
+const HOOKS_TEMPLATE = `export default {
+  canAccess({ user, table, method }) {
+    return true;
+  },
 
-else if (cmd === "insert") {
-  const [table, jsonStr] = args;
-  if (!table || !jsonStr) die("Usage: busybase insert <table> <json>");
-  const data = parseJsonArg(jsonStr, "insert body");
-  const r = await db.from(table).insert(data);
-  done(r);
-}
+  beforeInsert(table, rows, { user }) {
+    for (const row of rows) row.created_at ??= new Date().toISOString();
+  },
+};
+`;
 
-else if (cmd === "query") {
-  const [table, ...filters] = args;
-  if (!table) die("Usage: busybase query <table> [col=val ...]");
-  let q = db.from(table).select("*");
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-}
+const serve = async () => {
+  if (opt.port) { const n = Number(opt.port); if (!Number.isInteger(n) || n < 1 || n > 65535) die(`Invalid port: ${opt.port}`); process.env.BUSYBASE_PORT = String(n); }
+  if (opt.host) process.env.BUSYBASE_HOST = opt.host;
+  if (opt.dir) process.env.BUSYBASE_DIR = opt.dir;
+  if (opt.token) process.env.BUSYBASE_STUDIO_TOKEN = opt.token;
+  if (opt.hooks) process.env.BUSYBASE_HOOKS = /^[.\/]|^[A-Za-z]:/.test(opt.hooks) ? opt.hooks : `./${opt.hooks}`;
+  if (opt.log) process.env.BUSYBASE_LOG = "1";
+  const dashboard = `http://localhost:${process.env.BUSYBASE_PORT || 54321}/`;
+  if (!opt.watch) { await import("./server.ts"); if (opt.open) openBrowser(dashboard); return; }
 
-else if (cmd === "update") {
-  const [table, jsonStr, ...filters] = args;
-  if (!table || !jsonStr) die("Usage: busybase update <table> <json> [col=val ...]");
-  const data = parseJsonArg(jsonStr, "update body");
-  let q = db.from(table).update(data);
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-}
-
-else if (cmd === "delete") {
-  const [table, ...filters] = args;
-  if (!table || !filters.length) die("Usage: busybase delete <table> <col=val> ...");
-  let q = db.from(table).delete();
-  q = parseFilter(q, filters);
-  const r = await q;
-  done(r);
-}
-
-else if (cmd === "vec") {
-  const [table, jsonStr, limitStr] = args;
-  if (!table || !jsonStr) die("Usage: busybase vec <table> <embedding-json> [limit]");
-  const embedding = parseJsonArg(jsonStr, "embedding");
-  if (!Array.isArray(embedding) || !embedding.every(n => typeof n === "number")) die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
-  const vecLimit = limitStr === undefined ? 10 : parseInt(limitStr, 10);
-  if (!Number.isFinite(vecLimit) || vecLimit < 0) die(`Invalid limit: ${limitStr}`);
-  const r = await db.from(table).select("*").vec(embedding, vecLimit);
-  done(r);
-}
-
-else if (cmd === "test") {
-  let pass = 0, fail = 0;
-  const check = (name: string, ok: boolean, got?: any) => {
-    if (ok) { console.log(`  ✓ ${name}`); pass++; }
-    else { console.error(`  ✗ ${name}`, got !== undefined ? JSON.stringify(got).slice(0, 120) : ""); fail++; }
+  const hooksFile = process.env.BUSYBASE_HOOKS ? resolve(process.env.BUSYBASE_HOOKS) : die("--watch restarts the server when the hooks file changes; name one with --hooks");
+  if (!existsSync(hooksFile)) die(`File not found: ${hooksFile}`);
+  const compiled = /^(\/\$bunfs|[A-Za-z]:[\\/]~BUN)/.test(Bun.main);
+  const start = () => Bun.spawn([process.execPath, ...(compiled ? [] : [Bun.main]), "serve"], { stdio: ["inherit", "inherit", "inherit"], env: process.env });
+  let child = start(), timer: ReturnType<typeof setTimeout> | undefined, restarting: Promise<void> | null = null;
+  const restart = async () => {
+    console.log("[BusyBase] Hooks changed, restarting");
+    child.kill();
+    await child.exited;
+    child = start();
+    restarting = null;
   };
-
-  console.log(`\nTesting against ${BASE_URL}\n`);
-
-  console.log("[auth.keypair — anonymous sign-in]");
-  const kp1 = await db.auth.keypair.signIn();
-  check("keypair signIn returns {data,error}", kp1.data !== undefined && "error" in kp1, kp1);
-  check("keypair user.id exists", !!kp1.data?.user?.id, kp1.data?.user);
-  check("keypair session.access_token", !!kp1.data?.session?.access_token, kp1.data?.session);
-  check("keypair session.refresh_token", !!kp1.data?.session?.refresh_token, kp1.data?.session);
-  check("keypair session.expires_at is number", typeof kp1.data?.session?.expires_at === "number", kp1.data?.session);
-
-  console.log("\n[auth.keypair — same key = same user]");
-  const exported = db.auth.keypair.export();
-  const db2 = BB(BASE_URL, "local");
-  const kp2 = await db2.auth.keypair.restore(exported.privkey!, exported.pubkey!);
-  check("restore returns same user.id", kp2.data?.user?.id === kp1.data?.user?.id, { kp1: kp1.data?.user?.id, kp2: kp2.data?.user?.id });
-
-  console.log("\n[auth.keypair — new keypair = new user]");
-  const db3 = BB(BASE_URL, "local");
-  const kp3 = await db3.auth.keypair.signIn();
-  check("different keypair = different user", kp3.data?.user?.id !== kp1.data?.user?.id, { id1: kp1.data?.user?.id, id3: kp3.data?.user?.id });
-
-  console.log("\n[keypair user — progressively add email]");
-  const dbKp = BB(BASE_URL, "local");
-  await dbKp.auth.keypair.restore(exported.privkey!, exported.pubkey!);
-  const upgr = await dbKp.auth.updateUser({ email: `keypair_${Date.now()}@test.com`, data: { name: "Anon" } });
-  check("updateUser on keypair account works", !!upgr.data?.user?.email, upgr.data);
-  check("metadata stored", upgr.data?.user?.user_metadata?.name === "Anon", upgr.data?.user);
-
-  console.log("\n[auth.signUp]");
-  const rawEmail = `Test_${Date.now()}@BB.com`;
-  const su = await db.auth.signUp({ email: rawEmail, password: "pass123" });
-  check("returns {data,error}", su.data !== undefined && "error" in su, su);
-  check("data.user has id", !!su.data?.user?.id, su.data);
-  check("email lowercased", su.data?.user?.email === rawEmail.toLowerCase(), su.data?.user);
-  check("user has role=authenticated", su.data?.user?.role === "authenticated", su.data?.user);
-  check("user has user_metadata", typeof su.data?.user?.user_metadata === "object", su.data?.user);
-  check("user has app_metadata", typeof su.data?.user?.app_metadata === "object", su.data?.user);
-  check("user has created_at", !!su.data?.user?.created_at, su.data?.user);
-  const email = su.data?.user?.email;
-
-  console.log("\n[auth.signInWithPassword]");
-  const si = await db.auth.signInWithPassword({ email, password: "pass123" });
-  check("returns {data,error}", si.data !== undefined && "error" in si, si);
-  check("data.session.access_token", !!si.data?.session?.access_token, si.data);
-  check("data.session.refresh_token", !!si.data?.session?.refresh_token, si.data?.session);
-  check("data.session.expires_at is number", typeof si.data?.session?.expires_at === "number", si.data?.session);
-  check("data.session.expires_in = 604800", si.data?.session?.expires_in === 604800, si.data?.session);
-  check("data.user.email matches", si.data?.user?.email === email, si.data?.user);
-  check("data.user.last_sign_in_at", !!si.data?.user?.last_sign_in_at, si.data?.user);
-
-  console.log("\n[auth.signInWithPassword - bad creds]");
-  const bad = await db.auth.signInWithPassword({ email, password: "wrong" });
-  check("error on bad creds", !!bad.error, bad);
-
-  console.log("\n[auth.getUser]");
-  const gu = await db.auth.getUser();
-  check("returns {data,error}", gu.data !== undefined && "error" in gu, gu);
-  check("data.user.email matches", gu.data?.user?.email === email, gu.data);
-
-  console.log("\n[auth.getSession]");
-  const gs = await db.auth.getSession();
-  check("returns {data,error}", gs.data !== undefined && "error" in gs, gs);
-  check("data.session.access_token", !!gs.data?.session?.access_token, gs.data);
-  check("data.session.refresh_token", !!gs.data?.session?.refresh_token, gs.data?.session);
-
-  console.log("\n[auth.updateUser]");
-  const uu = await db.auth.updateUser({ data: { name: "Alice" } });
-  check("returns {data,error}", uu.data !== undefined && "error" in uu, uu);
-  check("user_metadata updated", uu.data?.user?.user_metadata?.name === "Alice", uu.data?.user);
-
-  console.log("\n[auth.onAuthStateChange]");
-  let fired = false;
-  const { data: { subscription } } = db.auth.onAuthStateChange((event, sess) => { fired = true; });
-  await Bun.sleep(10);
-  check("INITIAL_SESSION fires", fired);
-  subscription.unsubscribe();
-
-  const tbl = `test_${Date.now()}`;
-  console.log(`\n[from.insert — table: ${tbl}]`);
-  const ins1 = await db.from(tbl).insert({ name: "Alice", score: "10" });
-  check("returns {data,error}", ins1.data !== undefined && "error" in ins1, ins1);
-  check("data[0].name = Alice", ins1.data?.[0]?.name === "Alice", ins1.data);
-
-  const ins2 = await db.from(tbl).insert([{ name: "Bob", score: "20" }, { name: "Carol", score: "30" }]);
-  check("batch insert data.length=2", ins2.data?.length === 2, ins2.data);
-
-  console.log("\n[from.select]");
-  const all = await db.from(tbl).select("*");
-  check("returns {data,error}", all.data !== undefined && "error" in all, all);
-  check("data.length=3", all.data?.length === 3, all.data);
-
-  console.log("\n[filters]");
-  const feq = await db.from(tbl).select("*").eq("name", "Alice");
-  check(".eq — 1 row", feq.data?.length === 1, feq.data);
-
-  const fneq = await db.from(tbl).select("*").neq("name", "Alice");
-  check(".neq — 2 rows", fneq.data?.length === 2, fneq.data);
-
-  const fin = await db.from(tbl).select("*").in("name", ["Alice", "Bob"]);
-  check(".in — 2 rows", fin.data?.length === 2, fin.data);
-
-  const flike = await db.from(tbl).select("*").like("name", "Ali%");
-  check(".like — 1 row", flike.data?.length === 1, flike.data);
-
-  const for_ = await db.from(tbl).select("*").or("name.eq.Alice,name.eq.Bob");
-  check(".or — 2 rows", for_.data?.length === 2, for_.data);
-
-  const fnot = await db.from(tbl).select("*").not("name", "eq", "Alice");
-  check(".not — 2 rows", fnot.data?.length === 2, fnot.data);
-
-  console.log("\n[modifiers]");
-  const ord = await db.from(tbl).select("*").order("name", { ascending: true });
-  check(".order asc — first=Alice", ord.data?.[0]?.name === "Alice", ord.data);
-
-  const lim = await db.from(tbl).select("*").limit(2);
-  check(".limit(2) — 2 rows", lim.data?.length === 2, lim.data);
-
-  const off = await db.from(tbl).select("*").order("name", { ascending: true }).offset(1).limit(1);
-  check(".offset(1) — Bob", off.data?.[0]?.name === "Bob", off.data);
-
-  const rng = await db.from(tbl).select("*").order("name", { ascending: true }).range(0, 1);
-  check(".range(0,1) — 2 rows", rng.data?.length === 2, rng.data);
-
-  const cnt = await db.from(tbl).select("*").count("exact");
-  check(".count — count=3", cnt.count === 3, cnt);
-
-  const sng = await db.from(tbl).select("*").eq("name", "Alice").single();
-  check(".single() — returns object", !Array.isArray(sng.data) && sng.data?.name === "Alice", sng.data);
-
-  const ms = await db.from(tbl).select("*").eq("name", "Nobody").maybeSingle();
-  check(".maybeSingle() — null if no rows", ms.data === null && !ms.error, ms);
-
-  const sel = await db.from(tbl).select("name");
-  check(".select(cols) — only name key", sel.data?.[0] && Object.keys(sel.data[0]).length === 1, sel.data?.[0]);
-
-  console.log("\n[vector search]");
-  const vecTbl = `vec_${Date.now()}`;
-  await db.from(vecTbl).insert([
-    { label: "cats", vector: JSON.stringify([0.9, 0.1, 0.0, 0.0]) },
-    { label: "dogs", vector: JSON.stringify([0.1, 0.9, 0.0, 0.0]) },
-    { label: "no_vector" },
-  ]);
-  const vecRes = await db.from(vecTbl).select("*").vec([0.85, 0.15, 0.0, 0.0], 5);
-  check(".vec — returns {data,error}", vecRes.data !== undefined && "error" in vecRes, vecRes);
-  check(".vec — closest match is cats", vecRes.data?.[0]?.label === "cats", vecRes.data);
-  check(".vec — includes _distance", typeof vecRes.data?.[0]?._distance === "number", vecRes.data?.[0]);
-  check(".vec — excludes rows without a vector", vecRes.data?.every((r: any) => r.label !== "no_vector"), vecRes.data);
-  check(".vec — sorted ascending by _distance", (vecRes.data?.length ?? 0) < 2 || vecRes.data[0]._distance <= vecRes.data[1]._distance, vecRes.data);
-  const vecLimited = await db.from(vecTbl).select("*").vec([0.85, 0.15, 0.0, 0.0], 1);
-  check(".vec — limit respected", vecLimited.data?.length === 1, vecLimited.data);
-
-  console.log("\n[column validation]");
-  const badSelectNonEmpty = await db.from(tbl).select("bogus_col");
-  check("select unknown column (non-empty result set) — 400", !!badSelectNonEmpty.error, badSelectNonEmpty);
-  const badOrderNonEmpty = await db.from(tbl).select("*").order("bogus_col");
-  check("order unknown column (non-empty result set) — 400", !!badOrderNonEmpty.error, badOrderNonEmpty);
-  const badSelectEmpty = await db.from(tbl).select("bogus_col").eq("name", "NoSuchPersonAtAll");
-  check("select unknown column (empty result set) — 400", !!badSelectEmpty.error, badSelectEmpty);
-  const badOrderEmpty = await db.from(tbl).select("*").eq("name", "NoSuchPersonAtAll").order("bogus_col");
-  check("order unknown column (empty result set) — 400", !!badOrderEmpty.error, badOrderEmpty);
-  const goodSelectEmpty = await db.from(tbl).select("name").eq("name", "NoSuchPersonAtAll");
-  check("select known column (empty result set) — ok", !goodSelectEmpty.error, goodSelectEmpty);
-
-  console.log("\n[update + delete]");
-  const upd = await db.from(tbl).update({ score: "99" }).eq("name", "Alice");
-  check(".update.eq — score=99", upd.data?.[0]?.score === "99", upd.data);
-
-  const del = await db.from(tbl).delete().eq("name", "Carol");
-  check(".delete.eq — ok", !del.error, del);
-  const afterDel = await db.from(tbl).select("*");
-  check("2 rows remain after delete", afterDel.data?.length === 2, afterDel.data);
-
-  console.log("\n[Prefer: return=minimal]");
-  const minRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
-    body: JSON.stringify({ name: "Dave", score: "5" }),
+  const name = hooksFile.split(/[\\/]/).pop();
+  watchFile(dirname(hooksFile), (_, changed) => {
+    if (changed && changed !== name) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => { restarting ??= restart(); }, 100);
   });
-  check("POST return=minimal → 204", minRes.status === 204, minRes.status);
+  const stop = async () => { clearTimeout(timer); await restarting; child.kill(); process.exit(await child.exited); };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  if (opt.open) openBrowser(dashboard);
+};
 
-  console.log("\n[Content-Range header]");
-  const crRes = await globalThis.fetch(`${BASE_URL}/rest/v1/${tbl}?count=exact`);
-  check("Content-Range header present", crRes.headers.has("content-range"), crRes.headers.get("content-range"));
+const importRows = async (table: string, source: string) => {
+  const format = chooseFormat(source === "-" ? undefined : source, "json");
+  const text = await readInput(source);
+  let types: Record<string, string> = {};
+  if (format === "csv") {
+    const res = await fetch(`${BASE_URL}/studio/api/tables/${encodeURIComponent(table)}`, { headers: STUDIO_TOKEN ? { Authorization: `Bearer ${STUDIO_TOKEN}` } : {} }).catch(() => die(startHint()));
+    const schema: any = res.ok ? await res.json() : null;
+    types = Object.fromEntries((schema?.data?.columns ?? []).map((c: any) => [c.name, c.type]));
+  }
+  let rows: Record<string, unknown>[];
+  try { rows = parseRows(text, format, types); } catch (e) { return die(`Could not read ${source === "-" ? "stdin" : source} as ${format}: ${e instanceof Error ? e.message : String(e)}`); }
+  const BATCH = 500;
+  for (let i = 0; i < rows.length; i += BATCH) {
+    const part = rows.slice(i, i + BATCH);
+    const r: any = await (opt.upsert ? db().from(table).upsert(part) : db().from(table).insert(part));
+    if (r.error) die(`${unreachable(r.error.message) ? startHint() : r.error.message}\n${i} of ${rows.length} rows were imported before this error (failed in rows ${i + 1}-${i + part.length}).`);
+    if (process.stderr.isTTY) process.stderr.write(`\r${i + part.length}/${rows.length}`);
+  }
+  if (process.stderr.isTTY && rows.length) process.stderr.write("\r\x1b[K");
+  console.log(`Imported ${rows.length} ${rows.length === 1 ? "row" : "rows"} into ${table}`);
+};
 
-  console.log("\n[auth.signOut]");
-  await db.auth.signOut();
-  const afterOut = await db.auth.getUser();
-  check("getUser after signOut = error", !!afterOut.error, afterOut);
+const exportRows = async (table: string, filters: string[]) => {
+  const format = chooseFormat(opt.out, "json");
+  const PAGE = 1000;
+  const max = opt.limit === undefined ? Infinity : wholeNumber(opt.limit, "limit");
+  const base = opt.offset === undefined ? 0 : wholeNumber(opt.offset, "offset");
+  const page = (from: number, size: number): Promise<any> => {
+    const q = applyFilters(db().from(table).select(opt.select ?? "*"), filters);
+    return applyOrder(q).offset(base + from).limit(size);
+  };
+  const first = await page(0, Math.min(PAGE, max));
+  if (first.error) die(unreachable(first.error.message) ? startHint() : first.error.message);
+  const temp = opt.out ? `${opt.out}.partial` : null;
+  const file = temp ? await open(temp, "w") : null;
+  const write = async (s: string) => { if (file) await file.write(s); else await Bun.write(Bun.stdout, s); };
+  const columns = first.data.length ? Object.keys(first.data[0]) : [];
+  let total = 0, data = first.data;
+  if (format === "csv") await write(csvLine(columns) + "\n");
+  if (format === "json") await write("[");
+  while (data.length) {
+    const lines = data.map((r: any) => format === "csv" ? csvLine(columns.map(c => r[c])) : JSON.stringify(r));
+    await write(format === "json" ? (total ? ",\n" : "\n") + lines.join(",\n") : lines.join("\n") + "\n");
+    total += data.length;
+    if (data.length < PAGE || total >= max) break;
+    const next = await page(total, Math.min(PAGE, max - total));
+    if (next.error) { await file?.close(); if (temp) rmSync(temp, { force: true }); die(next.error.message); }
+    data = next.data;
+  }
+  if (format === "json") await write("\n]\n");
+  await file?.close();
+  if (temp) { renameSync(temp, opt.out!); console.error(`Exported ${total} ${total === 1 ? "row" : "rows"} to ${opt.out}`); }
+};
 
-  console.log("\n[auth.setSession]");
-  const ss = await db.auth.setSession({ access_token: "fake", refresh_token: "fake" });
-  check("setSession returns {data,error}", ss.data !== undefined && "error" in ss, ss);
+const restore = async (source: string) => {
+  if (!existsSync(source)) die(`File not found: ${source}`);
+  const header = await Bun.file(source).slice(0, 15).text();
+  if (header !== "SQLite format 3") die(`${source} is not a SQLite database`);
+  const dir = opt.dir || process.env.BUSYBASE_DIR || "busybase_data";
+  const target = join(dir, "db.sqlite");
+  if (resolve(source) === resolve(target)) die("The backup and the target are the same file");
+  const running = await fetch(`${BASE_URL}/studio/config`, { headers: STUDIO_TOKEN ? { Authorization: `Bearer ${STUDIO_TOKEN}` } : {} }).then(r => r.ok ? r.json() : null, () => null) as any;
+  if (running?.data?.BUSYBASE_DIR && resolve(running.data.BUSYBASE_DIR) === resolve(dir)) die(`A server is using ${dir}. Stop it first, then restore.`);
+  mkdirSync(dir, { recursive: true });
+  if (existsSync(target)) {
+    if (!opt.force) die(`${target} already exists. Pass --force to replace it (the current database is kept next to it).`);
+    const kept = `${target}.before-restore-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}`;
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(target + suffix)) renameSync(target + suffix, kept + suffix);
+    console.log(`Kept the previous database as ${kept}`);
+  }
+  await copyFile(source, target);
+  console.log(`Restored ${source} to ${target}`);
+};
 
-  const rpf = await db.auth.resetPasswordForEmail("anyone@example.com");
-  check("resetPasswordForEmail hits real /auth/v1/recover endpoint", !rpf.error, rpf);
+const init = () => {
+  const files: Record<string, string> = {
+    ".env": "BUSYBASE_PORT=54321\nBUSYBASE_DIR=busybase_data\nBUSYBASE_HOOKS=./busybase.hooks.js\n",
+    "busybase.hooks.js": HOOKS_TEMPLATE,
+  };
+  for (const [name, content] of Object.entries(files)) {
+    if (existsSync(name)) console.log(`  kept     ${name} (already exists)`);
+    else { writeFileSync(name, content); console.log(`  created  ${name}`); }
+  }
+  const ignored = existsSync(".gitignore") ? readFileSync(".gitignore", "utf8") : "";
+  const missing = ["busybase_data/", ".env"].filter(l => !ignored.split(/\r?\n/).includes(l));
+  if (missing.length) { writeFileSync(".gitignore", ignored + (ignored && !ignored.endsWith("\n") ? "\n" : "") + missing.join("\n") + "\n"); console.log(`  updated  .gitignore`); }
+  console.log(`\nNext: busybase serve --watch --log --open`);
+};
 
-  const rtTbl = `rt_${Date.now()}`;
-  console.log(`\n[realtime — table: ${rtTbl}]`);
+const COMMANDS: Record<string, Command> = {
+  serve: {
+    group: "Server", usage: "serve [--port n] [--dir path] [--hooks file]", about: "Start the server",
+    notes: "  -p, --port <n>       Port (default 54321)\n      --host <addr>    Bind address (default 127.0.0.1)\n  -d, --dir <path>     Data directory (default busybase_data)\n      --hooks <file>   Hooks file\n      --token <token>  Token required for the admin API\n      --log            Print every request\n  -w, --watch          Restart when the hooks file changes\n      --open           Open the dashboard in a browser",
+    examples: ["serve", "serve --port 8080 --dir ./data --log", "serve --hooks ./busybase.hooks.js --watch"], run: serve,
+  },
+  init: { group: "Server", usage: "init", about: "Create a starter .env, hooks file and .gitignore entries here", run: init },
+  status: {
+    group: "Server", usage: "status", about: "Check the server and show what it holds",
+    run: async () => {
+      const [config, tables] = await Promise.all([studioData("/studio/config"), studioData("/studio/api/schema")]);
+      const rows = tables.reduce((n: number, t: any) => n + t.count, 0);
+      const info = { url: BASE_URL, version: config.version, data: config.BUSYBASE_DIR, tables: tables.length, rows };
+      if (opt.json) return console.log(JSON.stringify(info, null, 2));
+      for (const [k, v] of Object.entries(info)) console.log(`${k.padEnd(8)} ${v}`);
+    },
+  },
+  open: { group: "Server", usage: "open", about: "Open the dashboard in a browser", run: () => openBrowser(`${BASE_URL}/`) },
+  test: {
+    group: "Server", usage: "test", about: "Run the SDK self-test against a running server",
+    run: async () => {
+      const up = await fetch(`${BASE_URL}/healthz`).then(r => r.ok, () => false);
+      if (!up) die(startHint());
+      const { selftest } = await import("./selftest.ts");
+      process.exit(await selftest(BASE_URL, KEY) ? 0 : 1);
+    },
+  },
+  tables: {
+    group: "Data", usage: "tables", about: "List tables with row counts",
+    run: async () => { const list = (await studioData("/studio/api/schema")).map((t: any) => ({ table: t.name, rows: t.count, columns: t.columns.length })); show(list, list, "table"); },
+  },
+  schema: {
+    group: "Data", usage: "schema <table>", about: "Show a table's columns and types",
+    run: async ([table]) => { if (!table) usageError("schema"); const s = await studioData(`/studio/api/tables/${encodeURIComponent(table)}`); show(s.columns, s, "table"); },
+  },
+  query: {
+    group: "Data", usage: "query <table> [filter ...]", about: "Read rows",
+    notes: "  Filters: col=v  col!=v  col>v  col>=v  col<v  col<=v  col~text (contains)  col:null  col:!null\n  Quote filters that hold <, > or !, so the shell leaves them alone.\n\n  -s, --select <cols>  Columns to return\n  -o, --order <cols>   Sort, e.g. created.desc,name\n  -l, --limit <n>      Most rows to return (default 1000)\n      --offset <n>     Rows to skip\n      --count          Include the total count",
+    examples: ["query todos done=false", "query todos 'priority>=2' --order priority.desc --limit 10 --table"],
+    run: async ([table, ...filters]) => {
+      if (!table) usageError("query");
+      const q: any = applyOrder(applyFilters(db().from(table).select(opt.select ?? "*", opt.count ? { count: "exact" } : undefined), filters));
+      if (opt.limit !== undefined) q.limit(wholeNumber(opt.limit, "limit"));
+      if (opt.offset !== undefined) q.offset(wholeNumber(opt.offset, "offset"));
+      const r = await q;
+      done(r);
+      if (opt.count && !r.error && (opt.table || opt.csv)) console.error(`${r.count} rows match`);
+    },
+  },
+  insert: {
+    group: "Data", usage: "insert <table> <json | @file | ->", about: "Insert one row or an array of rows",
+    examples: ["insert todos '{\"title\":\"Buy milk\"}'", "insert todos @rows.json", "cat rows.json | busybase insert todos -"],
+    run: async ([table, json]) => { if (!table || !json) usageError("insert"); done(await db().from(table).insert(await jsonInput(json, "insert body"))); },
+  },
+  update: {
+    group: "Data", usage: "update <table> <json> [filter ...]", about: "Update matching rows",
+    examples: ["update todos '{\"done\":true}' id=42"],
+    run: async ([table, json, ...filters]) => { if (!table || !json) usageError("update"); done(await applyFilters(db().from(table).update(await jsonInput(json, "update body")), filters)); },
+  },
+  delete: {
+    group: "Data", usage: "delete <table> <filter> ...", about: "Delete matching rows (a filter is required)",
+    examples: ["delete todos done=true"],
+    run: async ([table, ...filters]) => { if (!table || !filters.length) usageError("delete"); done(await applyFilters(db().from(table).delete(), filters)); },
+  },
+  vec: {
+    group: "Data", usage: "vec <table> <embedding-json> [limit]", about: "Vector similarity search",
+    run: async ([table, json, limit = "10"]) => {
+      if (!table || !json) usageError("vec");
+      const embedding = await jsonInput(json, "embedding");
+      if (!Array.isArray(embedding) || !embedding.every(n => typeof n === "number")) die("Embedding must be a JSON array of numbers, e.g. '[1,0,0,0]'");
+      done(await db().from(table).select("*").vec(embedding, wholeNumber(limit, "limit")));
+    },
+  },
+  watch: {
+    group: "Data", usage: "watch <table>", about: "Print changes to a table as they happen",
+    run: ([table]) => {
+      if (!table) usageError("watch");
+      db().channel(`cli-${table}`).on("postgres_changes", { event: "*", schema: "public", table }, (p: any) => {
+        if (opt.json) console.log(JSON.stringify(p));
+        else console.log(`${p.commit_timestamp.slice(11, 23)} ${p.eventType.padEnd(6)} ${JSON.stringify(p.new ?? p.old)}`);
+      }).subscribe();
+      console.error(`Watching ${table} at ${BASE_URL} (Ctrl+C to stop)`);
+    },
+  },
+  sql: {
+    group: "Data", usage: "sql <statements | @file | -> [--write]", about: "Run SQL (read-only unless --write)",
+    notes: "      --write          Allow statements that change data. Hooks and realtime do not see these changes.",
+    examples: ["sql 'select count(*) from todos'", "sql 'delete from todos where done' --write"],
+    run: async ([input]) => {
+      if (!input) usageError("sql");
+      const text = input === "-" || input.startsWith("@") ? await readInput(input === "-" ? input : input.slice(1)) : input;
+      const r = await studioData("/studio/api/sql", { method: "POST", body: JSON.stringify({ sql: text, write: !!opt.write }) });
+      if (!r.columns.length) return console.log(`OK, ${r.rowsAffected} ${r.rowsAffected === 1 ? "row" : "rows"} changed`);
+      const rows = r.rows.map((v: unknown[]) => Object.fromEntries(r.columns.map((c: string, i: number) => [c, v[i]])));
+      show(rows, rows, "table");
+      if (r.truncated) console.error(`Showing the first ${r.rows.length} of ${r.rowCount} rows`);
+    },
+  },
+  import: {
+    group: "Move data", usage: "import <table> <file | -> [--upsert]", about: "Load a CSV, JSON or NDJSON file",
+    notes: "      --upsert         Replace rows whose id already exists\n  -f, --format <fmt>   json, ndjson or csv (default: from the file name)",
+    examples: ["import contacts contacts.csv", "import todos todos.json --upsert"],
+    run: ([table, file]) => table && file ? importRows(table, file) : usageError("import"),
+  },
+  export: {
+    group: "Move data", usage: "export <table> [filter ...] [--out file]", about: "Save rows as JSON, NDJSON or CSV",
+    notes: "      --out <file>     Write to a file (default: stdout)\n  -f, --format <fmt>   json, ndjson or csv (default: from the file name)\n      Takes the same filters, --select, --order and --limit as query.",
+    examples: ["export todos --out todos.csv", "export todos done=true -f ndjson"],
+    run: ([table, ...filters]) => table ? exportRows(table, filters) : usageError("export"),
+  },
+  backup: {
+    group: "Move data", usage: "backup [file]", about: "Save a consistent copy of the whole database, while it runs",
+    run: async ([file]) => {
+      const target = file ?? `busybase-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.sqlite`;
+      if (existsSync(target) && !opt.force) die(`${target} already exists. Pass --force to overwrite it.`);
+      const res = await studio("/studio/api/backup");
+      const temp = `${target}.partial`;
+      writeFileSync(temp, "", { mode: 0o600 });
+      const expected = Number(res.headers.get("X-Backup-Size"));
+      const handle = await open(temp, "w", 0o600);
+      let written = 0;
+      for await (const chunk of res.body as any) { await handle.write(chunk); written += chunk.length; }
+      await handle.close();
+      if (written !== expected) { rmSync(temp, { force: true }); die(`The backup stopped early (${written} of ${expected} bytes)`); }
+      renameSync(temp, target);
+      console.log(`Saved ${target} (${(written / 1024).toFixed(0)} KB). It holds password hashes, so keep it private.`);
+    },
+  },
+  restore: {
+    group: "Move data", usage: "restore <file> [--dir path] [--force]", about: "Put a backup in place (stop the server first)",
+    run: ([file]) => file ? restore(file) : usageError("restore"),
+  },
+  types: {
+    group: "Code", usage: "types [--out file]", about: "Generate TypeScript types from your tables",
+    examples: ["types --out src/database.types.ts"],
+    run: async () => {
+      const text = await (await studio("/studio/api/types")).text();
+      if (!opt.out) return process.stdout.write(text);
+      writeFileSync(opt.out, text);
+      console.error(`Wrote ${opt.out}`);
+    },
+  },
+  signup: {
+    group: "Auth", usage: "signup <email> <password>", about: "Register a user",
+    run: async ([email, password]) => { if (!email || !password) usageError("signup"); done(await db().auth.signUp({ email, password })); },
+  },
+  signin: {
+    group: "Auth", usage: "signin <email> <password>", about: "Sign in; later commands run as this user",
+    run: async ([email, password]) => { if (!email || !password) usageError("signin"); done(await db().auth.signInWithPassword({ email, password })); },
+  },
+  signout: { group: "Auth", usage: "signout", about: "Sign out and forget the saved session", run: async () => done(await db().auth.signOut()) },
+  user: { group: "Auth", usage: "user", about: "Show the signed-in user", run: async () => done(await db().auth.getUser(), 'Sign in first: busybase signin <email> <password>') },
+};
 
-  const wsUrl = BASE_URL.replace(/^http/, "ws") + "/realtime/v1/websocket";
-  const wsWait = (ws: any, eventName: string): Promise<any> =>
-    new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error(`timeout waiting for ${eventName}`)), 3000);
-      ws[`on${eventName}`] = (e: any) => { clearTimeout(t); res(e); };
-    });
+const overview = () => {
+  const groups = [...new Set(Object.values(COMMANDS).map(c => c.group))];
+  const width = Math.max(...Object.keys(COMMANDS).map(n => n.length)) + 2;
+  return `BusyBase ${version}
 
-  const ws1 = new (globalThis as any).WebSocket(wsUrl);
-  await wsWait(ws1, "open");
-  ws1.send(JSON.stringify({ type: "subscribe", table: rtTbl }));
-  const recv1: Promise<any> = new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error("timeout INSERT event")), 3000);
-    ws1.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
-  });
-  await db.from(rtTbl).insert({ name: "rt_alice", score: "1" });
-  let rtMsg: any;
-  try { rtMsg = await recv1; } catch { rtMsg = null; }
-  check("realtime INSERT event received", rtMsg?.eventType === "INSERT", rtMsg);
-  check("realtime INSERT event.table correct", rtMsg?.table === rtTbl, rtMsg);
-  check("realtime INSERT event.new has name", rtMsg?.new?.name === "rt_alice", rtMsg);
-  check("realtime INSERT event.old is null", rtMsg?.old === null, rtMsg);
-
-  const recv2: Promise<any> = new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error("timeout UPDATE event")), 3000);
-    ws1.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
-  });
-  await db.from(rtTbl).update({ score: "99" }).eq("name", "rt_alice");
-  let rtUpd: any;
-  try { rtUpd = await recv2; } catch { rtUpd = null; }
-  check("realtime UPDATE event received", rtUpd?.eventType === "UPDATE", rtUpd);
-  check("realtime UPDATE new.score=99", rtUpd?.new?.score === "99", rtUpd);
-  check("realtime UPDATE old.score=1", rtUpd?.old?.score === "1", rtUpd);
-
-  const recv3: Promise<any> = new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error("timeout DELETE event")), 3000);
-    ws1.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
-  });
-  await db.from(rtTbl).delete().eq("name", "rt_alice");
-  let rtDel: any;
-  try { rtDel = await recv3; } catch { rtDel = null; }
-  check("realtime DELETE event received", rtDel?.eventType === "DELETE", rtDel);
-  check("realtime DELETE event.new is null", rtDel?.new === null, rtDel);
-  check("realtime DELETE old.name=rt_alice", rtDel?.old?.name === "rt_alice", rtDel);
-  ws1.close();
-
-  const rtAuthTbl = `rtauth_${Date.now()}`;
-  const kpReauth = await db.auth.keypair.signIn();
-  const authToken = kpReauth.data?.session?.access_token;
-  const ws2 = new (globalThis as any).WebSocket(`${wsUrl}?token=${authToken}`);
-  await wsWait(ws2, "open");
-  ws2.send(JSON.stringify({ type: "subscribe", table: rtAuthTbl }));
-  const recv4: Promise<any> = new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error("timeout authenticated subscribe INSERT")), 3000);
-    ws2.onmessage = (e: any) => { clearTimeout(t); res(JSON.parse(typeof e.data === "string" ? e.data : e.data.toString())); };
-  });
-  await db.from(rtAuthTbl).insert({ name: "auth_probe" });
-  let rtAuthMsg: any;
-  try { rtAuthMsg = await recv4; } catch { rtAuthMsg = null; }
-  check("realtime subscribe with ?token= still receives events", rtAuthMsg?.eventType === "INSERT", rtAuthMsg);
-  ws2.close();
-
-  const rtTbl2 = `rt2_${Date.now()}`;
-  const chEvents: any[] = [];
-  const ch = db.channel("test-ch")
-    .on("postgres_changes", { event: "*", schema: "public", table: rtTbl2 }, (payload: any) => chEvents.push(payload))
-    .subscribe();
-  await Bun.sleep(200);
-  await db.from(rtTbl2).insert({ label: "sdk_test" });
-  await Bun.sleep(300);
-  check("SDK channel INSERT event received", chEvents.some(e => e.eventType === "INSERT" && e.new?.label === "sdk_test"), chEvents);
-  ch.unsubscribe();
-
-  console.log(`\n${"=".repeat(40)}`);
-  console.log(`${pass} passed, ${fail} failed`);
-  if (fail > 0) process.exit(1);
-}
-
-else if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-  console.log(`BusyBase CLI
+Usage: busybase <command> [options]
 
 Commands:
-  serve                            Start the server
-  test                             Run full SDK test suite
-  signup <email> <pass>            Register user
-  signin <email> <pass>            Sign in
-  user                             Get current user
-  insert <table> <json>            Insert row(s)
-  query <table> [col=val ...]      Query with filters
-  update <table> <json> [col=val]  Update rows
-  delete <table> <col=val> ...     Delete rows
-  vec <table> <embedding-json> [limit]  Vector similarity search
+${groups.map(g => `\n  ${g}\n${Object.entries(COMMANDS).filter(([, c]) => c.group === g).map(([n, c]) => `    ${n.padEnd(width)}${c.about}`).join("\n")}`).join("\n")}
 
-Environment:
-  BUSYBASE_URL   Server URL (default: http://localhost:54321)
-  BUSYBASE_KEY   API key (default: local)
-  BUSYBASE_DIR   Data dir for 'serve' (default: busybase_data)
-  BUSYBASE_PORT  Port for 'serve' (default: 54321)
-`);
-}
+Options for every command:
+      --url <url>      Server (default ${BASE_URL})
+      --token <token>  Admin API token, for a server that needs one
+  -t, --table          Print rows as a table
+      --csv            Print rows as CSV
+      --json           Print JSON
+  -h, --help           Show help; "busybase help <command>" shows more
+  -v, --version        Show the version
 
-else {
-  console.error(`Unknown command: ${cmd}`);
-  process.exit(1);
-}
+BUSYBASE_URL, BUSYBASE_KEY and BUSYBASE_STUDIO_TOKEN set the same things from the environment or a .env file.`;
+};
+
+const distance = (a: string, b: string): number => {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(row[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+};
+
+const unknownCommand = (name: string): never => {
+  const [closest, d] = Object.keys(COMMANDS).map(n => [n, distance(name, n)] as const).sort((a, b) => a[1] - b[1])[0];
+  return die(`Unknown command: ${name}${d <= 2 ? `. Did you mean "${closest}"?` : ""}\nRun "busybase help" to see every command.`);
+};
+
+const helpFor = (name: string) => {
+  const c = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : unknownCommand(name);
+  return [c.about, "", `Usage: busybase ${c.usage}`, ...(c.notes ? ["", c.notes] : []), ...(c.examples ? ["", "Examples:", ...c.examples.map(e => e.startsWith("cat ") ? `  ${e}` : `  busybase ${e}`)] : [])].join("\n");
+};
+
+if (opt.version) console.log(version);
+else if (cmd === "help" || opt.help || !cmd) { const topic = cmd === "help" ? args[0] : cmd; console.log(topic ? helpFor(topic) : overview()); }
+else await (Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : unknownCommand(cmd)).run(args);

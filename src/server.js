@@ -1,4 +1,7 @@
 // @bun
+// package.json
+var version = "1.0.0";
+
 // src/hooks.ts
 var smtpHost = process.env.BUSYBASE_SMTP_HOST;
 var smtpPort = parseInt(process.env.BUSYBASE_SMTP_PORT || "587");
@@ -104,13 +107,16 @@ ${dotStuff(html)}\r
 };
 var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
+var hooksLoadError = null;
 if (hooksFile) {
   try {
     const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
     userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
-    console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
+    hooksLoadError = e;
+    console.error(`[BusyBase] Could not load hooks file: ${hooksFile}
+  ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 var hooks = userHooks;
@@ -1704,6 +1710,204 @@ var toGotrue = async (action, res) => {
   return Response.json(data, { status: res.status, headers });
 };
 
+// src/typegen.ts
+var tsType = (declared) => {
+  const t = declared.toUpperCase();
+  if (t === "JSON")
+    return "Json";
+  if (t.startsWith("BOOL"))
+    return "boolean";
+  if (/INT|REAL|FLOA|DOUB|NUM|DEC/.test(t))
+    return "number";
+  if (t.includes("BLOB"))
+    return "unknown";
+  return "string";
+};
+var key = (name) => /^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name);
+var fields = (t, optional) => t.columns.map((c) => {
+  const base = tsType(c.type);
+  const type = c.name === "id" ? base : `${base} | null`;
+  return `          ${key(c.name)}${optional ? "?" : ""}: ${type}`;
+}).join(`
+`);
+var tableBlock = (t) => `      ${key(t.name)}: {
+        Row: {
+${fields(t, false)}
+        }
+        Insert: {
+${fields(t, true)}
+        }
+        Update: {
+${fields(t, true)}
+        }
+        Relationships: []
+      }`;
+var generateTypes = (tables) => `export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[]
+
+export type Database = {
+  public: {
+    Tables: {
+${tables.length ? tables.map(tableBlock).join(`
+`) : "      [_ in never]: never"}
+    }
+    Views: { [_ in never]: never }
+    Functions: { [_ in never]: never }
+    Enums: { [_ in never]: never }
+    CompositeTypes: { [_ in never]: never }
+  }
+}
+
+export type Tables<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Row"]
+export type TablesInsert<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Insert"]
+export type TablesUpdate<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Update"]
+`;
+
+// src/sql-console.ts
+import { open, mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join as join2 } from "path";
+var MAX_SQL_ROWS = 1000;
+var splitSql = (sql) => {
+  const out = [];
+  let start = 0, i = 0, code = "";
+  const push = (end) => {
+    if (code.trim())
+      out.push(sql.slice(start, end).trim());
+    code = "";
+  };
+  while (i < sql.length) {
+    const two = sql.slice(i, i + 2), ch = sql[i];
+    if (two === "--") {
+      const nl = sql.indexOf(`
+`, i);
+      i = nl < 0 ? sql.length : nl;
+      continue;
+    }
+    if (two === "/*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      code += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] !== close) {
+          j++;
+          continue;
+        }
+        if (close !== "]" && sql[j + 1] === close) {
+          j += 2;
+          continue;
+        }
+        break;
+      }
+      i = j + 1;
+      code += "?";
+      continue;
+    }
+    if (ch === ";") {
+      const inTrigger = /^\s*create\s+(temp\s+|temporary\s+)?trigger\b/i.test(code) && !/\bend\s*$/i.test(code);
+      if (!inTrigger) {
+        push(i);
+        i++;
+        start = i;
+        continue;
+      }
+    }
+    code += ch;
+    i++;
+  }
+  push(sql.length);
+  return out;
+};
+var stripLeading = (s) => s.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, "");
+var refusal = (statement) => {
+  const s = stripLeading(statement);
+  const word = /^[A-Za-z]+/.exec(s)?.[0].toUpperCase() ?? "";
+  if (word === "ATTACH" || word === "DETACH")
+    return `${word} is not available in the SQL console`;
+  if (word === "VACUUM")
+    return "VACUUM is not available in the SQL console; use a backup instead";
+  if (["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"].includes(word))
+    return `${word} is not needed: all statements of one run already share a transaction`;
+  if (/^pragma\s+(?:\w+\.)?query_only\b/i.test(s))
+    return "query_only is managed by the SQL console";
+  return null;
+};
+var plain = (v) => typeof v === "bigint" ? v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? `<${v.byteLength} bytes>` : v;
+var runSql = async (sql, write) => {
+  const statements = splitSql(sql);
+  if (!statements.length)
+    return "Nothing to run";
+  for (const s of statements) {
+    const no = refusal(s);
+    if (no)
+      return no;
+  }
+  const client = openClient(DIR);
+  try {
+    await client.execute("PRAGMA busy_timeout=5000");
+    if (!write)
+      await client.execute("PRAGMA query_only=ON");
+    const t0 = performance.now();
+    const results = await client.batch(statements, write ? "write" : "deferred");
+    const ms = Math.round((performance.now() - t0) * 100) / 100;
+    const last = results.findLast((r) => r.columns.length) ?? results[results.length - 1];
+    return {
+      columns: last.columns,
+      rows: last.rows.slice(0, MAX_SQL_ROWS).map((r) => last.columns.map((_, i) => plain(r[i]))),
+      rowCount: last.rows.length,
+      truncated: last.rows.length > MAX_SQL_ROWS,
+      rowsAffected: results.reduce((n, r) => n + r.rowsAffected, 0),
+      statements: statements.length,
+      ms
+    };
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).replace(/^(?:SQLITE_\w+: )+/, "");
+    return /readonly database/i.test(message) ? "This run is read-only. Allow writes to change data." : message;
+  } finally {
+    client.close();
+  }
+};
+var backupResponse = async (headers) => {
+  const dir = await mkdtemp(join2(tmpdir(), "busybase-backup-"));
+  const path = join2(dir, "db.sqlite");
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    const client = openClient(DIR);
+    try {
+      await client.execute({ sql: "VACUUM INTO ?", args: [path] });
+    } finally {
+      client.close();
+    }
+    const file = await open(path, "r");
+    const { size } = await file.stat();
+    const finish = async () => {
+      await file.close().catch(() => {});
+      await cleanup();
+    };
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { bytesRead, buffer } = await file.read(new Uint8Array(1 << 18), 0, 1 << 18);
+        if (!bytesRead) {
+          await finish();
+          controller.close();
+          return;
+        }
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      },
+      cancel: finish
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    return new Response(body, { headers: { ...headers, "Content-Type": "application/vnd.sqlite3", "X-Backup-Size": String(size), "Content-Disposition": `attachment; filename="busybase-${stamp}.sqlite"` } });
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
+};
+
 // src/studio-api.ts
 var COLUMN_TYPES = ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
 var SAMPLE = { TEXT: "", INTEGER: 0, REAL: 0.5, BOOLEAN: false, JSON: {} };
@@ -1742,6 +1946,16 @@ var parseColumns = (raw) => {
 var handleStudioApi = async (client, req, pathname, body) => {
   if (pathname === "/studio/api/schema" && req.method === "GET")
     return ok(await schemaIn(client));
+  if (pathname === "/studio/api/types" && req.method === "GET")
+    return new Response(generateTypes(await schemaIn(client)), { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } });
+  if (pathname === "/studio/api/backup" && req.method === "GET")
+    return backupResponse(cors);
+  if (pathname === "/studio/api/sql" && req.method === "POST") {
+    if (typeof body?.sql !== "string")
+      return err("sql must be a string", 400);
+    const result = await runSql(body.sql, body.write === true);
+    return typeof result === "string" ? err(result, 400) : ok(result);
+  }
   if (pathname === "/studio/api/tables" && req.method === "POST") {
     const name = typeof body?.name === "string" ? body.name.trim() : "";
     if (!validId(name))
@@ -2488,6 +2702,7 @@ const S = {
   logErrors: false,
   logOpen: null,
   api: { method: "GET", path: "/rest/v1/", body: "", headers: [{ k: "", v: "" }], res: null, busy: false, tab: "body", resTab: "body", history: LS.get("apiHistory", []) },
+  sql: { text: LS.get("sqlText", ""), write: false, res: null, error: null, busy: false, history: LS.get("sqlHistory", []) },
   menu: null,
   popover: null,
   dialog: null,
@@ -2766,6 +2981,7 @@ const PAGES = [
   { id: "overview", label: "Overview", icon: "dashboard", hash: "#/" },
   { id: "users", label: "Users", icon: "users", hash: "#/users" },
   { id: "realtime", label: "Realtime", icon: "radio", hash: "#/realtime" },
+  { id: "sql", label: "SQL Editor", icon: "braces", hash: "#/sql" },
   { id: "api", label: "API Explorer", icon: "code", hash: "#/api" },
   { id: "logs", label: "Request Log", icon: "list", hash: "#/logs" },
   { id: "settings", label: "Settings", icon: "settings", hash: "#/settings" },
@@ -3330,7 +3546,6 @@ const Sidebar = () => {
         S.schemaState === "error" ? h("div", { class: "sb-note" }, "Couldn't list tables: ", S.schemaError) : null)),
     h("div", { class: "sb-footer" },
       navItem(PAGES.find(p => p.id === "settings")),
-      h("a", { class: "sb-item", href: "/studio/", target: "_blank", rel: "noopener" }, icon("layers"), "Studio", icon("external", "sm muted")),
       h("a", { class: "sb-item", href: "/docs", target: "_blank", rel: "noopener" }, icon("book"), "Docs", icon("external", "sm muted")),
       NavUser()));
 };
@@ -4020,6 +4235,89 @@ const ApiPage = () => {
     }) : null);
 };
 
+const sqlSelection = () => {
+  const el = document.querySelector("#sql-input");
+  const part = el && el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : "";
+  return part.trim() ? part : S.sql.text;
+};
+const runSql = async (text = sqlSelection(), write = S.sql.write) => {
+  const q = S.sql;
+  if (q.busy || !text.trim()) return;
+  q.busy = true; q.error = null; render();
+  const r = await api("/studio/api/sql", { method: "POST", body: { sql: text, write } });
+  q.busy = false;
+  q.last = text;
+  q.error = r.error ? { message: r.error.message, readonly: !write && /read-only/i.test(r.error.message) } : null;
+  q.res = r.error ? null : r.data;
+  if (!r.error) {
+    q.history = [{ q: text.trim(), at: Date.now() }, ...q.history.filter(x => x.q !== text.trim())].slice(0, 30);
+    LS.set("sqlHistory", q.history);
+    if (write) loadSchema();
+  }
+  render();
+};
+const setSql = text => { S.sql.text = text; LS.set("sqlText", text); render(); setTimeout(() => document.querySelector("#sql-input")?.focus(), 60); };
+const sqlName = t => /^[A-Za-z_]\\w*$/.test(t) ? t : \`"\${t.replace(/"/g, '""')}"\`;
+const sqlCsv = r => [r.columns, ...r.rows].map(row => row.map(csvCell).join(",")).join("\\n");
+const SqlPage = () => {
+  const q = S.sql, r = q.res;
+  const locked = S.schemaState === "locked";
+  const tables = tableList();
+  return h("div", { class: "content", key: "p-sql" },
+    h("div", { class: "page-head" },
+      h("div", null, h("h1", null, "SQL Editor"), h("p", null, "Runs directly on the database as admin. Hooks and realtime do not see these changes.")),
+      Btn({ v: "outline", size: "sm", disabled: !tables.length, onclick: e => openMenu(e, () => [{ heading: true, label: "Start from a table" }, ...tables.map(t => ({ label: t, icon: "table", run: () => setSql(\`select * from \${sqlName(t)} limit 100\`) }))], { align: "end" }) }, icon("table"), "Tables", icon("chevron-down", "sm"))),
+    locked ? LockedCard("Running SQL") : Card({
+      key: "sql-in", class: "tight",
+      body: h("div", { style: "display:grid;gap:.75rem" },
+        h("textarea", { id: "sql-input", class: "textarea mono", rows: 8, spellcheck: "false", autocapitalize: "off", placeholder: \`select * from \${tables[0] ? sqlName(tables[0]) : "todos"} limit 100\`, value: q.text, "aria-label": "SQL", oninput: e => { q.text = e.target.value; LS.set("sqlText", q.text); render(); } }),
+        h("div", { class: "row wrap" },
+          h("label", { class: "row grow", style: "font-size:.875rem;cursor:pointer" },
+            h("input", { type: "checkbox", class: "check", checked: q.write, onchange: e => { q.write = e.target.checked; render(); } }), "Allow writes",
+            h("span", { class: "hint hide-sm" }, q.write ? "Statements can change and delete data" : "Read-only. Select part of the text to run just that part")),
+          Btn({ submit: true, disabled: q.busy || !q.text.trim(), onclick: () => runSql(), title: \`Run  \${MOD} \u21B5\` }, q.busy ? icon("loader", "spin") : icon("play"), "Run"))),
+    }),
+    q.error ? Alert("error", q.error.readonly ? "This statement changes data" : "The query failed", q.error.message,
+      q.error.readonly ? Btn({ v: "outline", size: "sm", title: "Allows writes for this run only", onclick: () => runSql(q.last, true) }, "Allow writes and run") : null) : null,
+    r ? Card({
+      key: "sql-out", class: "tight", title: r.columns.length ? plural(r.rowCount, "row") : "Done",
+      desc: [r.rowsAffected ? \`\${plural(r.rowsAffected, "row")} changed\` : null, r.truncated ? \`showing the first \${num(r.rows.length)}\` : null, \`\${r.ms} ms\`].filter(Boolean).join(" \xB7 "),
+      action: r.rows.length ? h("div", { class: "row" },
+        Btn({ v: "ghost", size: "xs", onclick: () => copy(sqlCsv(r), "Result copied as CSV") }, icon("copy"), "Copy"),
+        Btn({ v: "ghost", size: "xs", onclick: () => download(\`busybase-query-\${stampName()}.csv\`, sqlCsv(r), "text/csv") }, icon("download"), "CSV")) : null,
+      body: r.rows.length ? h("div", { class: "table-wrap", style: "max-height:32rem", tabindex: "0", "aria-label": "Query result" },
+        h("table", { class: "tbl" },
+          h("thead", null, h("tr", null, r.columns.map((c, i) => h("th", { key: i, scope: "col", class: typeof r.rows.find(row => row[i] !== null)?.[i] === "number" ? "num" : null }, c)))),
+          h("tbody", null, r.rows.map((row, i) => h("tr", { key: i }, row.map((v, j) => h("td", { key: j, class: clsx("mono", typeof v === "number" && "num"), title: v === null ? null : cellText(v).slice(0, 500) }, v === null ? h("span", { class: "muted" }, "NULL") : cellText(v).slice(0, 300)))))))) 
+        : h("p", { class: "muted" }, r.columns.length ? "The query returned no rows." : \`\${plural(r.statements, "statement")} ran.\`),
+    }) : null,
+    q.history.length && !locked ? Card({
+      key: "sql-hist", class: "tight", title: "History", desc: "Queries that ran, kept in this browser.",
+      action: Btn({ v: "ghost", size: "sm", onclick: () => { q.history = []; LS.set("sqlHistory", []); render(); } }, "Clear"),
+      body: h("div", { class: "table-wrap", style: "max-height:16rem" }, q.history.map((x, i) => h("div", { key: "sh" + i, class: "list-row clickable", role: "button", tabindex: "0", onclick: () => setSql(x.q), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); setSql(x.q); } } },
+        h("span", { class: "mono truncate grow", style: "font-size:.8125rem" }, x.q.replace(/\\s+/g, " ")),
+        h("span", { class: "muted hide-sm", style: "font-size:.75rem" }, ago(x.at))))),
+    }) : null);
+};
+const fetchTypes = async () => {
+  try {
+    const r = await fetch(withStudio("/studio/api/types"));
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || \`HTTP \${r.status}\`);
+    return await r.text();
+  } catch (e) { toast.error("Could not generate types", e.message); return null; }
+};
+const copyTypes = async () => { const t = await fetchTypes(); if (t) copy(t, "TypeScript types copied"); };
+const downloadBackup = () => {
+  if (S.schemaState === "locked") { toast.error("Studio API is locked", "Add your studio token in Settings first."); return; }
+  const a = document.createElement("a");
+  a.href = withStudio("/studio/api/backup");
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast.ok("Backup started", { desc: "The file holds password hashes, so keep it private." });
+};
+
 const LogsPage = () => {
   const q = S.logQuery.trim().toLowerCase();
   const list = S.logs.filter(l => (!S.logErrors || l.status === 0 || l.status >= 400) && (!q || \`\${l.method} \${l.path} \${l.status}\`.toLowerCase().includes(q)));
@@ -4094,6 +4392,12 @@ const SettingsPage = () => {
       Card({
         key: "keys", title: "Keyboard shortcuts", desc: "Press ? anywhere to see them.",
         action: Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "shortcuts" }) }, icon("keyboard"), "Show shortcuts"),
+      }),
+      Card({
+        key: "data", title: "Database", desc: "Generate TypeScript types from your tables, or save a consistent copy of the whole database while it runs.",
+        action: h("div", { class: "row wrap" },
+          Btn({ v: "outline", size: "sm", onclick: copyTypes }, icon("braces"), "Copy types"),
+          Btn({ v: "outline", size: "sm", onclick: downloadBackup }, icon("download"), "Backup")),
       }),
       Card({
         key: "reset", title: "Reset", desc: "Clears theme, column widths, hidden columns, history and other GUI preferences in this browser. Your session and keypair are kept.",
@@ -4538,7 +4842,7 @@ const SessionDialog = d => {
 
 const SHORTCUTS = [
   ["General", [[[MOD, "K"], "Search tables, pages and actions"], [[MOD, "B"], "Toggle sidebar"], [["?"], "Show shortcuts"], [["/"], "Focus search"], [["Esc"], "Close the topmost panel"], [[MOD, "\u21B5"], "Submit the open form, or send in API Explorer"]]],
-  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
+  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "Q"], "SQL Editor"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
   ["Table editor", [[["N"], "Add row"], [["R"], "Refresh"], [["F"], "Filters"], [["["], "Previous page"], [["]"], "Next page"], [["\u2191", "\u2193", "\u2190", "\u2192"], "Move between cells"], [["\u21B5"], "Edit cell (or type to start)"], [["\u21E7", "\u21B5"], "Open the row"], [["Space"], "Select row (\u21E7 for a range)"], [["Del"], "Delete row"], [[MOD, "C"], "Copy cell"]]],
   ["While editing a cell", [[["\u21B5"], "Save and move down"], [["Tab"], "Save and move right"], [["Esc"], "Cancel"]]],
 ];
@@ -4767,11 +5071,12 @@ const paletteItems = q => {
       { label: "Use the system theme", icon: "monitor", run: () => setTheme("system") },
       { label: \`\${S.density === "compact" ? "Comfortable" : "Compact"} density\`, icon: "columns", run: () => setDensity(S.density === "compact" ? "comfortable" : "compact") },
       { label: "Toggle sidebar", icon: "panel", run: toggleSidebar },
+      { label: "Copy TypeScript types", icon: "braces", run: copyTypes },
+      { label: "Download a database backup", icon: "download", run: downloadBackup },
       { label: "Copy server URL", icon: "copy", run: () => copy(ORIGIN, "Server URL copied") },
     ].filter(Boolean)],
     ["Help", [
       { label: "Keyboard shortcuts", icon: "keyboard", run: () => openDialog({ kind: "shortcuts" }) },
-      { label: "Open Studio", icon: "layers", run: () => open("/studio/", "_blank", "noopener") },
       { label: "Open the docs", icon: "book", run: () => open("/docs", "_blank", "noopener") },
     ]],
   ];
@@ -4829,6 +5134,7 @@ const Page = () => {
     case "table": return TablePage();
     case "users": return UsersPage();
     case "realtime": return RealtimePage();
+    case "sql": return SqlPage();
     case "api": return ApiPage();
     case "logs": return LogsPage();
     case "settings": return SettingsPage();
@@ -4885,7 +5191,7 @@ const trapFocus = (e, el) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 };
 let gAt = 0;
-const GO = { o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
+const GO = { q: "#/sql", o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
 document.addEventListener("keydown", e => {
   const k = e.key;
   const mod = e.metaKey || e.ctrlKey;
@@ -4897,6 +5203,7 @@ document.addEventListener("keydown", e => {
     const btn = top?.querySelector("[data-submit]:not(:disabled)");
     if (btn) { e.preventDefault(); btn.click(); return; }
     if (!open && !S.menu && S.route.page === "api") { e.preventDefault(); sendApi(); return; }
+    if (!open && !S.menu && S.route.page === "sql") { e.preventDefault(); runSql(); return; }
   }
   if (k === "Escape") { if (closeTop()) e.preventDefault(); return; }
   if (k === "Tab") { const top = topLayer(); if (top && !top.classList.contains("menu")) trapFocus(e, top); return; }
@@ -6317,6 +6624,7 @@ db.removeAllChannels();</code></pre>
             <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
             <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
             <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; selections, CSV, history</td></tr>
             <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
             <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
             <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
@@ -6331,6 +6639,9 @@ db.removeAllChannels();</code></pre>
           <tbody>
             <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
             <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>POST /studio/api/sql</code></td><td><code>{ sql, write? }</code> \u2192 <code>{ columns, rows, rowCount, truncated, rowsAffected, statements, ms }</code>. Read-only unless <code>write</code> is true; one transaction; at most 1000 rows returned</td></tr>
+            <tr><td><code>GET /studio/api/types</code></td><td>TypeScript types for every table</td></tr>
+            <tr><td><code>GET /studio/api/backup</code></td><td>A consistent copy of the database file</td></tr>
             <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
             <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
@@ -6342,7 +6653,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
+        Studio is reachable from localhost without a token for zero-config local use. Requests from other websites, other origins, proxies and remote machines are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 
@@ -6965,49 +7276,41 @@ const { data, count } = await db.from("posts")
     <!-- \u2500\u2500 CLI Reference \u2500\u2500 -->
     <div class="doc-section" id="cli">
       <h2>CLI Reference</h2>
-      <p>The BusyBase CLI uses the same SDK client for all operations \u2014 making it a first-class test runner and operational tool.</p>
+      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. Output is JSON; add <code>--table</code> or <code>--csv</code> for the other formats.</p>
 
-      <h3>busybase serve</h3>
-      <p>Start the HTTP server. Reads <code>BUSYBASE_PORT</code>, <code>BUSYBASE_DIR</code>, <code>BUSYBASE_HOOKS</code>.</p>
-<pre><code class="language-bash">busybase serve
-BUSYBASE_PORT=8080 BUSYBASE_DIR=./data BUSYBASE_HOOKS=./hooks.ts busybase serve</code></pre>
+      <h3>Server</h3>
+<pre><code class="language-bash">busybase serve --port 8080 --dir ./data --log
+busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks file changes
+busybase init                    # starter .env, hooks file and .gitignore entries
+busybase status
+busybase open                    # open the dashboard
+busybase test                    # SDK self-test against a running server</code></pre>
 
-      <h3>busybase test</h3>
-      <p>Run the full SDK end-to-end test suite against a live server. Tests all auth flows, CRUD, filters, modifiers, vector search, and HTTP compatibility headers.</p>
-<pre><code class="language-bash">busybase test
-BUSYBASE_URL=http://localhost:54321 busybase test</code></pre>
+      <h3>Data</h3>
+<pre><code class="language-bash">busybase tables
+busybase schema todos
+busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
+busybase insert todos '{"title":"Buy milk"}'     # or @rows.json, or - for stdin
+busybase update todos '{"done":true}' id=42
+busybase delete todos done=true
+busybase vec articles '[0.9,0.1,0.0,0.0]' 5
+busybase watch todos             # print changes as they happen
+busybase sql 'select count(*) from todos'        # read-only unless --write</code></pre>
+      <p>Filters: <code>col=v</code>, <code>col!=v</code>, <code>col&gt;v</code>, <code>col&gt;=v</code>, <code>col&lt;v</code>, <code>col&lt;=v</code>, <code>col~text</code> (contains), <code>col:null</code>, <code>col:!null</code>.</p>
 
-      <h3>busybase signup &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signup user@example.com mypassword
-# \u2192 { data: { user: {...}, session: null }, error: null }</code></pre>
+      <h3>Import, export, backup</h3>
+<pre><code class="language-bash">busybase import contacts contacts.csv --upsert   # CSV, JSON or NDJSON
+busybase export todos --out todos.csv
+busybase backup nightly.sqlite                   # consistent copy while the server runs
+busybase restore nightly.sqlite --dir ./data     # stop the server first</code></pre>
 
-      <h3>busybase signin &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signin user@example.com mypassword
-# \u2192 { data: { user: {...}, session: { access_token: "..." } }, error: null }</code></pre>
-
-      <h3>busybase user</h3>
-<pre><code class="language-bash">busybase user
-# \u2192 { data: { user: {...} }, error: null }</code></pre>
-
-      <h3>busybase insert &lt;table&gt; &lt;json&gt;</h3>
-<pre><code class="language-bash">busybase insert todos '{"title":"Buy milk","done":false}'
-busybase insert todos '[{"title":"A"},{"title":"B"}]'</code></pre>
-
-      <h3>busybase query &lt;table&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase query todos
-busybase query todos done=false
-busybase query todos done=false status=active</code></pre>
-
-      <h3>busybase update &lt;table&gt; &lt;json&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase update todos '{"done":true}' title=Buy\\ milk</code></pre>
-
-      <h3>busybase delete &lt;table&gt; &lt;col=val&gt; ...</h3>
-<pre><code class="language-bash">busybase delete todos done=true
-busybase delete todos title=Buy\\ milk</code></pre>
-
-      <h3>busybase vec &lt;table&gt; &lt;json-vec&gt; [limit]</h3>
-<pre><code class="language-bash">busybase vec articles '[0.9,0.1,0.0,0.0]' 5
-# \u2192 sorted by _distance, top 5 results</code></pre>
+      <h3>Types and auth</h3>
+<pre><code class="language-bash">busybase types --out src/database.types.ts       # use with createClient&lt;Database&gt;()
+busybase signup user@example.com mypassword
+busybase signin user@example.com mypassword      # later commands run as this user
+busybase user
+busybase signout</code></pre>
+      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
     </div>
 
     <!-- \u2500\u2500 Self-hosting \u2500\u2500 -->
@@ -7532,19 +7835,40 @@ var TRUST_PROXY = /^(1|true|yes)$/i.test(process.env.BUSYBASE_TRUST_PROXY || "")
 var parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || "");
 var MAX_REQUEST_BODY_SIZE = Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
 if (!process.env.BUSYBASE_CORS_ORIGIN && false) {}
+if (hooksLoadError) {
+  console.error("[BusyBase] Not starting: the hooks file holds access rules, so running without it could expose data. Fix BUSYBASE_HOOKS or unset it.");
+  process.exit(1);
+}
 var db = getDb();
 await initAuthTables(db);
 setInterval(() => sweepExpired(), 5 * 60000).unref();
 setInterval(() => restRateLimiter.sweep(), 5 * 60000).unref();
 var assetText = (v) => v;
 var isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127."));
-var studioAuthorized = (req, searchParams, ip) => {
+var PROXY_HEADERS = ["Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"];
+var isLocalHostname = (h) => h === "localhost" || h.endsWith(".localhost") || h === "[::1]" || /^127(\.\d{1,3}){3}$/.test(h);
+var hostOf = (origin) => {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return null;
+  }
+};
+var studioDenial = (req, url, ip) => {
   if (STUDIO_TOKEN) {
     const bearer = bearerToken(req);
-    const qtoken = searchParams.get("token");
-    return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    const qtoken = url.searchParams.get("token");
+    const valid = !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    return valid ? null : "Studio access requires a valid token";
   }
-  return !!UNIX_SOCKET || isLoopback(ip);
+  if (UNIX_SOCKET)
+    return null;
+  if (!isLoopback(ip) || !isLocalHostname(url.hostname) || PROXY_HEADERS.some((h) => req.headers.has(h)))
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio only answers on localhost. Set a token to use it remotely or behind a proxy.";
+  const origin = req.headers.get("Origin");
+  if (origin && hostOf(origin) !== url.host)
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio refuses requests from other websites. Set a token to call it from another origin.";
+  return null;
 };
 var clientIp = (req) => {
   if (TRUST_PROXY) {
@@ -7554,141 +7878,179 @@ var clientIp = (req) => {
   }
   return server.requestIP(req)?.address || "unknown";
 };
-var server = Bun.serve({
-  ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
-  maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
-  websocket: wsHandlers,
-  fetch: async (req) => {
-    try {
-      const { pathname, searchParams } = new URL(req.url);
-      if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
-        if (hooks.onRequest) {
-          const response = await hooks.onRequest(req);
-          if (response)
-            return response;
-        }
-        const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
-        const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
-        const vsn = searchParams.get("vsn");
-        const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
-        return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
-      }
-      if (req.method === "OPTIONS")
-        return new Response(null, { status: 204, headers: cors });
-      if (pathname === "/healthz")
-        return Response.json({ status: "ok" }, { headers: cors });
+var LOG_REQUESTS = /^(1|true|yes)$/i.test(process.env.BUSYBASE_LOG || "");
+var handle = async (req) => {
+  try {
+    const url = new URL(req.url);
+    const { pathname, searchParams } = url;
+    if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
       if (hooks.onRequest) {
-        const r = await hooks.onRequest(req);
-        if (r)
-          return r;
+        const response = await hooks.onRequest(req);
+        if (response)
+          return response;
       }
-      const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-      let B = {};
-      if (hasBody) {
-        const text = await req.text().catch(() => "");
-        if (text) {
-          try {
-            B = JSON.parse(text);
-          } catch {
-            return err("Invalid JSON body");
-          }
-        }
-      }
-      if (pathname.startsWith("/auth/v1/")) {
-        const action = pathname.split("/")[3];
-        const result = await handleAuthDefault(action, req, B, clientIp(req));
-        if (!result)
-          return err("Not found", 404);
-        return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
-      }
-      if (pathname.startsWith("/rest/v1/")) {
-        let table;
-        try {
-          table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
-        } catch {
-          return err("Invalid table name");
-        }
-        if (!table)
-          return err("Table required");
-        const ip = clientIp(req);
-        const restParams = {};
-        for (const [k, v] of searchParams) {
-          if (k in restParams)
-            return err(`Duplicate query parameter: ${k}`);
-          restParams[k] = v;
-        }
-        const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
-        if (range && restParams.offset === undefined && restParams.limit === undefined) {
-          const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
-          if (to === null)
-            restParams.offset = String(from);
-          else if (to >= from) {
-            restParams.offset = String(from);
-            restParams.limit = String(to - from + 1);
-          }
-        }
-        if (req.method === "HEAD") {
-          const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
-          return new Response(null, { status: res.status, headers: res.headers });
-        }
-        const res = await handleRestDefault(table, req, restParams, B, ip);
-        return wantsPostgrest(req) ? toPostgrest(req, res) : res;
-      }
-      if (pathname === "/studio" || pathname.startsWith("/studio/")) {
-        if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
-          return err("Studio access requires a valid token", 401);
-      }
-      if (pathname.startsWith("/studio/api/")) {
-        const handled = await handleStudioApi(db, req, pathname, B);
-        if (handled)
-          return handled;
-      }
-      if (pathname === "/studio/config") {
-        const data = {
-          BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
-          BUSYBASE_PORT: String(PORT),
-          BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
-        };
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/tables") {
-        const data = await tableNames();
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/users") {
-        const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
-        return Response.json({ data: clean(rows), error: null }, { headers: cors });
-      }
-      if (pathname === "/studio") {
-        const redirectUrl = new URL(req.url);
-        redirectUrl.pathname = "/studio/";
-        return new Response(null, {
-          status: 301,
-          headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
-        });
-      }
-      if (pathname === "/studio/") {
-        return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
-      }
-      if (pathname.startsWith("/studio/"))
-        return err("Not found", 404);
-      const staticRoutes = {
-        "/": assetText(gui_default),
-        "/gui": assetText(gui_default),
-        "/docs": assetText(docs_default),
-        "/site": assetText(docs_default2)
-      };
-      if (pathname in staticRoutes) {
-        return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
-      }
-      return err("Not found", 404);
-    } catch (e) {
-      console.error("[BusyBase] Unhandled request error:", e);
-      return err("Internal server error", 500);
+      const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
+      const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
+      const vsn = searchParams.get("vsn");
+      const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
+      return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
     }
+    if (req.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: cors });
+    if (pathname === "/healthz")
+      return Response.json({ status: "ok" }, { headers: cors });
+    if (hooks.onRequest) {
+      const r = await hooks.onRequest(req);
+      if (r)
+        return r;
+    }
+    const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
+    let B = {};
+    if (hasBody) {
+      const text = await req.text().catch(() => "");
+      if (text) {
+        try {
+          B = JSON.parse(text);
+        } catch {
+          return err("Invalid JSON body");
+        }
+      }
+    }
+    if (pathname.startsWith("/auth/v1/")) {
+      const action = pathname.split("/")[3];
+      const result = await handleAuthDefault(action, req, B, clientIp(req));
+      if (!result)
+        return err("Not found", 404);
+      return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
+    }
+    if (pathname.startsWith("/rest/v1/")) {
+      let table;
+      try {
+        table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+      } catch {
+        return err("Invalid table name");
+      }
+      if (!table)
+        return err("Table required");
+      const ip = clientIp(req);
+      const restParams = {};
+      for (const [k, v] of searchParams) {
+        if (k in restParams)
+          return err(`Duplicate query parameter: ${k}`);
+        restParams[k] = v;
+      }
+      const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
+      if (range && restParams.offset === undefined && restParams.limit === undefined) {
+        const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
+        if (to === null)
+          restParams.offset = String(from);
+        else if (to >= from) {
+          restParams.offset = String(from);
+          restParams.limit = String(to - from + 1);
+        }
+      }
+      if (req.method === "HEAD") {
+        const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
+        return new Response(null, { status: res.status, headers: res.headers });
+      }
+      const res = await handleRestDefault(table, req, restParams, B, ip);
+      return wantsPostgrest(req) ? toPostgrest(req, res) : res;
+    }
+    if (pathname === "/studio" || pathname.startsWith("/studio/")) {
+      const denial = studioDenial(req, url, server.requestIP(req)?.address);
+      if (denial)
+        return err(denial, 401);
+    }
+    if (pathname.startsWith("/studio/api/")) {
+      const handled = await handleStudioApi(db, req, pathname, B);
+      if (handled)
+        return handled;
+    }
+    if (pathname === "/studio/config") {
+      const data = {
+        version,
+        BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
+        BUSYBASE_PORT: String(PORT),
+        BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
+      };
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/tables") {
+      const data = await tableNames();
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/users") {
+      const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
+      return Response.json({ data: clean(rows), error: null }, { headers: cors });
+    }
+    if (pathname === "/studio") {
+      const redirectUrl = new URL(req.url);
+      redirectUrl.pathname = "/studio/";
+      return new Response(null, {
+        status: 301,
+        headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
+      });
+    }
+    if (pathname === "/studio/") {
+      return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    if (pathname.startsWith("/studio/"))
+      return err("Not found", 404);
+    const staticRoutes = {
+      "/": assetText(gui_default),
+      "/gui": assetText(gui_default),
+      "/docs": assetText(docs_default),
+      "/site": assetText(docs_default2)
+    };
+    if (pathname in staticRoutes) {
+      return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    return err("Not found", 404);
+  } catch (e) {
+    console.error("[BusyBase] Unhandled request error:", e);
+    return err("Internal server error", 500);
   }
-});
-console.log(`BusyBase: http://localhost:${PORT}  |  Studio: http://localhost:${PORT}/studio`);
+};
+var logged = async (req) => {
+  const t0 = performance.now();
+  const res = await handle(req);
+  const { pathname } = new URL(req.url);
+  console.log(`${new Date().toISOString().slice(11, 23)} ${req.method.padEnd(6)} ${res?.status ?? 101} ${pathname} ${(performance.now() - t0).toFixed(1)}ms`);
+  return res;
+};
+var listen = () => {
+  try {
+    return Bun.serve({
+      ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
+      maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
+      websocket: wsHandlers,
+      fetch: LOG_REQUESTS ? logged : handle
+    });
+  } catch (e) {
+    if (e?.code === "EADDRINUSE")
+      console.error(`[BusyBase] ${UNIX_SOCKET ? `Socket ${UNIX_SOCKET}` : `Port ${PORT}`} is already in use. BusyBase may already be running; otherwise pick another with BUSYBASE_PORT (or "busybase serve --port ${PORT + 1}").`);
+    else if (e?.code === "EACCES")
+      console.error(`[BusyBase] No permission to listen on ${UNIX_SOCKET || `${HOST}:${PORT}`}. Ports below 1024 usually need extra privileges.`);
+    else
+      console.error(`[BusyBase] Could not start on ${UNIX_SOCKET || `${HOST}:${PORT}`}:`, e?.message ?? e);
+    process.exit(1);
+  }
+};
+var server = listen();
+var hookNames = Object.entries(hooks).filter(([, v]) => typeof v === "function").map(([k]) => k);
+var local = `http://localhost:${PORT}`;
+console.log([
+  `BusyBase ${version}`,
+  ...UNIX_SOCKET ? [`  Socket     ${UNIX_SOCKET}`] : [
+    `  Dashboard  ${local}/`,
+    `  REST       ${local}/rest/v1`,
+    ...HOST === "127.0.0.1" || HOST === "localhost" ? [] : [`  Listening  ${HOST}:${PORT}`]
+  ],
+  `  Data       ${process.env.BUSYBASE_DIR || "busybase_data"}/db.sqlite`,
+  ...hookNames.length ? [`  Hooks      ${hookNames.join(", ")}`] : [],
+  `  Admin API  ${STUDIO_TOKEN ? "token required" : UNIX_SOCKET ? "open on the socket" : "this machine only (set BUSYBASE_STUDIO_TOKEN for remote access)"}`
+].join(`
+`));
 var shuttingDown = false;
 var shutdown = async (signal) => {
   if (shuttingDown)

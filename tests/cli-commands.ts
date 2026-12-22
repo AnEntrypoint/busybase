@@ -42,6 +42,7 @@ async function runCli(...args: string[]): Promise<{ stdout: string; stderr: stri
       BUSYBASE_URL: BASE,
       BUSYBASE_PORT: String(PORT),
       BUSYBASE_KEY: "local",
+      BUSYBASE_HOME: `${DIR}_home`,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -75,6 +76,9 @@ async function run() {
    
   console.log("\n[user]");
   {
+    const signedIn = await runCli("user");
+    assert(signedIn.exitCode === 0 && signedIn.stdout.includes("test@test.com"), "user shows the user signed in by an earlier command", signedIn.stdout.slice(0, 200));
+    assert((await runCli("signout")).exitCode === 0, "signout exits 0");
     const r = await runCli("user");
     assert(r.exitCode === 1, "user exits 1 when unauthenticated", `exitCode=${r.exitCode}, stderr=${r.stderr.slice(0, 200)}`);
   }

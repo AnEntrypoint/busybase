@@ -36,6 +36,7 @@ export interface Hooks {
 }
 
 export declare const hooks: Hooks;
+export declare const hooksLoadError: unknown;
 export declare const fireHookOn: (h: Hooks, name: string, ...args: any[]) => Promise<string | null>;
 export declare const pipeHookOn: (h: Hooks, name: string, value: any, ...args: any[]) => Promise<any>;
 export declare const fireHook: (name: string, ...args: any[]) => Promise<string | null>;

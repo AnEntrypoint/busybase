@@ -46,11 +46,13 @@ export interface QueryBuilder<T = Row, R = T[]> extends PromiseLike<BBResponse<R
   execute(): Promise<BBResponse<R>>;
 }
 
-export interface TableClient<T = Row> {
+export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
+
+export interface TableClient<T = Row, I = Partial<T>, U = Partial<T>> {
   select(columns?: string, options?: { count?: CountOption; head?: boolean }): QueryBuilder<T>;
-  insert(values: Partial<T> | Partial<T>[], options?: { count?: CountOption }): QueryBuilder<T>;
-  upsert(values: Partial<T> | Partial<T>[], options?: { onConflict?: string; ignoreDuplicates?: boolean; count?: CountOption }): QueryBuilder<T>;
-  update(values: Partial<T>): QueryBuilder<T>;
+  insert(values: I | I[], options?: { count?: CountOption }): QueryBuilder<T>;
+  upsert(values: I | I[], options?: { onConflict?: string; ignoreDuplicates?: boolean; count?: CountOption }): QueryBuilder<T>;
+  update(values: U): QueryBuilder<T>;
   delete(): QueryBuilder<T>;
 }
 
@@ -133,8 +135,14 @@ export interface RealtimeChannel {
   unsubscribe(): Promise<"ok">;
 }
 
-export interface BBClient {
-  from<T = Row>(table: string): TableClient<T>;
+type TableShape = { Row: any; Insert: any; Update: any };
+
+export type From<DB> = DB extends { public: { Tables: infer T extends Record<string, TableShape> } }
+  ? <N extends keyof T & string>(table: N) => TableClient<T[N]["Row"], T[N]["Insert"], T[N]["Update"]>
+  : <T = Row>(table: string) => TableClient<T>;
+
+export interface BBClient<DB = unknown> {
+  from: From<DB>;
   auth: AuthClient;
   channel(name: string): RealtimeChannel;
   removeChannel(channel: RealtimeChannel): Promise<"ok">;

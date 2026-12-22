@@ -1361,6 +1361,7 @@ db.removeAllChannels();</code></pre>
             <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
             <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
             <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; selections, CSV, history</td></tr>
             <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
             <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
             <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
@@ -1375,6 +1376,9 @@ db.removeAllChannels();</code></pre>
           <tbody>
             <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
             <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>POST /studio/api/sql</code></td><td><code>{ sql, write? }</code> → <code>{ columns, rows, rowCount, truncated, rowsAffected, statements, ms }</code>. Read-only unless <code>write</code> is true; one transaction; at most 1000 rows returned</td></tr>
+            <tr><td><code>GET /studio/api/types</code></td><td>TypeScript types for every table</td></tr>
+            <tr><td><code>GET /studio/api/backup</code></td><td>A consistent copy of the database file</td></tr>
             <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
             <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
@@ -1386,7 +1390,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
+        Studio is reachable from localhost without a token for zero-config local use. Requests from other websites, other origins, proxies and remote machines are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 
@@ -2009,49 +2013,41 @@ const { data, count } = await db.from("posts")
     <!-- ── CLI Reference ── -->
     <div class="doc-section" id="cli">
       <h2>CLI Reference</h2>
-      <p>The BusyBase CLI uses the same SDK client for all operations — making it a first-class test runner and operational tool.</p>
+      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. Output is JSON; add <code>--table</code> or <code>--csv</code> for the other formats.</p>
 
-      <h3>busybase serve</h3>
-      <p>Start the HTTP server. Reads <code>BUSYBASE_PORT</code>, <code>BUSYBASE_DIR</code>, <code>BUSYBASE_HOOKS</code>.</p>
-<pre><code class="language-bash">busybase serve
-BUSYBASE_PORT=8080 BUSYBASE_DIR=./data BUSYBASE_HOOKS=./hooks.ts busybase serve</code></pre>
+      <h3>Server</h3>
+<pre><code class="language-bash">busybase serve --port 8080 --dir ./data --log
+busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks file changes
+busybase init                    # starter .env, hooks file and .gitignore entries
+busybase status
+busybase open                    # open the dashboard
+busybase test                    # SDK self-test against a running server</code></pre>
 
-      <h3>busybase test</h3>
-      <p>Run the full SDK end-to-end test suite against a live server. Tests all auth flows, CRUD, filters, modifiers, vector search, and HTTP compatibility headers.</p>
-<pre><code class="language-bash">busybase test
-BUSYBASE_URL=http://localhost:54321 busybase test</code></pre>
+      <h3>Data</h3>
+<pre><code class="language-bash">busybase tables
+busybase schema todos
+busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
+busybase insert todos '{"title":"Buy milk"}'     # or @rows.json, or - for stdin
+busybase update todos '{"done":true}' id=42
+busybase delete todos done=true
+busybase vec articles '[0.9,0.1,0.0,0.0]' 5
+busybase watch todos             # print changes as they happen
+busybase sql 'select count(*) from todos'        # read-only unless --write</code></pre>
+      <p>Filters: <code>col=v</code>, <code>col!=v</code>, <code>col&gt;v</code>, <code>col&gt;=v</code>, <code>col&lt;v</code>, <code>col&lt;=v</code>, <code>col~text</code> (contains), <code>col:null</code>, <code>col:!null</code>.</p>
 
-      <h3>busybase signup &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signup user@example.com mypassword
-# → { data: { user: {...}, session: null }, error: null }</code></pre>
+      <h3>Import, export, backup</h3>
+<pre><code class="language-bash">busybase import contacts contacts.csv --upsert   # CSV, JSON or NDJSON
+busybase export todos --out todos.csv
+busybase backup nightly.sqlite                   # consistent copy while the server runs
+busybase restore nightly.sqlite --dir ./data     # stop the server first</code></pre>
 
-      <h3>busybase signin &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signin user@example.com mypassword
-# → { data: { user: {...}, session: { access_token: "..." } }, error: null }</code></pre>
-
-      <h3>busybase user</h3>
-<pre><code class="language-bash">busybase user
-# → { data: { user: {...} }, error: null }</code></pre>
-
-      <h3>busybase insert &lt;table&gt; &lt;json&gt;</h3>
-<pre><code class="language-bash">busybase insert todos '{"title":"Buy milk","done":false}'
-busybase insert todos '[{"title":"A"},{"title":"B"}]'</code></pre>
-
-      <h3>busybase query &lt;table&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase query todos
-busybase query todos done=false
-busybase query todos done=false status=active</code></pre>
-
-      <h3>busybase update &lt;table&gt; &lt;json&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase update todos '{"done":true}' title=Buy\ milk</code></pre>
-
-      <h3>busybase delete &lt;table&gt; &lt;col=val&gt; ...</h3>
-<pre><code class="language-bash">busybase delete todos done=true
-busybase delete todos title=Buy\ milk</code></pre>
-
-      <h3>busybase vec &lt;table&gt; &lt;json-vec&gt; [limit]</h3>
-<pre><code class="language-bash">busybase vec articles '[0.9,0.1,0.0,0.0]' 5
-# → sorted by _distance, top 5 results</code></pre>
+      <h3>Types and auth</h3>
+<pre><code class="language-bash">busybase types --out src/database.types.ts       # use with createClient&lt;Database&gt;()
+busybase signup user@example.com mypassword
+busybase signin user@example.com mypassword      # later commands run as this user
+busybase user
+busybase signout</code></pre>
+      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
     </div>
 
     <!-- ── Self-hosting ── -->

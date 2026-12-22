@@ -20,7 +20,7 @@ export type BBSession = import("./types.js").Session;
 /** @deprecated use BBResponse */
 export type BBResult<T = any> = import("./types.js").BBResponse<T>;
 
-declare const BB: (url: string, key: string, options?: ClientOptions) => BBClient;
+declare const BB: <DB = unknown>(url: string, key: string, options?: ClientOptions) => BBClient<DB>;
 
 export default BB;
 export { BB as createClient };
