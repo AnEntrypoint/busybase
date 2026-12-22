@@ -37,6 +37,10 @@
   },
   "scripts": {
     "start": "bun run src/cli.ts serve",
+    "dev": "BUSYBASE_LOG=1 bun --watch src/cli.ts serve",
+    "compile": "bun run scripts/compile.ts",
+    "check": "bun run typecheck && bun run build && bun run test:all",
+    "version": "bun run build && git add src/*.js",
     "test": "bun run src/cli.ts test",
     "test:all": "bun run tests/run-all.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.dts.json",
@@ -87,6 +91,8 @@
   "keywords": ["database", "sqlite", "supabase", "rest", "api", "bun", "backend"],
   "author": "AnEntrypoint",
   "license": "ISC",
+  "homepage": "https://github.com/AnEntrypoint/busybase#readme",
+  "bugs": "https://github.com/AnEntrypoint/busybase/issues",
   "repository": {
     "type": "git",
     "url": "https://github.com/AnEntrypoint/busybase.git"

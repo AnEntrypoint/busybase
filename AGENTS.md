@@ -25,12 +25,13 @@ Facts that code structure alone does not show. CLAUDE.md is the technical refere
 - Phoenix realtime replies must echo each `postgres_changes` binding's `event`/`schema`/`table`/`filter` exactly as the client sent them, in order, with a server-assigned `id`; realtime-js unsubscribes with "mismatch between server and client bindings" otherwise.
 - Importing `db.ts` must not touch the filesystem: the default client is created by `getDb()` on first use. Embedded mode only ever opens the directory it was given.
 - Internal auth tables are reserved: `validId` rejects `_users`, `_sessions`, `_nonces`, `_reset_tokens` (case-insensitively) and any `sqlite_` name, so no REST, embedded or realtime request can reach them. Password-reset tokens are stored hashed, like session tokens; the plaintext only leaves through the email or `onPasswordReset` hook.
+- Standalone binaries must be built with `scripts/compile.ts`, not plain `bun build --compile`: `libsql` picks its native package with a computed `require`, which Bun cannot see, so the script rewrites it to a static one. Test a binary only outside the checkout (`scripts/smoke-standalone.sh`); inside it, `node_modules` hides a missing library.
 - Standalone binaries serve the GUI and docs through `with { type: "text" }` imports in `server.ts`; a new served page must be imported that way or the binary will 404 it.
 
 ## Tests
 
 - Derive the repo root from `import.meta.url`; never hardcode absolute paths (they break on every other machine).
-- Suites spawn servers on fixed, distinct ports and must run sequentially (`bun run test:all`). A suite that crashes mid-run can orphan its server on its fixed port, and later runs then talk to the orphan (stale code and data); kill the listener on that port before re-running.
+- `bun run test:all [name ...]` runs suites in parallel, so every suite needs its own literal ports in 54500-54999 (never `PORT + 1`) and its own data directory. A suite that crashes mid-run can orphan its server; the runner looks for those literal ports and refuses to start while one still answers.
 - `bun run typecheck` (`tsc --noEmit` over `src` + `tests`, non-strict) must pass. The published declarations in `src/*.d.ts` are hand-maintained mirrors of the `.ts` exports — update them in the same change whenever an exported surface changes.
 - `tests/supabase-js.ts` drives a real server with the official `@supabase/supabase-js` (devDependency) — the regression test for `compat.ts` and the Phoenix adapter.
 - `tests/plugkit-backend.ts` is excluded from `test:all`: its WASM binary is downloaded from GitHub Releases by the plugkit client's postinstall (`trustedDependencies` allows it under Bun). `tests/backend-registry.ts` covers the backend-registry plumbing deterministically without network.
