@@ -637,7 +637,12 @@ const COMMANDS: Record<string, Command> = {
   },
   signup: {
     group: "Auth", usage: "signup <email> [password]", about: "Register a user (asks for the password if left out)",
-    run: async ([email, given]) => { if (!email) usageError("signup"); done(await db().auth.signUp({ email, password: await passwordFor(given, "signup") })); },
+    run: async ([email, given]) => {
+      if (!email) usageError("signup");
+      const r: any = await db().auth.signUp({ email, password: await passwordFor(given, "signup") });
+      if (human() && !r.error) console.log(`Registered ${r.data.user.email}. Sign in with: busybase signin ${r.data.user.email}`);
+      else done(r);
+    },
   },
   signin: {
     group: "Auth", usage: "signin <email> [password]", about: "Sign in; later commands run as this user",

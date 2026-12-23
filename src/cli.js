@@ -10843,7 +10843,11 @@ var COMMANDS = {
     run: async ([email, given]) => {
       if (!email)
         usageError("signup");
-      done(await db2().auth.signUp({ email, password: await passwordFor(given, "signup") }));
+      const r = await db2().auth.signUp({ email, password: await passwordFor(given, "signup") });
+      if (human() && !r.error)
+        console.log(`Registered ${r.data.user.email}. Sign in with: busybase signin ${r.data.user.email}`);
+      else
+        done(r);
     }
   },
   signin: {
