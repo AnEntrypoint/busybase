@@ -106,12 +106,16 @@ const smtpSend = async (to: string, subject: string, html: string) => {
 
 const hooksFile = process.env.BUSYBASE_HOOKS;
 let userHooks: Hooks = {};
+export let hooksLoadError: unknown = null;
 if (hooksFile) {
   try {
     const mod: any = await import(hooksFile.startsWith(".") ? Bun.resolveSync(hooksFile, process.cwd()) : hooksFile);
     userHooks = (mod.default ?? mod.hooks ?? mod) as Hooks;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
-  } catch (e) { console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e); }
+  } catch (e) {
+    hooksLoadError = e;
+    console.error(`[BusyBase] Could not load hooks file: ${hooksFile}\n  ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 export const hooks: Hooks = userHooks;

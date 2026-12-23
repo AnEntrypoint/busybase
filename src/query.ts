@@ -1,3 +1,5 @@
+import { toCsv } from "./tabular.ts";
+
 export type Row = Record<string, any>;
 
 export interface BBError {
@@ -71,6 +73,7 @@ export class QueryBuilder<T = Row, R = T[]> implements PromiseLike<BBResponse<R>
   protected mode: "many" | "single" | "maybe" = "many";
   protected head = false;
   protected shouldThrow = false;
+  protected asCsv = false;
 
   constructor(exec: Executor, table: string, method: Method = "GET", body?: unknown) {
     this.exec = exec;
@@ -141,6 +144,7 @@ export class QueryBuilder<T = Row, R = T[]> implements PromiseLike<BBResponse<R>
   abortSignal(signal: AbortSignal): this { this.state.signal = signal; return this; }
   throwOnError(): this { this.shouldThrow = true; return this; }
 
+  csv(): QueryBuilder<T, string> { this.asCsv = true; return this as unknown as QueryBuilder<T, string>; }
   single(): QueryBuilder<T, T> { this.mode = "single"; return this as unknown as QueryBuilder<T, T>; }
   maybeSingle(): QueryBuilder<T, T | null> { this.mode = "maybe"; return this as unknown as QueryBuilder<T, T | null>; }
 
@@ -158,6 +162,7 @@ export class QueryBuilder<T = Row, R = T[]> implements PromiseLike<BBResponse<R>
     if (res.error) return { data: null as R, error: res.error, ...base };
     if (this.head) return { data: null as R, error: null, ...base };
     const data = res.data;
+    if (this.asCsv) return { data: toCsv(Array.isArray(data) ? data : data ? [data] : []) as R, error: null, ...base };
     if (this.mode !== "many" && Array.isArray(data)) {
       if (data.length > 1 || (this.mode === "single" && data.length === 0)) return { data: null as R, error: multipleRows(data.length), ...base, status: 406 };
       return { data: (data[0] ?? null) as R, error: null, ...base };

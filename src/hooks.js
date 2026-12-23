@@ -104,13 +104,16 @@ ${dotStuff(html)}\r
 };
 var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
+var hooksLoadError = null;
 if (hooksFile) {
   try {
     const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
     userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
-    console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
+    hooksLoadError = e;
+    console.error(`[BusyBase] Could not load hooks file: ${hooksFile}
+  ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 var hooks = userHooks;
@@ -168,6 +171,7 @@ export {
   fireHook,
   fireHookOn,
   hooks,
+  hooksLoadError,
   pipeHook,
   pipeHookOn,
   sendEmail,

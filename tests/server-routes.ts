@@ -265,7 +265,7 @@ async function run() {
   }
 
   {
-    const TOKEN_PORT = PORT + 1;
+    const TOKEN_PORT = 54530;
     const TOKEN_BASE = `http://localhost:${TOKEN_PORT}`;
     const tokenProc = Bun.spawn(["bun", "run", "src/server.ts"], {
       cwd: new URL("..", import.meta.url).pathname,

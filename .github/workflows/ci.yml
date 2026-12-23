@@ -36,6 +36,11 @@ jobs:
           BUSYBASE_URL=http://localhost:54329 bun run src/cli.ts test
           kill %1 2>/dev/null || true
 
+      - name: Standalone binary works outside the checkout
+        run: |
+          bun run compile bun-linux-x64 "$RUNNER_TEMP/busybase"
+          bash scripts/smoke-standalone.sh "$RUNNER_TEMP/busybase"
+
       - name: Committed build artifacts match the sources
         run: |
           bun run build

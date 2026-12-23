@@ -1,4 +1,5 @@
 import { cors } from "./db.ts";
+import { toCsv } from "./tabular.ts";
 
 const SUPABASE_CLIENT = /^(supabase|postgrest|gotrue|auth)-(js|py|dart|swift|kt|csharp)/i;
 
@@ -58,6 +59,11 @@ export const toPostgrest = async (req: Request, res: Response): Promise<Response
     return Response.json(rows[0], { status: res.status, headers });
   }
   return Response.json(rows, { status: res.status, headers });
+};
+
+export const toCsvResponse = async (res: Response): Promise<Response> => {
+  const body = await readEnvelope(res);
+  return new Response(toCsv(Array.isArray(body?.data) ? body.data : []), { status: res.status, headers: { ...passHeaders(res), "Content-Type": "text/csv; charset=utf-8" } });
 };
 
 const gotrueCode = (status: number, message: string): string => {

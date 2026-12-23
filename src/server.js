@@ -1,4 +1,7 @@
 // @bun
+// package.json
+var version = "1.0.0";
+
 // src/hooks.ts
 var smtpHost = process.env.BUSYBASE_SMTP_HOST;
 var smtpPort = parseInt(process.env.BUSYBASE_SMTP_PORT || "587");
@@ -104,13 +107,16 @@ ${dotStuff(html)}\r
 };
 var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
+var hooksLoadError = null;
 if (hooksFile) {
   try {
     const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
     userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
-    console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
+    hooksLoadError = e;
+    console.error(`[BusyBase] Could not load hooks file: ${hooksFile}
+  ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 var hooks = userHooks;
@@ -823,6 +829,17 @@ var orderSql = (terms, cols) => terms.map(({ col, asc, nullsFirst }) => {
 var defaultClient = null;
 var getDb = () => defaultClient ??= openClient(DIR);
 var tableNames = () => tableNamesIn(getDb());
+
+// src/tabular.ts
+var cellText = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+var csvCell = (v) => {
+  const s = cellText(v);
+  return /[",\r\n]/.test(s) || s !== s.trim() ? `"${s.replace(/"/g, '""')}"` : s;
+};
+var csvLine = (values) => values.map(csvCell).join(",");
+var columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))];
+var toCsv = (rows, columns = columnsOf(rows)) => [csvLine(columns), ...rows.map((r) => csvLine(columns.map((c) => r[c])))].join(`
+`);
 
 // src/query.ts
 var compare = (a, b) => {
@@ -1659,6 +1676,10 @@ var toPostgrest = async (req, res) => {
   }
   return Response.json(rows, { status: res.status, headers });
 };
+var toCsvResponse = async (res) => {
+  const body = await readEnvelope(res);
+  return new Response(toCsv(Array.isArray(body?.data) ? body.data : []), { status: res.status, headers: { ...passHeaders(res), "Content-Type": "text/csv; charset=utf-8" } });
+};
 var gotrueCode = (status, message) => {
   if (status === 429)
     return "over_request_rate_limit";
@@ -1704,6 +1725,258 @@ var toGotrue = async (action, res) => {
   return Response.json(data, { status: res.status, headers });
 };
 
+// src/sample-data.ts
+var DAY = 86400000;
+var PEOPLE = [
+  ["Amara Osei", "Kestrel Coffee", "Accra", "pro"],
+  ["Bruno Lindqvist", "Northlight Studio", "Malm\xF6", "free"],
+  ["Chidi Nwosu", "Harbour Bikes", "Lagos", "team"],
+  ["Dalia Haddad", "Fern & Folk", "Amman", "pro"],
+  ["Emeka Sato", "Tidewater Books", "Osaka", "free"],
+  ["Freya Novak", "Marrow Bakery", "Prague", "team"],
+  ["Gael Moreau", "Pine Street Audio", "Lyon", "pro"],
+  ["Hana Petrov", "Cobalt Ceramics", "Sofia", "free"],
+  ["Imran Costa", "Salt Road Travel", "Porto", "pro"],
+  ["Jaya Fischer", "Quiet Garden", "Leipzig", "free"],
+  ["Kofi Andersen", "Bright Loom", "Aarhus", "team"],
+  ["Lena Okafor", "Paper Lantern", "Abuja", "free"]
+];
+var ITEMS = [["Starter kit", 29], ["Desk lamp", 64.5], ["Notebook, pack of 3", 18.75], ["Ceramic mug", 22], ["Tote bag", 15.9], ["Wall calendar", 24]];
+var ARTICLES = [
+  ["Getting an order to its door", "How parcels move from the shelf to the customer.", [0.9, 0.1, 0.05]],
+  ["Choosing a delivery partner", "What to ask before signing with a courier.", [0.85, 0.2, 0.1]],
+  ["Writing a clear refund policy", "Short wording that customers understand.", [0.2, 0.9, 0.1]],
+  ["Handling a late refund", "What to say, and when to pay.", [0.25, 0.85, 0.2]],
+  ["Photographing small products", "Good light, a plain background and patience.", [0.05, 0.15, 0.95]]
+];
+var sampleTables = (now = Date.now()) => {
+  const at = (days, hour = 9) => new Date(Math.floor(now / DAY) * DAY - days * DAY + hour * 3600000).toISOString();
+  const customers = PEOPLE.map(([name, company, city, plan], i) => ({
+    id: `customer-${i + 1}`,
+    name,
+    email: `${name.split(" ")[0].toLowerCase()}@example.com`,
+    company,
+    city,
+    plan,
+    active: i % 5 !== 3,
+    tags: i % 3 === 0 ? ["wholesale"] : i % 3 === 1 ? ["newsletter", "retail"] : [],
+    created_at: at(90 - i * 7)
+  }));
+  const orders = Array.from({ length: 36 }, (_, i) => {
+    const [item, price] = ITEMS[i * 5 % ITEMS.length], quantity = 1 + i * 7 % 4;
+    return {
+      id: `order-${1001 + i}`,
+      customer_id: `customer-${1 + i * 7 % PEOPLE.length}`,
+      item,
+      quantity,
+      total: Math.round(price * quantity * 100) / 100,
+      status: ["paid", "shipped", "delivered", "refunded"][i % 11 === 0 ? 3 : i % 3],
+      paid: i % 11 !== 5,
+      created_at: at(36 - i, 8 + i % 9)
+    };
+  });
+  const articles = ARTICLES.map(([title, body, vector], i) => ({ id: `article-${i + 1}`, title, body, vector, published: i !== 4 }));
+  return [{ name: "customers", rows: customers }, { name: "orders", rows: orders }, { name: "articles", rows: articles }];
+};
+
+// src/typegen.ts
+var tsType = (declared) => {
+  const t = declared.toUpperCase();
+  if (t === "JSON")
+    return "Json";
+  if (t.startsWith("BOOL"))
+    return "boolean";
+  if (/INT|REAL|FLOA|DOUB|NUM|DEC/.test(t))
+    return "number";
+  if (t.includes("BLOB"))
+    return "unknown";
+  return "string";
+};
+var key = (name) => /^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name);
+var fields = (t, optional) => t.columns.map((c) => {
+  const base = tsType(c.type);
+  const type = c.name === "id" ? base : `${base} | null`;
+  return `          ${key(c.name)}${optional ? "?" : ""}: ${type}`;
+}).join(`
+`);
+var tableBlock = (t) => `      ${key(t.name)}: {
+        Row: {
+${fields(t, false)}
+        }
+        Insert: {
+${fields(t, true)}
+        }
+        Update: {
+${fields(t, true)}
+        }
+        Relationships: []
+      }`;
+var generateTypes = (tables) => `export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[]
+
+export type Database = {
+  public: {
+    Tables: {
+${tables.length ? tables.map(tableBlock).join(`
+`) : "      [_ in never]: never"}
+    }
+    Views: { [_ in never]: never }
+    Functions: { [_ in never]: never }
+    Enums: { [_ in never]: never }
+    CompositeTypes: { [_ in never]: never }
+  }
+}
+
+export type Tables<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Row"]
+export type TablesInsert<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Insert"]
+export type TablesUpdate<T extends keyof Database["public"]["Tables"]> = Database["public"]["Tables"][T]["Update"]
+`;
+
+// src/sql-console.ts
+import { open, mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join as join2 } from "path";
+var MAX_SQL_ROWS = 1000;
+var splitSql = (sql) => {
+  const out = [];
+  let start = 0, i = 0, code = "";
+  const push = (end) => {
+    if (code.trim())
+      out.push(sql.slice(start, end).trim());
+    code = "";
+  };
+  while (i < sql.length) {
+    const two = sql.slice(i, i + 2), ch = sql[i];
+    if (two === "--") {
+      const nl = sql.indexOf(`
+`, i);
+      i = nl < 0 ? sql.length : nl;
+      continue;
+    }
+    if (two === "/*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      code += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] !== close) {
+          j++;
+          continue;
+        }
+        if (close !== "]" && sql[j + 1] === close) {
+          j += 2;
+          continue;
+        }
+        break;
+      }
+      i = j + 1;
+      code += "?";
+      continue;
+    }
+    if (ch === ";") {
+      const inTrigger = /^\s*create\s+(temp\s+|temporary\s+)?trigger\b/i.test(code) && !/\bend\s*$/i.test(code);
+      if (!inTrigger) {
+        push(i);
+        i++;
+        start = i;
+        continue;
+      }
+    }
+    code += ch;
+    i++;
+  }
+  push(sql.length);
+  return out;
+};
+var stripLeading = (s) => s.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, "");
+var refusal = (statement) => {
+  const s = stripLeading(statement);
+  const word = /^[A-Za-z]+/.exec(s)?.[0].toUpperCase() ?? "";
+  if (word === "ATTACH" || word === "DETACH")
+    return `${word} is not available in the SQL console`;
+  if (word === "VACUUM")
+    return "VACUUM is not available in the SQL console; use a backup instead";
+  if (["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"].includes(word))
+    return `${word} is not needed: all statements of one run already share a transaction`;
+  if (/^pragma\s+(?:\w+\.)?query_only\b/i.test(s))
+    return "query_only is managed by the SQL console";
+  return null;
+};
+var plain = (v) => typeof v === "bigint" ? v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString() : v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? `<${v.byteLength} bytes>` : v;
+var runSql = async (sql, write) => {
+  const statements = splitSql(sql);
+  if (!statements.length)
+    return "Nothing to run";
+  for (const s of statements) {
+    const no = refusal(s);
+    if (no)
+      return no;
+  }
+  const client = openClient(DIR);
+  try {
+    await client.execute("PRAGMA busy_timeout=5000");
+    if (!write)
+      await client.execute("PRAGMA query_only=ON");
+    const t0 = performance.now();
+    const results = await client.batch(statements, write ? "write" : "deferred");
+    const ms = Math.round((performance.now() - t0) * 100) / 100;
+    const last = results.findLast((r) => r.columns.length) ?? results[results.length - 1];
+    return {
+      columns: last.columns,
+      rows: last.rows.slice(0, MAX_SQL_ROWS).map((r) => last.columns.map((_, i) => plain(r[i]))),
+      rowCount: last.rows.length,
+      truncated: last.rows.length > MAX_SQL_ROWS,
+      rowsAffected: results.reduce((n, r) => n + r.rowsAffected, 0),
+      statements: statements.length,
+      ms
+    };
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).replace(/^(?:SQLITE_\w+: )+/, "");
+    return /readonly database/i.test(message) ? "This run is read-only. Allow writes to change data." : message;
+  } finally {
+    client.close();
+  }
+};
+var backupResponse = async (headers) => {
+  const dir = await mkdtemp(join2(tmpdir(), "busybase-backup-"));
+  const path = join2(dir, "db.sqlite");
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    const client = openClient(DIR);
+    try {
+      await client.execute({ sql: "VACUUM INTO ?", args: [path] });
+    } finally {
+      client.close();
+    }
+    const file = await open(path, "r");
+    const { size } = await file.stat();
+    const finish = async () => {
+      await file.close().catch(() => {});
+      await cleanup();
+    };
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { bytesRead, buffer } = await file.read(new Uint8Array(1 << 18), 0, 1 << 18);
+        if (!bytesRead) {
+          await finish();
+          controller.close();
+          return;
+        }
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      },
+      cancel: finish
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    return new Response(body, { headers: { ...headers, "Content-Type": "application/vnd.sqlite3", "X-Backup-Size": String(size), "Content-Disposition": `attachment; filename="busybase-${stamp}.sqlite"` } });
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
+};
+
 // src/studio-api.ts
 var COLUMN_TYPES = ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
 var SAMPLE = { TEXT: "", INTEGER: 0, REAL: 0.5, BOOLEAN: false, JSON: {} };
@@ -1711,9 +1984,18 @@ var columnType = (t) => {
   const u = typeof t === "string" ? t.trim().toUpperCase() : "";
   return COLUMN_TYPES.includes(u) ? u : null;
 };
+var columnIndexesIn = async (client, table) => {
+  const r = await client.execute({
+    sql: `SELECT il.name AS name, il."unique" AS uniq, ii.name AS col, (SELECT COUNT(*) FROM pragma_index_info(il.name)) AS size
+          FROM pragma_index_list(?) il JOIN pragma_index_info(il.name) ii WHERE ii.seqno = 0 AND ii.name IS NOT NULL`,
+    args: [table]
+  });
+  return r.rows.map((i) => ({ name: String(i.name), column: String(i.col), unique: !!Number(i.uniq), size: Number(i.size) }));
+};
 var tableSchemaIn = async (client, name) => {
-  const [cols, count] = await Promise.all([getColumnsIn(client, name), countRowsIn(client, name, "", [])]);
-  return { name, count, columns: [...cols].map(([column, type]) => ({ name: column, type: type || "TEXT" })) };
+  const [cols, count, indexes] = await Promise.all([getColumnsIn(client, name), countRowsIn(client, name, "", []), columnIndexesIn(client, name)]);
+  const indexed = new Set(indexes.map((i) => i.column));
+  return { name, count, columns: [...cols].map(([column, type]) => ({ name: column, type: type || "TEXT", indexed: indexed.has(column) })) };
 };
 var schemaIn = async (client) => {
   const names = (await tableNamesIn(client)).filter(validId);
@@ -1739,9 +2021,109 @@ var parseColumns = (raw) => {
   }
   return out;
 };
+var freeName = async (client, raw) => {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!validId(name))
+    return err(`Invalid table name: ${name || "(empty)"}`, 400);
+  const taken = (await tableNamesIn(client)).some((t) => t.toLowerCase() === name.toLowerCase());
+  return taken ? err(`Table ${name} already exists`, 409) : name;
+};
+var handleColumn = async (client, req, table, column, body) => {
+  if (!validId(table))
+    return err(`Invalid table name: ${table}`, 400);
+  if (!await tableExistsIn(client, table))
+    return err(`Table ${table} not found`, 404);
+  const cols = await getColumnsIn(client, table);
+  if (!cols.has(column))
+    return err(`Column ${column} not found in ${table}`, 404);
+  const indexes = (await columnIndexesIn(client, table)).filter((i) => i.column === column);
+  if (req.method === "PATCH" && typeof body?.indexed === "boolean") {
+    if (body.indexed && !indexes.length)
+      await client.execute(`CREATE INDEX ${qid(`ix_${table}_${column}_${crypto.randomUUID().slice(0, 8)}`)} ON ${qid(table)} (${qid(column)})`);
+    if (!body.indexed) {
+      if (indexes.some((i) => i.unique || i.size > 1))
+        return err(`${column} is part of a unique or multi-column index, which can only be removed with SQL`, 409);
+      if (indexes.length)
+        await client.batch(indexes.map((i) => `DROP INDEX "${i.name.replace(/"/g, '""')}"`), "write");
+    }
+    return ok(await tableSchemaIn(client, table));
+  }
+  if (column === "id")
+    return err("The id column cannot be renamed or deleted", 400);
+  if (req.method === "PATCH") {
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    if (!validId(name))
+      return err(`Invalid column name: ${name || "(empty)"}`, 400);
+    if ([...cols.keys()].some((c) => c !== column && c.toLowerCase() === name.toLowerCase()))
+      return err(`Column ${name} already exists`, 409);
+    await client.execute(`ALTER TABLE ${qid(table)} RENAME COLUMN ${qid(column)} TO ${qid(name)}`);
+    return ok(await tableSchemaIn(client, table));
+  }
+  if (req.method === "DELETE") {
+    if (indexes.some((i) => i.unique || i.size > 1))
+      return err(`${column} is part of a unique or multi-column index. Remove that index with SQL first.`, 409);
+    await client.batch([...indexes.map((i) => `DROP INDEX "${i.name.replace(/"/g, '""')}"`), `ALTER TABLE ${qid(table)} DROP COLUMN ${qid(column)}`], "write");
+    return ok(await tableSchemaIn(client, table));
+  }
+  return err("Method not allowed", 405);
+};
+var updateUser = async (client, id, body) => {
+  const found = (await client.execute({ sql: "SELECT * FROM _users WHERE id = ?", args: [id] })).rows[0];
+  if (!found)
+    return err("User not found", 404);
+  const set = {};
+  if (body?.email !== undefined) {
+    const bad = emailError(body.email);
+    if (bad)
+      return err(bad, 400);
+    if (!found.email && !body.password)
+      return err("Give an anonymous user a password together with the email", 400);
+    set.email = body.email.trim().toLowerCase();
+  }
+  if (body?.password !== undefined) {
+    const bad = passwordError(body.password) ?? (!found.email && !set.email ? "An anonymous user has no email to sign in with" : null);
+    if (bad)
+      return err(bad, 400);
+    set.pw = await Bun.password.hash(body.password);
+  }
+  if (body?.data !== undefined) {
+    if (!body.data || typeof body.data !== "object" || Array.isArray(body.data))
+      return err("data must be an object", 400);
+    set.meta = JSON.stringify(body.data);
+  }
+  if (body?.role !== undefined) {
+    if (typeof body.role !== "string" || !/^[\w-]{1,64}$/.test(body.role))
+      return err("role must be 1 to 64 letters, digits, _ or -", 400);
+    set.role = body.role;
+  }
+  if (!Object.keys(set).length)
+    return err("Nothing to update: send email, password, data or role", 400);
+  set.updated = new Date().toISOString();
+  try {
+    await client.batch([
+      { sql: `UPDATE _users SET ${Object.keys(set).map((k) => `${qid(k)} = ?`).join(", ")} WHERE id = ?`, args: [...Object.values(set), id] },
+      ...set.pw ? [{ sql: "DELETE FROM _sessions WHERE uid = ?", args: [id] }, { sql: "DELETE FROM _reset_tokens WHERE uid = ?", args: [id] }] : []
+    ], "write");
+  } catch (e) {
+    if (isUniqueViolation(e))
+      return err("Email already in use", 409);
+    throw e;
+  }
+  return ok(clean([{ ...found, ...set }])[0]);
+};
 var handleStudioApi = async (client, req, pathname, body) => {
   if (pathname === "/studio/api/schema" && req.method === "GET")
     return ok(await schemaIn(client));
+  if (pathname === "/studio/api/types" && req.method === "GET")
+    return new Response(generateTypes(await schemaIn(client)), { headers: { ...cors, "Content-Type": "text/plain; charset=utf-8" } });
+  if (pathname === "/studio/api/backup" && req.method === "GET")
+    return backupResponse(cors);
+  if (pathname === "/studio/api/sql" && req.method === "POST") {
+    if (typeof body?.sql !== "string")
+      return err("sql must be a string", 400);
+    const result = await runSql(body.sql, body.write === true);
+    return typeof result === "string" ? err(result, 400) : ok(result);
+  }
   if (pathname === "/studio/api/tables" && req.method === "POST") {
     const name = typeof body?.name === "string" ? body.name.trim() : "";
     if (!validId(name))
@@ -1754,6 +2136,43 @@ var handleStudioApi = async (client, req, pathname, body) => {
     const withId = columns.some((c) => c.name === "id") ? columns : [{ name: "id", type: "TEXT" }, ...columns];
     await ensureTableIn(client, name, sampleFor(withId));
     return ok(await tableSchemaIn(client, name), 201);
+  }
+  if (pathname === "/studio/api/sample" && req.method === "POST") {
+    const samples = sampleTables();
+    for (const t of samples)
+      if (await tableExistsIn(client, t.name))
+        return err(`Table ${t.name} already exists, so the sample data was not added`, 409);
+    for (const t of samples) {
+      const cols = await ensureTableIn(client, t.name, sampleRow(t.rows));
+      await insertRowsIn(client, t.name, t.rows, cols);
+    }
+    return ok({ tables: samples.map((t) => ({ name: t.name, count: t.rows.length })) }, 201);
+  }
+  const column = pathname.match(/^\/studio\/api\/tables\/([^/]+)\/columns\/([^/]+)$/);
+  if (column)
+    return handleColumn(client, req, decodeURIComponent(column[1]), decodeURIComponent(column[2]), body);
+  const copyOf = pathname.match(/^\/studio\/api\/tables\/([^/]+)\/(duplicate|truncate)$/);
+  if (copyOf && req.method === "POST") {
+    const name = decodeURIComponent(copyOf[1]);
+    if (!validId(name))
+      return err(`Invalid table name: ${name}`, 400);
+    if (!await tableExistsIn(client, name))
+      return err(`Table ${name} not found`, 404);
+    if (copyOf[2] === "truncate") {
+      const r = await client.execute(`DELETE FROM ${qid(name)}`);
+      return ok({ name, deleted: r.rowsAffected });
+    }
+    const target = await freeName(client, body?.name);
+    if (target instanceof Response)
+      return target;
+    const cols = [...await getColumnsIn(client, name)];
+    const list = cols.map(([c]) => qid(c)).join(", ");
+    await client.batch([
+      `CREATE TABLE ${qid(target)} (${cols.map(([c, type]) => `${qid(c)} ${type}`.trim()).join(", ")})`,
+      ...cols.some(([c]) => c === "id") ? [`CREATE UNIQUE INDEX ${qid(`uq_${target}_id`)} ON ${qid(target)} ("id")`] : [],
+      ...body?.rows === false ? [] : [`INSERT INTO ${qid(target)} (${list}) SELECT ${list} FROM ${qid(name)}`]
+    ], "write");
+    return ok(await tableSchemaIn(client, target), 201);
   }
   const table = pathname.match(/^\/studio\/api\/tables\/([^/]+)(\/columns)?$/);
   if (table) {
@@ -1768,6 +2187,18 @@ var handleStudioApi = async (client, req, pathname, body) => {
       await client.execute(`DROP TABLE ${qid(name)}`);
       return ok({ name });
     }
+    if (!table[2] && req.method === "PATCH") {
+      const target = await freeName(client, body?.name);
+      if (target instanceof Response)
+        return target;
+      const ownIndex = `uq_${name}_id`;
+      const indexed = (await columnIndexesIn(client, name)).some((i) => i.name === ownIndex);
+      await client.batch([
+        `ALTER TABLE ${qid(name)} RENAME TO ${qid(target)}`,
+        ...indexed ? [`DROP INDEX ${qid(ownIndex)}`, `CREATE UNIQUE INDEX ${qid(`uq_${target}_id`)} ON ${qid(target)} ("id")`] : []
+      ], "write");
+      return ok(await tableSchemaIn(client, target));
+    }
     if (table[2] && req.method === "POST") {
       const columns = parseColumns([body]);
       if (typeof columns === "string")
@@ -1780,7 +2211,15 @@ var handleStudioApi = async (client, req, pathname, body) => {
     }
     return err("Method not allowed", 405);
   }
+  const signout = pathname.match(/^\/studio\/api\/users\/([^/]+)\/signout$/);
+  if (signout && req.method === "POST") {
+    const id = decodeURIComponent(signout[1]);
+    const r = await client.execute({ sql: "DELETE FROM _sessions WHERE uid = ?", args: [id] });
+    return ok({ id, sessions: r.rowsAffected });
+  }
   const user = pathname.match(/^\/studio\/api\/users\/([^/]+)$/);
+  if (user && req.method === "PATCH")
+    return updateUser(client, decodeURIComponent(user[1]), body);
   if (user && req.method === "DELETE") {
     const id = decodeURIComponent(user[1]);
     const r = await client.execute({ sql: "DELETE FROM _users WHERE id = ?", args: [id] });
@@ -1917,6 +2356,7 @@ button{cursor:pointer;background:none}
 .input-wrap>.kbd,.input-wrap>.input-end{position:absolute;right:.45rem}
 .input-wrap>.input.has-end{padding-right:2.4rem}
 
+.checkbox,.switch{vertical-align:middle}
 .checkbox{appearance:none;-webkit-appearance:none;width:1rem;height:1rem;border:1px solid var(--input);border-radius:4px;display:inline-grid;place-content:center;margin:0;cursor:pointer;background:transparent;box-shadow:var(--shadow-xs);flex-shrink:0;transition:background .1s,border-color .1s}
 .dark .checkbox{background:color-mix(in srgb,var(--input) 30%,transparent)}
 .checkbox:checked,.checkbox:indeterminate{background:var(--primary);border-color:var(--primary)}
@@ -1960,7 +2400,40 @@ button{cursor:pointer;background:none}
 .dark .stat-card{background:var(--card)}
 .stat-value{font-size:1.875rem;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.02em;line-height:1.15;grid-column:1}
 .stat-foot{display:flex;align-items:center;gap:.5rem;font-weight:500}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1rem}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1rem}
+.cards.slim .card{gap:0;padding:1rem 0}
+.cards.slim .card-header,.cards.slim .card-footer{padding-left:1rem;padding-right:1rem}
+.cards.slim .card-footer .stat-foot{display:none}
+.cards.slim .stat-value{font-size:1.375rem}
+.cards.slim .card-footer{font-size:.8125rem;padding-top:.25rem}
+.grid-search{width:min(17rem,100%)}
+.start{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}
+.start-card{display:grid;gap:.375rem;justify-items:start;align-content:start;text-align:left;padding:1.25rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--background);transition:background .15s,border-color .15s}
+.start-card:hover{background:var(--muted);border-color:var(--ring)}
+.start-card:disabled{opacity:.6;pointer-events:none}
+.start-card b{font-weight:600;margin-top:.375rem}
+.start-card span{color:var(--muted-foreground);font-size:.875rem;line-height:1.45}
+.cell-rel{display:flex;align-items:center;gap:.25rem;min-width:0}
+.cell-go{display:grid;place-items:center;width:1.375rem;height:1.375rem;flex-shrink:0;border-radius:.25rem;color:var(--muted-foreground)}
+.cell-go:hover{background:var(--accent);color:var(--foreground)}
+.tbl th.drop-on{box-shadow:inset 3px 0 0 var(--info)}
+.sql-wrap{position:relative}
+.sql-ed{position:relative;border:1px solid var(--input);border-radius:calc(var(--radius) - 2px);box-shadow:var(--shadow-xs);max-height:26rem;overflow:auto}
+.dark .sql-ed{background:color-mix(in srgb,var(--input) 30%,transparent)}
+.sql-ed:focus-within{border-color:var(--ring);box-shadow:0 0 0 3px color-mix(in srgb,var(--ring) 40%,transparent)}
+.sql-ed pre,.sql-ed textarea{margin:0;padding:.75rem;border:0;font:400 .8125rem/1.6 var(--mono);letter-spacing:0;tab-size:2;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}
+.sql-ed pre{min-height:10rem;pointer-events:none}
+.sql-ed textarea{position:absolute;inset:0;width:100%;height:100%;resize:none;overflow:hidden;outline:none;background:transparent;color:transparent;caret-color:var(--foreground)}
+.sql-ed textarea::placeholder{color:var(--muted-foreground)}
+.sql-ed textarea::selection{background:color-mix(in srgb,var(--info) 30%,transparent)}
+.sq-k{color:var(--info);font-weight:500}
+.sq-c{color:var(--muted-foreground);font-style:italic}
+.sug{position:absolute;z-index:10;min-width:13rem;max-width:20rem;padding:.25rem;background:var(--popover);border:1px solid var(--border);border-radius:calc(var(--radius) - 2px);box-shadow:var(--shadow-lg)}
+.sug button{display:flex;align-items:center;gap:.5rem;width:100%;padding:.25rem .5rem;border-radius:.25rem;font-size:.8125rem;line-height:1.4;text-align:left}
+.sug button span:first-child{font-family:var(--mono)}
+.sug button[aria-selected=true]{background:var(--accent)}
+.sug button span:last-child{margin-left:auto;font-size:.75rem;color:var(--muted-foreground)}
+.api-form{display:flex;gap:.5rem;align-items:center}
 .cards-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(24rem,100%),1fr));gap:1rem}
 
 .tabs{display:inline-flex;align-items:center;height:2.25rem;padding:3px;border-radius:var(--radius);background:var(--muted);color:var(--muted-foreground);max-width:100%;overflow-x:auto;scrollbar-width:none}
@@ -2142,6 +2615,7 @@ table.tbl.fixed{table-layout:fixed;width:max-content;min-width:100%}
 .cmdk-empty{padding:2rem 1rem;text-align:center;color:var(--muted-foreground);font-size:.875rem}
 
 .toaster{position:fixed;z-index:70;bottom:1rem;right:1rem;display:flex;flex-direction:column;gap:.5rem;width:min(23rem,calc(100vw - 2rem));pointer-events:none}
+.toaster.raised{bottom:5.25rem}
 .toast{pointer-events:auto;display:flex;align-items:flex-start;gap:.625rem;padding:.875rem 1rem;background:var(--popover);color:var(--popover-foreground);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-lg);font-size:.875rem;animation:toastIn .25s cubic-bezier(.21,1.02,.73,1)}
 .toast>.icon{margin-top:.125rem}
 .toast.success>.icon{color:var(--success)}
@@ -2235,6 +2709,13 @@ table.tbl.fixed{table-layout:fixed;width:max-content;min-width:100%}
 @keyframes spin{to{transform:rotate(360deg)}}
 .spin{animation:spin 1s linear infinite}
 
+@media (max-width:1180px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:1440px){.hide-md{display:none!important}}
+@media (pointer:coarse){
+  .btn.sm{min-height:2.375rem}.btn.sq.sm{width:2.375rem}.btn.xs{min-height:2rem}.btn.sq.xs{width:2rem}
+  .sb-item,.menu-item{min-height:2.5rem}
+  .th-menu{opacity:1}
+}
 @media (max-width:1023px){.split{grid-template-columns:minmax(0,1fr)}.search-btn{width:auto}.search-btn .lbl{display:none}}
 @media (max-width:767px){
   .sidebar{position:fixed;z-index:56;top:0;bottom:0;left:0;margin-left:-17rem!important;box-shadow:var(--shadow-lg);transition:margin-left .25s cubic-bezier(.32,.72,0,1)}
@@ -2243,7 +2724,16 @@ table.tbl.fixed{table-layout:fixed;width:max-content;min-width:100%}
   .content{padding:1rem;gap:1rem}
   .hide-sm{display:none!important}
   .mobile-only{display:revert}
-  .grid-2{grid-template-columns:1fr}
+  .grid-2,.start{grid-template-columns:1fr}
+  .cards{gap:.625rem}
+  .cards .card,.cards.slim .card{padding:.75rem 0;gap:.25rem}
+  .cards .card-header,.cards .card-footer,.cards.slim .card-header,.cards.slim .card-footer{padding-left:.875rem;padding-right:.875rem}
+  .cards .card-action,.cards .card-footer .stat-foot{display:none}
+  .cards .card-footer{font-size:.75rem}
+  .grid-search{flex:1 1 9rem;width:auto}
+  .api-form{flex-wrap:wrap}
+  .api-form .input{order:3;flex:1 0 100%}
+  .api-form .btn{margin-left:auto}
   .stat-value{font-size:1.5rem}
   .header{padding:0 .5rem}
 }
@@ -2398,6 +2888,9 @@ const ICONS = {
   "circle-x": '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
   "trending-up": '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>',
   "trending-down": '<polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/>',
+  "arrow-left": '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+  terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
   braces: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
   hash: '<line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/>',
   type: '<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/>',
@@ -2472,6 +2965,7 @@ const S = {
   schemaError: "",
   extraTables: LS.get("tables", []),
   tableFilter: "",
+  recent: LS.get("recent", []),
   users: null,
   usersState: "idle",
   usersError: "",
@@ -2488,6 +2982,7 @@ const S = {
   logErrors: false,
   logOpen: null,
   api: { method: "GET", path: "/rest/v1/", body: "", headers: [{ k: "", v: "" }], res: null, busy: false, tab: "body", resTab: "body", history: LS.get("apiHistory", []) },
+  sql: { text: LS.get("sqlText", ""), write: false, res: null, error: null, busy: false, history: LS.get("sqlHistory", []), saved: LS.get("sqlSaved", []), sug: null },
   menu: null,
   popover: null,
   dialog: null,
@@ -2503,12 +2998,26 @@ const S = {
 };
 
 let toastSeq = 0;
+const undoStack = [];
 const toast = (title, o = {}) => {
   const t = { id: ++toastSeq, title, desc: o.desc, kind: o.kind || "info", action: o.action };
   S.toasts = [...S.toasts.slice(-3), t];
-  setTimeout(() => dismiss(t.id), o.duration || (o.action ? 8000 : 4000));
+  t.timer = setTimeout(() => dismiss(t.id), o.duration || (o.action ? 8000 : 4000));
+  if (o.action?.label === "Undo") { undoStack.push(t); if (undoStack.length > 20) undoStack.shift(); }
   render();
   return t.id;
+};
+const runToastAction = t => {
+  const i = undoStack.indexOf(t);
+  if (i >= 0) undoStack.splice(i, 1);
+  dismiss(t.id);
+  t.action.run();
+};
+const undoLast = () => {
+  const t = undoStack.at(-1);
+  if (!t) { toast("Nothing to undo", { duration: 1800 }); return; }
+  runToastAction(t);
+  toast("Undone", { desc: t.title, duration: 2500 });
 };
 toast.error = (title, desc) => toast(title, { kind: "error", desc, duration: 7000 });
 toast.ok = (title, o = {}) => toast(title, { ...o, kind: "success" });
@@ -2689,7 +3198,7 @@ const normType = t => {
 const inferType = v => typeof v === "boolean" ? "BOOLEAN" : typeof v === "number" ? (Number.isInteger(v) ? "INTEGER" : "REAL") : v && typeof v === "object" ? "JSON" : "TEXT";
 const columnsOf = name => {
   const info = tableInfo(name), g = S.grids[name];
-  const cols = info ? info.columns.map(c => ({ name: c.name, type: normType(c.type) })) : [];
+  const cols = info ? info.columns.map(c => ({ name: c.name, type: normType(c.type), indexed: !!c.indexed })) : [];
   const seen = new Set(cols.map(c => c.name));
   for (const r of g?.rows || []) for (const k of Object.keys(r)) {
     if (seen.has(k)) continue;
@@ -2702,6 +3211,23 @@ const columnsOf = name => {
   return cols;
 };
 const defaultWidth = c => Math.max(c.name === "id" ? (innerWidth < 768 ? 170 : 270) : c.type === "BOOLEAN" ? 120 : c.type === "INTEGER" || c.type === "REAL" ? 130 : c.type === "JSON" ? 260 : 220, Math.min(320, c.name.length * 8 + 96));
+const fitWidth = (g, c, max = 340) => {
+  const mono = c.name === "id" || c.type !== "TEXT";
+  const longest = g.rows.slice(0, 60).reduce((n, r) => {
+    const v = r[c.name];
+    return Math.max(n, v == null ? 4 : typeof v === "object" ? jsonPreview(v).length : String(v).length);
+  }, 0);
+  const room = relatedTable(c.name) ? 54 : 30;
+  return Math.ceil(Math.min(max, Math.max(88, c.name.length * 8 + 104, longest * (mono ? 8 : 7.6) + room)));
+};
+const widthOf = (g, c) => g.widths[c.name] || g.auto[c.name] || defaultWidth(c);
+const singular = t => t.toLowerCase().replace(/ies$/, "y").replace(/(ss|sh|ch|x|z)es$/, "$1").replace(/([^s])s$/, "$1");
+const relatedTable = col => {
+  const base = /^(\\w+)_id$/i.exec(col)?.[1].toLowerCase();
+  return base ? S.schema.find(t => (t.name.toLowerCase() === base || singular(t.name) === base) && t.columns.some(c => c.name === "id"))?.name : undefined;
+};
+const referencing = name => S.schema.flatMap(t => t.columns.filter(c => /_id$/i.test(c.name) && relatedTable(c.name) === name).map(c => ({ table: t.name, col: c.name })));
+const filteredHash = (table, col, v) => \`\${tableHash(table)}?\${new URLSearchParams({ f: \`\${col}.eq.\${v}\` })}\`;
 const scrollInto = (el, box, pad = {}) => {
   if (!el?.isConnected || !box) return;
   const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
@@ -2766,6 +3292,7 @@ const PAGES = [
   { id: "overview", label: "Overview", icon: "dashboard", hash: "#/" },
   { id: "users", label: "Users", icon: "users", hash: "#/users" },
   { id: "realtime", label: "Realtime", icon: "radio", hash: "#/realtime" },
+  { id: "sql", label: "SQL Editor", icon: "terminal", hash: "#/sql" },
   { id: "api", label: "API Explorer", icon: "code", hash: "#/api" },
   { id: "logs", label: "Request Log", icon: "list", hash: "#/logs" },
   { id: "settings", label: "Settings", icon: "settings", hash: "#/settings" },
@@ -2798,6 +3325,7 @@ const applyRoute = () => {
   }
   if (r.page === "users" && S.usersState !== "loading") loadUsers();
   if (r.page === "settings") loadConfig();
+  if (r.page === "table") { S.recent = [r.table, ...S.recent.filter(t => t !== r.table)].slice(0, 8); LS.set("recent", S.recent); }
   const label = r.page === "table" ? r.table : PAGES.find(p => p.id === r.page)?.label;
   document.title = \`\${label} \xB7 BusyBase\`;
   render();
@@ -2837,6 +3365,7 @@ const gridParams = (g, extra = {}) => {
   const sc = q ? searchCols(g) : [];
   if (sc.length) p.set("or", \`(\${sc.map(c => \`\${c}.ilike.\${quoteVal("*" + q + "*")}\`).join(",")})\`);
   if (g.order.length) p.set("order", g.order.map(o => \`\${o.col}.\${o.dir}\`).join(","));
+  if (g.vec) p.set("vec", JSON.stringify(g.vec.v));
   for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== null) p.set(k, String(v));
   return p;
 };
@@ -2847,7 +3376,7 @@ const makeGrid = name => {
   const g = {
     name, rows: [], total: null, page: 0, size: S.pageSize, order: [], filters: [], q: "",
     loading: false, loaded: false, error: "", selected: new Set(), lastSel: null,
-    hidden: new Set(LS.get("hidden." + name, [])), widths: LS.get("widths." + name, {}),
+    hidden: new Set(LS.get("hidden." + name, [])), widths: LS.get("widths." + name, {}), auto: {}, colOrder: LS.get("order." + name, []), views: LS.get("views." + name, []), vec: null,
     edit: null, focus: null, focusMoved: false, tab: "rows", flash: new Set(), live: S.liveDefault, pending: 0, req: 0, sig: null, el: null,
   };
   g.reloadSoon = debounce(() => loadGrid(g, { silent: true }), 250);
@@ -2861,6 +3390,7 @@ const applyQuery = (g, qp) => {
   g.q = qp.get("q") || "";
   g.filters = qp.getAll("f").map(s => { const a = s.indexOf("."), b = s.indexOf(".", a + 1); return a > 0 && b > a ? { col: s.slice(0, a), op: s.slice(a + 1, b), val: s.slice(b + 1) } : null; }).filter(f => f && isIdent(f.col) && OPS.some(o => o.op === f.op));
   g.tab = ["rows", "columns", "code"].includes(qp.get("tab")) ? qp.get("tab") : "rows";
+  g.vec = null;
 };
 const queryOf = g => {
   const p = new URLSearchParams();
@@ -2884,7 +3414,7 @@ const loadGrid = async (g, o = {}) => {
   const id = ++g.req;
   if (!o.silent) { g.loading = true; render(); }
   g.error = "";
-  const p = gridParams(g, { limit: g.size, offset: g.page * g.size, count: "exact" });
+  const p = gridParams(g, g.vec ? { limit: g.size } : { limit: g.size, offset: g.page * g.size, count: "exact" });
   const r = await api(\`/rest/v1/\${enc(g.name)}?\${p}\`, { quiet: !!o.silent });
   if (id !== g.req) return;
   g.loading = false;
@@ -2892,7 +3422,8 @@ const loadGrid = async (g, o = {}) => {
   g.pending = 0;
   if (r.error) { g.error = r.error.message || "Failed to load rows"; g.rows = []; g.total = 0; render(); return; }
   g.rows = Array.isArray(r.data) ? r.data : [];
-  g.total = typeof r.count === "number" ? r.count : g.rows.length;
+  g.total = !g.vec && typeof r.count === "number" ? r.count : g.rows.length;
+  if (g.rows.length) for (const c of columnsOf(g.name)) g.auto[c.name] ??= fitWidth(g, c);
   if (!g.rows.length && g.page > 0 && g.total > 0) { g.page = Math.max(0, Math.ceil(g.total / g.size) - 1); syncHash(g); return loadGrid(g, o); }
   if (g.focus && g.focus.r >= g.rows.length) g.focus = g.rows.length ? { r: g.rows.length - 1, c: g.focus.c } : null;
   if (studioOk() && !tableInfo(g.name) && g.total > 0) scheduleSchema();
@@ -2905,7 +3436,31 @@ const flashRow = (g, id) => {
   g.flash.add(k);
   setTimeout(() => { g.flash.delete(k); render(); }, 1900);
 };
-const visibleCols = g => columnsOf(g.name).filter(c => !g.hidden.has(c.name));
+const orderCols = (g, cols) => {
+  const at = c => { const i = g.colOrder.indexOf(c.name); return i < 0 ? 1e6 : i; };
+  return g.colOrder.length ? cols.map((c, i) => [at(c), i, c]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]) : cols;
+};
+const visibleCols = g => {
+  const cols = orderCols(g, columnsOf(g.name)).filter(c => !g.hidden.has(c.name)), at = cols.findIndex(c => c.name === "_distance");
+  return at > 1 ? [cols[0], cols[at], ...cols.filter((_, i) => i && i !== at)] : cols;
+};
+const placeCol = (g, name, before) => {
+  const names = orderCols(g, columnsOf(g.name)).map(c => c.name).filter(n => n !== name);
+  const i = before === null ? names.length : names.indexOf(before);
+  names.splice(i < 0 ? names.length : i, 0, name);
+  g.colOrder = names;
+  g.focus = null;
+  LS.set("order." + g.name, names);
+  render();
+};
+const moveCol = (g, name, dir) => {
+  const vis = visibleCols(g).map(c => c.name), i = vis.indexOf(name);
+  placeCol(g, name, dir < 0 ? vis[i - 1] : vis[i + 2] ?? null);
+};
+const setHidden = (g, name, hidden) => { hidden ? g.hidden.add(name) : g.hidden.delete(name); LS.set("hidden." + g.name, [...g.hidden]); render(); };
+const addFilter = (g, f) => { g.filters = [...g.filters.filter(x => !(x.col === f.col && x.op === f.op && x.val === f.val)), f]; g.page = 0; refreshGrid(g); };
+const findSimilar = (g, row) => { g.vec = { v: row.vector, label: String(row.title ?? row.name ?? shortId(row.id)) }; g.page = 0; g.order = []; g.focus = null; loadGrid(g); };
+const isVector = v => Array.isArray(v) && v.length > 0 && v.every(n => typeof n === "number");
 const pages = g => Math.max(1, Math.ceil((g.total || 0) / g.size));
 const setPage = (g, p) => { const n = Math.min(Math.max(0, p), pages(g) - 1); if (n === g.page) return; g.page = n; g.focus = null; refreshGrid(g); };
 const toggleSort = (g, col, multi) => {
@@ -2939,14 +3494,9 @@ const parseInput = (raw, type, original) => {
   }
 };
 const coerceImported = (v, type) => {
-  if (v === null || v === undefined) return null;
-  if (typeof v !== "string") return v;
   if (v === "") return null;
-  if (type) { const r = parseInput(v, type); return r.ok ? r.value : v; }
-  if (/^-?\\d+(\\.\\d+)?$/.test(v) && v.length < 16) return Number(v);
-  if (v === "true" || v === "false") return v === "true";
-  if (/^[[{]/.test(v)) { const j = tryJSON(v); if (j.ok) return j.value; }
-  return v;
+  const r = parseInput(v, type);
+  return r.ok ? r.value : v;
 };
 
 const rowUrl = (g, id) => \`/rest/v1/\${enc(g.name)}?id=eq.\${enc(String(id))}\`;
@@ -2962,10 +3512,37 @@ const patchRow = async (g, id, changes, o = {}) => {
 };
 const startEdit = (g, row, col) => {
   if (row.id == null) { toast.error("This row has no id", "Rows can only be edited by id."); return; }
+  if (col.name === "_distance") return;
   if (col.type === "JSON" || (typeof row[col.name] === "string" && (row[col.name].length > 120 || row[col.name].includes("\\n")))) { openRowSheet(g, row, col.name); return; }
   if (col.type === "BOOLEAN") { toggleBool(g, row, col); return; }
   g.edit = { rid: rid(row), col: col.name, text: cellText(row[col.name]), type: col.type, caretEnd: true };
   render();
+};
+const setNull = async (g, row, col) => {
+  const before = row[col.name];
+  if (row.id == null || col.name === "id" || col.name === "_distance" || before == null) return;
+  if (await patchRow(g, row.id, { [col.name]: null })) toast.ok(\`\${col.name} set to NULL\`, { action: { label: "Undo", run: () => patchRow(g, row.id, { [col.name]: before }) } });
+};
+const pasteCells = async (g, text) => {
+  const cells = parseDelimited(text.replace(/\\r?\\n$/, ""), "\\t"), cols = visibleCols(g), f = g.focus;
+  const work = [];
+  for (let i = 0; i < cells.length && g.rows[f.r + i]; i++) {
+    const row = g.rows[f.r + i], set = {}, before = {};
+    if (row.id == null) continue;
+    for (let j = 0; j < cells[i].length && cols[f.c + j]; j++) {
+      const col = cols[f.c + j];
+      if (col.name === "id" || col.name === "_distance") continue;
+      const parsed = parseInput(cells[i][j], col.type, row[col.name]);
+      if (!parsed.ok) { toast.error(\`Nothing pasted: \u201C\${cells[i][j].slice(0, 40)}\u201D doesn't fit \${col.name}\`, parsed.error); return; }
+      if (!sameValue(parsed.value, row[col.name])) { set[col.name] = parsed.value; before[col.name] = row[col.name] ?? null; }
+    }
+    if (Object.keys(set).length) work.push({ id: row.id, set, before });
+  }
+  if (!work.length) { toast("Nothing changed", { duration: 1800 }); return; }
+  const done = [];
+  for (const w of work) { if (!(await patchRow(g, w.id, w.set))) break; done.push(w); }
+  const n = done.reduce((a, w) => a + Object.keys(w.set).length, 0);
+  if (n) toast.ok(\`Pasted \${plural(n, "cell")}\`, { action: { label: "Undo", run: async () => { for (const w of done) await patchRow(g, w.id, w.before); } } });
 };
 const toggleBool = async (g, row, col) => {
   const before = row[col.name];
@@ -3009,7 +3586,9 @@ const gridKey = (e, g) => {
   const k = e.key;
   const mod = e.metaKey || e.ctrlKey;
   const moves = { ArrowDown: [1, 0], ArrowUp: [-1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-  if (moves[k]) { e.preventDefault(); moveFocus(g, moves[k]); render(); return; }
+  if (moves[k] && !mod && !e.altKey) { e.preventDefault(); moveFocus(g, moves[k]); render(); return; }
+  if (mod && k.toLowerCase() === "a" && g.rows.length) { e.preventDefault(); selectPage(g, true); return; }
+  if ((k === "Delete" || k === "Backspace") && g.selected.size) { e.preventDefault(); confirmDelete(g, selectedRows(g)); return; }
   if (!g.focus) { if (k === "Enter" && g.rows.length) { g.focus = { r: 0, c: 0 }; render(); } return; }
   const row = g.rows[g.focus.r], col = cols[g.focus.c];
   if (!row || !col) return;
@@ -3018,9 +3597,9 @@ const gridKey = (e, g) => {
   else if (k === "Enter" || k === "F2") { e.preventDefault(); if (e.shiftKey) openRowSheet(g, row); else startEdit(g, row, col); }
   else if (k === " ") { e.preventDefault(); toggleSelect(g, row, g.focus.r, e.shiftKey); }
   else if (k === "Escape") { g.focus = null; render(); }
-  else if ((k === "Delete" || k === "Backspace") && row.id != null) { e.preventDefault(); confirmDelete(g, [row]); }
+  else if ((k === "Delete" || k === "Backspace") && row.id != null) { e.preventDefault(); mod ? confirmDelete(g, [row]) : setNull(g, row, col); }
   else if (mod && k.toLowerCase() === "c" && !String(getSelection()).length) { e.preventDefault(); copy(cellText(row[col.name]), \`Copied \${col.name}\`); }
-  else if (!mod && !e.altKey && k.length === 1 && col.type !== "BOOLEAN" && col.type !== "JSON" && row.id != null) {
+  else if (!mod && !e.altKey && k.length === 1 && col.type !== "BOOLEAN" && col.type !== "JSON" && col.name !== "_distance" && row.id != null) {
     e.preventDefault();
     g.edit = { rid: rid(row), col: col.name, text: k, type: col.type, caretEnd: true };
     render();
@@ -3047,6 +3626,7 @@ const selectPage = (g, on) => {
   render();
 };
 
+const selectedRows = g => [...g.selected].map(id => g.rows.find(r => rid(r) === id) || { id });
 const confirmDelete = (g, rows) => {
   const ids = rows.map(r => r.id).filter(x => x != null);
   if (!ids.length) return;
@@ -3080,7 +3660,7 @@ const restoreRows = async (g, rows) => {
   scheduleSchema();
 };
 const duplicateRow = async (g, row) => {
-  const { id, ...rest } = row;
+  const { id, _distance, ...rest } = row;
   const r = await api(\`/rest/v1/\${enc(g.name)}\`, { method: "POST", body: rest });
   if (r.error) { toast.error("Duplicate failed", r.error.message); return; }
   const created = Array.isArray(r.data) ? r.data[0] : null;
@@ -3092,7 +3672,7 @@ const duplicateRow = async (g, row) => {
 
 const csvCell = v => { const s = cellText(v); return /[",\\n\\r]/.test(s) || /^\\s|\\s$/.test(s) ? \`"\${s.replace(/"/g, '""')}"\` : s; };
 const toCSV = (rows, cols) => [cols.map(csvCell).join(","), ...rows.map(r => cols.map(c => csvCell(r[c])).join(","))].join("\\r\\n");
-const parseCSV = text => {
+const parseDelimited = (text, delimiter) => {
   const rows = [];
   let row = [], cur = "", q = false;
   for (let i = 0; i < text.length; i++) {
@@ -3102,15 +3682,55 @@ const parseCSV = text => {
       else if (ch === '"') q = false;
       else cur += ch;
     } else if (ch === '"' && cur === "") q = true;
-    else if (ch === ",") { row.push(cur); cur = ""; }
+    else if (ch === delimiter) { row.push(cur); cur = ""; }
     else if (ch === "\\n" || ch === "\\r") { if (ch === "\\r" && text[i + 1] === "\\n") i++; row.push(cur); rows.push(row); row = []; cur = ""; }
     else cur += ch;
   }
   if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
-  const data = rows.filter(r => r.some(c => c !== ""));
-  if (!data.length) return { cols: [], rows: [] };
-  const head = data[0].map(c => c.trim().replace(/^\\uFEFF/, ""));
-  return { cols: head, rows: data.slice(1).map(r => Object.fromEntries(head.map((c, i) => [c, r[i] ?? ""]))) };
+  return rows;
+};
+const detectDelimiter = text => {
+  const n = { ",": 0, ";": 0, "\\t": 0, "|": 0 };
+  let quoted = false;
+  for (const ch of text.trimStart()) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === "\\n") break;
+    else if (!quoted && ch in n) n[ch]++;
+  }
+  return Object.entries(n).reduce((best, x) => x[1] > best[1] ? x : best)[0];
+};
+const columnNames = header => {
+  const used = new Set();
+  return header.map((raw, i) => {
+    const t = raw.trim();
+    let name = isIdent(t) ? (/^id$/i.test(t) ? "id" : t) : t.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").replace(/\\W+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    if (!name) name = \`column_\${i + 1}\`;
+    if (/^\\d/.test(name)) name = "_" + name;
+    let out = name;
+    for (let n = 2; used.has(out.toLowerCase()); n++) out = \`\${name}_\${n}\`;
+    used.add(out.toLowerCase());
+    return out;
+  });
+};
+const alignNames = (names, types) => names.map(n => Object.keys(types).find(k => k.toLowerCase() === n.toLowerCase()) ?? n);
+const parseCSV = (text, types = {}) => {
+  const src = text.replace(/^\\uFEFF/, "");
+  const [head, ...body] = parseDelimited(src, detectDelimiter(src)).filter(r => r.some(c => c !== ""));
+  if (!head) return { cols: [], rows: [], renamed: [] };
+  const cols = alignNames(columnNames(head), types);
+  const convert = cols.map((c, i) => {
+    if (c === "id") return v => v;
+    if (types[c]) return v => coerceImported(v, types[c]);
+    const filled = body.map(r => r[i] ?? "").filter(v => v !== "");
+    const safe = v => /^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$/.test(v) && (!/^-?\\d+$/.test(v) || Number.isSafeInteger(Number(v)));
+    if (!filled.length) return v => v;
+    if (filled.every(safe)) return Number;
+    if (filled.every(v => v === "true" || v === "false")) return v => v === "true";
+    if (filled.every(v => /^[[{]/.test(v) && tryJSON(v).ok)) return v => tryJSON(v).value;
+    return v => v;
+  });
+  const rows = body.map(r => Object.fromEntries(cols.map((c, i) => [c, (r[i] ?? "") === "" ? null : convert[i](r[i])]).filter(([c, v]) => c !== "id" || v !== null)));
+  return { cols, rows, renamed: head.map((c, i) => [c.trim(), cols[i]]).filter(([a, b]) => a !== b) };
 };
 const fetchAll = async (g, onProgress) => {
   const out = [];
@@ -3159,12 +3779,28 @@ const sdkChain = (g, client) => {
     else if (f.op === "in") parts.push(\`.in(\${JSON.stringify(f.col)}, [\${splitList(v).map(lit).join(", ")}])\`);
     else if (f.op === "is") parts.push(\`.is(\${JSON.stringify(f.col)}, \${["true", "false"].includes(v) ? v : "null"})\`);
   }
+  if (g.vec) { parts.push(\`.vec(\${JSON.stringify(g.vec.v)}, \${g.size})\`); return parts.join("\\n  "); }
   const q = g.q.trim();
   const sc = q ? searchCols(g) : [];
   if (sc.length) parts.push(\`.or(\${JSON.stringify(sc.map(c => \`\${c}.ilike.*\${q}*\`).join(","))})\`);
   for (const o of g.order) parts.push(\`.order(\${JSON.stringify(o.col)}, { ascending: \${o.dir === "asc"} })\`);
   parts.push(\`.range(\${g.page * g.size}, \${g.page * g.size + g.size - 1})\`);
   return parts.join("\\n  ");
+};
+const gridSql = g => {
+  const str = v => \`'\${String(v).replace(/'/g, "''")}'\`;
+  const lit = (col, v) => { const t = colType(g, col); return t === "BOOLEAN" ? (v === "true" ? "1" : "0") : isNum({ type: t }) && v !== "" && Number.isFinite(Number(v)) ? String(Number(v)) : str(v); };
+  const SYM = { eq: "=", neq: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" };
+  const where = activeFilters(g).map(f => {
+    const c = sqlName(f.col);
+    if (SYM[f.op]) return \`\${c} \${SYM[f.op]} \${lit(f.col, f.val)}\`;
+    if (f.op === "in") return \`\${c} in (\${splitList(f.val).map(v => lit(f.col, v)).join(", ")})\`;
+    if (f.op === "is") return f.val === "true" ? \`\${c} = 1\` : f.val === "false" ? \`\${c} = 0\` : \`\${c} is null\`;
+    return \`\${c} like \${str(f.op === "contains" ? \`%\${f.val}%\` : f.op === "starts" ? \`\${f.val}%\` : f.val.replace(/\\*/g, "%"))}\`;
+  });
+  const q = g.q.trim();
+  if (q && searchCols(g).length) where.push(\`(\${searchCols(g).map(c => \`\${sqlName(c)} like \${str(\`%\${q}%\`)}\`).join(" or ")})\`);
+  return [\`select *\`, \`from \${sqlName(g.name)}\`, where.length ? \`where \${where.join("\\n  and ")}\` : null, g.order.length ? \`order by \${g.order.map(o => sqlName(o.col) + (o.dir === "desc" ? " desc" : "")).join(", ")}\` : null, \`limit \${g.size}\`].filter(Boolean).join("\\n");
 };
 const shq = s => \`'\${String(s).replace(/'/g, \`'\\\\''\`)}'\`;
 const codeFor = (g, kind) => {
@@ -3238,6 +3874,7 @@ const jsonPreview = v => {
 const titleFor = v => {
   if (v == null) return null;
   const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+  if (/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d/.test(s) && toDate(s)) return \`\${stamp(s)} (\${ago(s)})\`;
   return s.length > 28 ? s.slice(0, 1500) : null;
 };
 const valueView = v => {
@@ -3314,7 +3951,7 @@ const Sidebar = () => {
       h("span", { class: "sb-brand-text" }, h("b", null, "BusyBase"), h("span", { class: "truncate" }, location.host))),
     h("div", { class: "sb-quick" },
       Btn({ size: "sm", onclick: openCreateTable, title: "Create a table" }, icon("circle-plus"), "New table"),
-      Btn({ v: "outline", size: "sm", sq: true, onclick: openPalette, label: "Search", title: \`Search  \${MOD} K\` }, icon("search"))),
+      Btn({ v: "outline", size: "sm", sq: true, onclick: openImportNew, label: "Import a file as a new table", title: "Import a CSV or JSON file as a new table" }, icon("upload"))),
     h("div", { class: "sb-scroll" },
       h("nav", { class: "sb-group", "aria-label": "Main" }, PAGES.filter(p => p.id !== "settings").map(navItem)),
       h("div", { class: "sb-group" },
@@ -3322,7 +3959,7 @@ const Sidebar = () => {
         tables.length > 7 ? h("div", { class: "input-wrap", style: "margin-bottom:.25rem" }, icon("search"),
           h("input", { class: "input sm", placeholder: "Filter tables\u2026", value: S.tableFilter, "aria-label": "Filter tables", oninput: e => { S.tableFilter = e.target.value; render(); } })) : null,
         S.schemaState === "loading" ? [1, 2, 3].map(i => h("div", { class: "sb-item", key: "sk" + i }, h("div", { class: "skeleton", style: \`width:\${40 + i * 15}%\` })))
-          : shown.map(t => h("a", { key: "t:" + t, class: "sb-item", href: tableHash(t), title: t, "aria-current": r.page === "table" && r.table === t ? "page" : null },
+          : shown.map(t => h("a", { key: "t:" + t, class: "sb-item", href: tableHash(t), title: t, oncontextmenu: e => { if (e.shiftKey) return; e.preventDefault(); openMenu(e, () => tableMenu(grid(t), tableInfo(t)), { point: { x: e.clientX, y: e.clientY } }); }, "aria-current": r.page === "table" && r.table === t ? "page" : null },
             icon("table"), h("span", { class: "truncate" }, t), tableInfo(t) ? h("span", { class: "sb-count" }, compact(tableInfo(t).count)) : null)),
         ft && !shown.length ? h("div", { class: "sb-note" }, "No tables match \u201C", S.tableFilter, "\u201D.") : null,
         S.schemaState === "ok" && !tables.length ? h("div", { class: "sb-note" }, "No tables yet. Create one here, or insert a row through the REST API and it appears automatically.") : null,
@@ -3330,14 +3967,13 @@ const Sidebar = () => {
         S.schemaState === "error" ? h("div", { class: "sb-note" }, "Couldn't list tables: ", S.schemaError) : null)),
     h("div", { class: "sb-footer" },
       navItem(PAGES.find(p => p.id === "settings")),
-      h("a", { class: "sb-item", href: "/studio/", target: "_blank", rel: "noopener" }, icon("layers"), "Studio", icon("external", "sm muted")),
       h("a", { class: "sb-item", href: "/docs", target: "_blank", rel: "noopener" }, icon("book"), "Docs", icon("external", "sm muted")),
       NavUser()));
 };
 const NavUser = () => {
   if (!S.session) return h("button", { type: "button", class: "nav-user", onclick: () => openDialog({ kind: "session", tab: "email" }), title: "Sign in as a user to test hooks and row-level rules" },
     h("span", { class: "avatar plain" }, icon("user")),
-    h("span", { class: "who" }, h("b", null, "Not signed in"), h("span", { class: "truncate" }, "Requests use the anon key")),
+    h("span", { class: "who" }, h("b", null, "Not signed in"), h("span", { class: "truncate" }, "Using the anon key")),
     icon("log-in", "muted"));
   const u = S.session.user;
   return h("button", { type: "button", class: "nav-user", "aria-haspopup": "menu", onclick: e => openMenu(e, userMenuItems, { side: "top" }) },
@@ -3376,6 +4012,24 @@ const Stat = o => h("div", { class: "card stat-card", key: o.key },
   h("div", { class: "card-footer" },
     h("div", { class: "stat-foot" }, o.title, o.icon ? icon(o.icon) : null),
     h("div", { class: "muted" }, o.desc)));
+const loadSample = async () => {
+  if (S.sampling) return;
+  S.sampling = true; render();
+  const r = await api("/studio/api/sample", { method: "POST" });
+  S.sampling = false;
+  if (r.error) { toast.error("Couldn't add the sample data", r.error.message); render(); return; }
+  toast.ok("Sample tables added", { desc: r.data.tables.map(t => \`\${t.name} (\${t.count})\`).join(", ") });
+  await loadSchema();
+};
+const GettingStarted = () => Card({
+  key: "start", title: "Set up your first table", desc: "Tables can also create themselves: insert a row under a new name and the columns follow from its values.",
+  body: h("div", { class: "start" },
+    [["plus", "Create a table", "Name it, pick columns, or begin with todos, posts or embeddings.", openCreateTable],
+      ["upload", "Import a file", "Turn a CSV, JSON or NDJSON file into a typed table.", openImportNew],
+      ["sparkles", "Load sample data", "Customers, orders and articles with vectors, to try every feature on.", loadSample]]
+      .map(([ic, title, desc, run]) => h("button", { type: "button", class: "start-card", key: title, disabled: run === loadSample && S.sampling, onclick: run },
+        icon(run === loadSample && S.sampling ? "loader" : ic, run === loadSample && S.sampling ? "spin" : ""), h("b", null, title), h("span", null, desc)))),
+});
 const trend = (n, label) => Badge("outline", icon(n > 0 ? "trending-up" : "activity"), n > 0 ? \`+\${num(n)}\` : label || "0");
 const Overview = () => {
   const tables = S.schema;
@@ -3387,6 +4041,7 @@ const Overview = () => {
   const email = users.filter(u => u.email).length;
   const locked = S.schemaState === "locked";
   const subscribed = RT.subs.size;
+  const fresh = S.schemaState === "ok" && !tables.length;
   return h("div", { class: "content", key: "p-overview" },
     h("div", { class: "page-head" },
       h("div", null, h("h1", null, "Overview"), h("p", null, "Tables, users and live activity for ", h("span", { class: "mono" }, location.host), ".")),
@@ -3394,13 +4049,14 @@ const Overview = () => {
         h("a", { class: "btn outline sm", href: "#/api" }, icon("code"), "API Explorer"),
         Btn({ size: "sm", onclick: openCreateTable }, icon("plus"), "New table"))),
     locked ? Alert("warn", "Studio API is locked", ["Counts and users need the studio token. ", h("a", { href: "#/settings" }, "Add it in Settings"), "."]) : null,
-    h("div", { class: "cards" },
+    fresh ? GettingStarted() : null,
+    fresh && !users.length ? null : h("div", { class: "cards", key: "stats" },
       Stat({ key: "s1", label: "Tables", value: locked ? "\u2014" : num(tables.length), badge: Badge("outline", icon("columns"), \`\${num(tables.reduce((a, t) => a + t.columns.length, 0))} columns\`), title: largest ? \`Largest is \${largest.name}\` : "No tables yet", icon: largest ? "table" : null, desc: largest ? \`\${plural(largest.count, "row")}\` : "Create one to get started" }),
       Stat({ key: "s2", label: "Total rows", value: locked ? "\u2014" : num(rows), badge: trend(S.rt.events.filter(e => e.type === "INSERT").length, "live"), title: \`Across \${plural(tables.length, "table")}\`, icon: "database", desc: "Counts update as rows change" }),
       Stat({ key: "s3", label: "Users", value: S.usersState === "ok" ? num(users.length) : "\u2014", badge: trend(week, "No new"), title: week ? \`\${plural(week, "new sign-up")} this week\` : "No sign-ups this week", icon: week ? "trending-up" : null, desc: S.usersState === "ok" ? \`\${num(email)} email \xB7 \${num(users.length - email)} anonymous\` : "Studio token needed" }),
       Stat({ key: "s4", label: "Realtime events", value: num(S.rt.total), badge: Badge("outline", h("span", { class: clsx("dot", S.rt.state === "open" ? "ok" : "warn") }), S.rt.state === "open" ? "Live" : "Offline"), title: \`Subscribed to \${plural(subscribed, "table")}\`, icon: "radio", desc: "Since this page was opened" })),
-    SignupChart(),
-    h("div", { class: "cards-2" }, RowsCard(), ActivityCard()),
+    fresh && !users.length ? null : SignupChart(),
+    fresh ? null : h("div", { class: "cards-2", key: "lists" }, RowsCard(), ActivityCard()),
     ConnectCard());
 };
 const monoSegs = pts => {
@@ -3535,34 +4191,123 @@ const TablePage = () => {
         Btn({ v: "ghost", size: "sm", sq: true, label: "Table actions", title: "Table actions", onclick: e => openMenu(e, () => tableMenu(g, info), { align: "end" }) }, icon("dots")))),
     g.tab === "rows" ? RowsView(g, cols) : g.tab === "columns" ? ColumnsView(g, cols) : CodeView(g));
 };
+const saveViews = g => LS.set("views." + g.name, g.views);
+const viewsMenu = g => () => {
+  const q = queryOf(g); q.delete("page"); q.delete("tab");
+  const now = q.toString(), active = g.views.find(v => v.q === now);
+  return [
+    { heading: true, label: "Saved views" },
+    ...g.views.map(v => ({ label: v.name, checked: v === active, keep: false, run: () => { location.hash = tableHash(g.name) + (v.q ? "?" + v.q : ""); } })),
+    { sep: true },
+    active ? { label: \`Delete \u201C\${active.name}\u201D\`, icon: "trash", danger: true, run: () => { const old = g.views; g.views = g.views.filter(v => v !== active); saveViews(g); toast.ok(\`View \u201C\${active.name}\u201D deleted\`, { action: { label: "Undo", run: () => { g.views = old; saveViews(g); render(); } } }); } }
+      : { label: "Save current view\u2026", icon: "plus", disabled: !now, run: () => openDialog({ kind: "prompt", title: "Save this view", desc: "Keeps the current search, filters, sort and page size under a name, in this browser.", label: "Name", value: "", confirm: "Save view", validate: v => g.views.some(x => x.name === v) ? "A view with this name exists." : null, run: v => { g.views = [...g.views, { name: v, q: now }]; saveViews(g); toast.ok(\`View \u201C\${v}\u201D saved\`); } }) },
+    !now && !active ? { heading: true, label: "Filter, search or sort first, then save" } : null,
+  ];
+};
+const forgetGrid = (name, to) => {
+  for (const k of ["hidden.", "widths.", "order.", "views."]) { const v = LS.get(k + name, null); if (to && v !== null) LS.set(k + to, v); LS.del(k + name); }
+  delete S.grids[name];
+  S.extraTables = S.extraTables.filter(t => t !== name); LS.set("tables", S.extraTables);
+  S.recent = S.recent.filter(t => t !== name); LS.set("recent", S.recent);
+};
+const renameTable = name => openDialog({
+  kind: "prompt", mustChange: true, mono: true, title: \`Rename \${name}\`, desc: "Apps that use the old name stop finding the table. Asking for the old name returns no rows, not an error.", label: "New name", value: name, confirm: "Rename", validate: tableNameError,
+  run: async v => {
+    const r = await api(\`/studio/api/tables/\${enc(name)}\`, { method: "PATCH", body: { name: v } });
+    if (r.error) return r.error.message;
+    forgetGrid(name, v);
+    await loadSchema();
+    toast.ok(\`\${name} is now \${v}\`);
+    if (S.route.page === "table" && S.route.table === name) go(tableHash(v));
+  },
+});
+const duplicateTable = name => openDialog({
+  kind: "prompt", mono: true, title: \`Duplicate \${name}\`, label: "Name of the copy", value: \`\${name}_copy\`, confirm: "Duplicate", validate: tableNameError, check: { label: "Copy the rows too", value: true },
+  run: async (v, rows) => {
+    const r = await api(\`/studio/api/tables/\${enc(name)}/duplicate\`, { method: "POST", body: { name: v, rows } });
+    if (r.error) return r.error.message;
+    await loadSchema();
+    toast.ok(\`\${v} created\`, { desc: plural(r.data.count, "row") });
+    go(tableHash(v));
+  },
+});
+const emptyTable = (name, info) => openDialog({
+  kind: "confirm", danger: true, typed: name, title: \`Delete every row in \${name}?\`, desc: \`The table and its columns stay; all \${plural(info?.count ?? 0, "row")} go. It can't be undone, and hooks and realtime don't see it.\`, confirm: "Delete all rows",
+  run: async () => {
+    const r = await api(\`/studio/api/tables/\${enc(name)}/truncate\`, { method: "POST" });
+    if (r.error) throw new Error(r.error.message);
+    toast.ok(\`Deleted \${plural(r.data.deleted, "row")} from \${name}\`);
+    if (S.grids[name]) { S.grids[name].selected.clear(); loadGrid(S.grids[name], { silent: true }); }
+    loadSchema();
+  },
+});
+const dropColState = (g, name) => {
+  g.filters = g.filters.filter(f => f.col !== name);
+  g.order = g.order.filter(o => o.col !== name);
+  g.hidden.delete(name); LS.set("hidden." + g.name, [...g.hidden]);
+  g.focus = null;
+};
+const renameColumn = (g, c) => openDialog({
+  kind: "prompt", mustChange: true, mono: true, title: \`Rename column \${c.name}\`, desc: "Code that writes the old name afterwards creates a new column with that name.", label: "New name", value: c.name, confirm: "Rename",
+  validate: v => !isIdent(v) ? "Use letters, digits and underscores; start with a letter or underscore." : columnsOf(g.name).some(x => x.name !== c.name && x.name.toLowerCase() === v.toLowerCase()) ? "A column with this name exists." : null,
+  run: async v => {
+    const r = await api(\`/studio/api/tables/\${enc(g.name)}/columns/\${enc(c.name)}\`, { method: "PATCH", body: { name: v } });
+    if (r.error) return r.error.message;
+    dropColState(g, c.name);
+    g.colOrder = g.colOrder.map(n => n === c.name ? v : n); LS.set("order." + g.name, g.colOrder);
+    g.rows = [];
+    toast.ok(\`\${c.name} is now \${v}\`);
+    await Promise.all([loadSchema(), refreshGrid(g)]);
+  },
+});
+const deleteColumn = (g, c) => openDialog({
+  kind: "confirm", danger: true, title: \`Delete column \${c.name}?\`, desc: \`Its value is removed from all \${plural(g.total ?? tableInfo(g.name)?.count ?? 0, "row")} of \${g.name}. It can't be undone.\`, confirm: "Delete column",
+  run: async () => {
+    const r = await api(\`/studio/api/tables/\${enc(g.name)}/columns/\${enc(c.name)}\`, { method: "DELETE" });
+    if (r.error) throw new Error(r.error.message);
+    dropColState(g, c.name);
+    g.rows = [];
+    toast.ok(\`Column \${c.name} deleted\`);
+    await Promise.all([loadSchema(), refreshGrid(g)]);
+  },
+});
+const setIndexed = async (g, c, indexed) => {
+  const r = await api(\`/studio/api/tables/\${enc(g.name)}/columns/\${enc(c.name)}\`, { method: "PATCH", body: { indexed } });
+  if (r.error) toast.error(indexed ? "Couldn't add the index" : "Couldn't remove the index", r.error.message);
+  else toast.ok(indexed ? \`\${c.name} is indexed\` : \`Index on \${c.name} removed\`);
+  await loadSchema();
+};
+const openInSql = g => { S.sql.text = gridSql(g); LS.set("sqlText", S.sql.text); S.sql.res = null; S.sql.error = null; go("#/sql"); };
 const tableMenu = (g, info) => [
   { label: "Refresh", icon: "refresh", kbd: "R", run: () => loadGrid(g) },
   { label: "Add row", icon: "plus", kbd: "N", run: () => openInsertSheet(g) },
   { label: "Add column\u2026", icon: "columns", disabled: !studioOk(), run: () => openDialog({ kind: "addColumn", table: g.name, name: "", type: "TEXT" }) },
   { label: "Import CSV or JSON\u2026", icon: "upload", run: () => openImport(g) },
   { label: "Export all as CSV", icon: "download", run: () => exportRows(g, "all", "csv") },
+  { label: "Open in SQL Editor", icon: "terminal", disabled: !studioOk(), run: () => openInSql(g) },
   { sep: true },
   { label: "Copy table name", icon: "copy", run: () => copy(g.name) },
   { label: "Copy REST URL", icon: "copy", run: () => copy(\`\${ORIGIN}/rest/v1/\${g.name}\`) },
   { sep: true },
+  { label: "Rename\u2026", icon: "pencil", disabled: !studioOk() || !info, run: () => renameTable(g.name) },
+  { label: "Duplicate\u2026", icon: "layers", disabled: !studioOk() || !info, run: () => duplicateTable(g.name) },
+  { label: "Delete all rows\u2026", icon: "trash", danger: true, disabled: !studioOk() || !info?.count, run: () => emptyTable(g.name, info) },
   { label: "Delete table\u2026", icon: "trash", danger: true, disabled: !studioOk() || !info, run: () => openDialog({ kind: "confirm", danger: true, typed: g.name, title: \`Delete table \${g.name}?\`, desc: \`This drops the table and all \${plural(info?.count ?? 0, "row")} in it. It can't be undone.\`, confirm: "Delete table", run: () => dropTable(g.name) }) },
 ];
 const dropTable = async name => {
   const r = await api(\`/studio/api/tables/\${enc(name)}\`, { method: "DELETE" });
   if (r.error) { toast.error("Couldn't delete table", r.error.message); return; }
-  delete S.grids[name];
-  LS.del("hidden." + name); LS.del("widths." + name);
-  S.extraTables = S.extraTables.filter(t => t !== name); LS.set("tables", S.extraTables);
+  forgetGrid(name);
   toast.ok(\`Table \${name} deleted\`);
   await loadSchema();
-  go("#/");
+  if (S.route.page === "table" && S.route.table === name) go("#/");
 };
 const columnMenu = (g, cols) => () => [
   { heading: true, label: "Toggle columns" },
   ...columnsOf(g.name).map(c => ({ label: c.name, checked: !g.hidden.has(c.name), run: () => { g.hidden.has(c.name) ? g.hidden.delete(c.name) : g.hidden.add(c.name); LS.set("hidden." + g.name, [...g.hidden]); } })),
   { sep: true },
   { label: "Show all columns", icon: "eye", disabled: !g.hidden.size, run: () => { g.hidden.clear(); LS.set("hidden." + g.name, []); } },
-  { label: "Reset column widths", icon: "arrow-up-down", disabled: !Object.keys(g.widths).length, run: () => { g.widths = {}; LS.del("widths." + g.name); } },
+  { label: "Reset order and widths", icon: "undo", disabled: !Object.keys(g.widths).length && !g.colOrder.length, run: () => { g.widths = {}; g.colOrder = []; LS.del("widths." + g.name); LS.del("order." + g.name); } },
 ];
 const exportMenu = g => () => [
   { heading: true, label: g.selected.size ? \`\${num(g.selected.size)} selected\` : "Current page" },
@@ -3581,9 +4326,14 @@ const headMenu = (g, c) => () => {
     o ? { label: "Clear sort", icon: "x", run: () => setSort(g, c.name, null) } : null,
     { sep: true },
     { label: "Filter by this column\u2026", icon: "filter", run: () => openFilters(null, g, c.name) },
-    { label: "Hide column", icon: "eye-off", run: () => { g.hidden.add(c.name); LS.set("hidden." + g.name, [...g.hidden]); } },
+    { label: "Hide column", icon: "eye-off", run: () => setHidden(g, c.name, true) },
+    { label: "Move left", icon: "arrow-left", disabled: visibleCols(g)[0]?.name === c.name, run: () => moveCol(g, c.name, -1) },
+    { label: "Move right", icon: "arrow-right", disabled: visibleCols(g).at(-1)?.name === c.name, run: () => moveCol(g, c.name, 1) },
+    { label: "Fit width to content", icon: "arrow-up-down", run: () => { g.widths[c.name] = fitWidth(g, c, 640); LS.set("widths." + g.name, g.widths); } },
     { label: "Copy column name", icon: "copy", run: () => copy(c.name) },
-    g.widths[c.name] ? { label: "Reset width", icon: "arrow-up-down", run: () => { delete g.widths[c.name]; LS.set("widths." + g.name, g.widths); } } : null,
+    ...(studioOk() && tableInfo(g.name) && c.name !== "id" && c.name !== "_distance" ? [{ sep: true },
+      { label: "Rename column\u2026", icon: "pencil", run: () => renameColumn(g, c) },
+      { label: "Delete column\u2026", icon: "trash", danger: true, run: () => deleteColumn(g, c) }] : []),
   ];
 };
 const rowMenu = (g, row) => () => [
@@ -3592,48 +4342,67 @@ const rowMenu = (g, row) => () => [
   { label: "Copy as JSON", icon: "braces", run: () => copy(pretty(row), "Row copied as JSON") },
   row.id != null ? { label: "Copy id", icon: "hash", run: () => copy(String(row.id), "Id copied") } : null,
   { sep: true },
-  { label: "Delete row", icon: "trash", danger: true, kbd: "Del", disabled: row.id == null, run: () => confirmDelete(g, [row]) },
+  { label: "Delete row", icon: "trash", danger: true, kbd: \`\${MOD} Del\`, disabled: row.id == null, run: () => confirmDelete(g, [row]) },
 ];
+const cellMenu = (g, row, c) => () => {
+  const v = row[c.name], editable = row.id != null && c.name !== "id" && c.name !== "_distance", rel = v != null && relatedTable(c.name);
+  const short = v == null ? "NULL" : cellText(v).length > 24 ? cellText(v).slice(0, 24) + "\u2026" : cellText(v);
+  const filterable = c.type !== "JSON" && c.name !== "_distance" && v !== "";
+  return [
+    { label: "Copy value", icon: "copy", kbd: \`\${MOD} C\`, run: () => copy(cellText(v), \`Copied \${c.name}\`) },
+    editable ? { label: c.type === "BOOLEAN" ? "Toggle" : "Edit", icon: "pencil", kbd: "\u21B5", run: () => startEdit(g, row, c) } : null,
+    editable && v != null ? { label: "Set to NULL", icon: "x", kbd: "Del", run: () => setNull(g, row, c) } : null,
+    filterable ? { sep: true } : null,
+    filterable ? { label: \`Show only \${short}\`, icon: "filter", run: () => addFilter(g, v == null ? { col: c.name, op: "is", val: "null" } : { col: c.name, op: "eq", val: String(v) }) } : null,
+    filterable && v != null ? { label: \`Hide \${short}\`, icon: "eye-off", run: () => addFilter(g, { col: c.name, op: "neq", val: String(v) }) } : null,
+    rel ? { label: \`Open in \${rel}\`, icon: "arrow-right", run: () => go(filteredHash(rel, "id", v)) } : null,
+    isVector(row.vector) ? { label: "Find similar rows", icon: "sparkles", run: () => findSimilar(g, row) } : null,
+    { sep: true },
+    ...rowMenu(g, row)(),
+  ];
+};
 const LiveToggle = g => Btn({
   v: "outline", size: "sm", pressed: g.live,
   title: g.live ? "Live: rows refresh as they change. Click to pause." : "Paused: changes are counted but not applied. Click to go live.",
   onclick: () => { g.live = !g.live; S.liveDefault = g.live; LS.set("live", g.live); if (g.live && g.pending) loadGrid(g, { silent: true }); render(); },
 }, h("span", { class: clsx("dot", g.live && S.rt.state === "open" ? "ok pulse" : g.live ? "warn" : "") }), h("span", { class: "hide-sm" }, g.live ? "Live" : "Paused"));
 const RowsView = (g, cols) => {
-  const vis = cols.filter(c => !g.hidden.has(c.name));
+  const vis = visibleCols(g);
   const filters = activeFilters(g);
   const sc = searchCols(g);
   return [
     h("div", { class: "toolbar", key: "tb" },
       h("div", { class: "row" },
-        h("div", { class: "input-wrap", style: "width:min(17rem,100%)" }, icon("search"),
+        h("div", { class: "input-wrap grid-search" }, icon("search"),
           h("input", { class: "input sm has-end", "data-search": "", type: "search", placeholder: sc.length ? \`Search \${sc.length === 1 ? sc[0] : "text columns"}\u2026\` : "No text columns", disabled: !sc.length && !g.q, value: g.q, "aria-label": "Search rows",
             oninput: e => { g.q = e.target.value; searchNow(g); render(); },
             onkeydown: e => { if (e.key === "Escape" && g.q) { e.stopPropagation(); g.q = ""; g.page = 0; refreshGrid(g); } else if (e.key === "Enter") { g.page = 0; refreshGrid(g); } } }),
           g.q ? h("button", { type: "button", class: "btn ghost xs sq input-end", "aria-label": "Clear search", onclick: () => { g.q = ""; g.page = 0; refreshGrid(g); } }, icon("x")) : h("span", { class: "input-end hide-sm" }, Kbd("/"))),
         Btn({ v: "outline", size: "sm", attrs: { "data-filter-btn": "" }, onclick: e => openFilters(e, g), expanded: S.popover?.kind === "filters", title: "Filter  F" }, icon("filter"), "Filter", filters.length ? Badge("secondary pill", filters.length) : null),
-        Btn({ v: "outline", size: "sm", onclick: e => openMenu(e, columnMenu(g, cols)), title: "Show or hide columns" }, icon("columns"), h("span", { class: "hide-sm" }, "Columns"), g.hidden.size ? Badge("secondary pill", \`\${vis.length}/\${cols.length}\`) : null, icon("chevron-down", "sm muted"))),
+        Btn({ v: "outline", size: "sm", onclick: e => openMenu(e, columnMenu(g, cols)), title: "Show or hide columns" }, icon("columns"), h("span", { class: "hide-sm" }, "Columns"), g.hidden.size ? Badge("secondary pill", \`\${vis.length}/\${cols.length}\`) : null, icon("chevron-down", "sm muted hide-sm")),
+        Btn({ v: "outline", size: "sm", onclick: e => openMenu(e, viewsMenu(g)), title: "Saved filters and sorts" }, icon("bookmark"), h("span", { class: "hide-sm" }, "Views"), g.views.length ? Badge("secondary pill", g.views.length) : null)),
       h("div", { class: "row" },
         LiveToggle(g),
-        Btn({ v: "outline", size: "sm", sq: true, label: "Refresh", title: "Refresh  R", onclick: () => loadGrid(g) }, icon("refresh", g.loading && g.loaded ? "spin" : "")),
-        Btn({ v: "outline", size: "sm", onclick: e => openMenu(e, exportMenu(g), { align: "end" }), title: "Export rows" }, icon("download"), h("span", { class: "hide-sm" }, "Export")),
-        Btn({ v: "outline", size: "sm", onclick: () => openImport(g), title: "Import CSV or JSON (or drop a file here)" }, icon("upload"), h("span", { class: "hide-sm" }, "Import")),
+        Btn({ v: "outline", size: "sm", sq: true, class: "hide-sm", label: "Refresh", title: "Refresh  R", onclick: () => loadGrid(g) }, icon("refresh", g.loading && g.loaded ? "spin" : "")),
+        Btn({ v: "outline", size: "sm", class: "hide-sm", onclick: e => openMenu(e, exportMenu(g), { align: "end" }), title: "Export rows" }, icon("download"), h("span", { class: "hide-md" }, "Export")),
+        Btn({ v: "outline", size: "sm", class: "hide-sm", onclick: () => openImport(g), title: "Import CSV or JSON (or drop a file here)" }, icon("upload"), h("span", { class: "hide-md" }, "Import")),
         Btn({ size: "sm", onclick: () => openInsertSheet(g), title: "Add row  N" }, icon("plus"), "Add row"))),
     g.selected.size ? h("div", { class: "selbar", key: "selbar" },
       h("b", { style: "font-weight:500" }, \`\${num(g.selected.size)} selected\`),
       h("span", { class: "muted hide-sm", style: "font-size:.8125rem" }, "Shift-click to select a range"),
       h("div", { class: "grow" }),
       Btn({ v: "outline", size: "xs", onclick: e => openMenu(e, exportMenu(g), { align: "end" }) }, icon("download"), "Export"),
-      Btn({ v: "destructive", size: "xs", onclick: () => confirmDelete(g, [...g.selected].map(id => g.rows.find(r => rid(r) === id) || { id })) }, icon("trash"), "Delete"),
+      Btn({ v: "destructive", size: "xs", onclick: () => confirmDelete(g, selectedRows(g)) }, icon("trash"), "Delete"),
       Btn({ v: "ghost", size: "xs", sq: true, label: "Clear selection", onclick: () => { g.selected.clear(); render(); } }, icon("x")))
-      : (filters.length || g.order.length) ? h("div", { class: "chips", key: "chips" },
+      : (filters.length || g.order.length || g.vec) ? h("div", { class: "chips", key: "chips" },
+        g.vec ? h("span", { class: "chip solid", key: "vec" }, icon("sparkles", "sm"), \`Most similar to \${g.vec.label}\`, h("button", { type: "button", "aria-label": "Stop showing similar rows", onclick: () => { g.vec = null; loadGrid(g); } }, icon("x", "sm"))) : null,
         filters.map((f, i) => h("span", { class: "chip", key: "f" + i },
           h("button", { type: "button", style: "all:unset;cursor:pointer", onclick: e => openFilters(e, g) }, h("b", { class: "mono" }, f.col), " ", h("span", { class: "op" }, opInfo(f.op).sym), " ", f.op === "is" ? f.val || "null" : h("span", { class: "mono" }, f.val)),
           h("button", { type: "button", "aria-label": "Remove filter", onclick: () => { g.filters = g.filters.filter(x => x !== f); g.page = 0; refreshGrid(g); } }, icon("x", "sm")))),
         g.order.map((o, i) => h("span", { class: "chip solid", key: "o" + i },
           icon(o.dir === "asc" ? "arrow-up" : "arrow-down", "sm"), h("span", { class: "mono" }, o.col),
           h("button", { type: "button", "aria-label": "Remove sort", onclick: () => { g.order = g.order.filter(x => x !== o); refreshGrid(g); } }, icon("x", "sm")))),
-        Btn({ v: "ghost", size: "xs", onclick: () => { g.filters = []; g.order = []; g.q = ""; g.page = 0; refreshGrid(g); } }, "Reset view")) : null,
+        Btn({ v: "ghost", size: "xs", onclick: () => { g.filters = []; g.order = []; g.q = ""; g.vec = null; g.page = 0; refreshGrid(g); } }, "Reset view")) : null,
     h("div", { key: "gridbox", style: "position:relative;flex:1;min-height:0;display:flex;flex-direction:column" },
       g.pending && !g.live ? h("div", { class: "live-pill", key: "pill" }, Btn({ size: "sm", onclick: () => loadGrid(g), class: "pill-btn" }, icon("refresh"), \`\${plural(g.pending, "new change")} \xB7 Refresh\`)) : null,
       Grid(g, vis, cols)),
@@ -3641,7 +4410,7 @@ const RowsView = (g, cols) => {
   ];
 };
 const Grid = (g, cols, allCols) => {
-  const widths = cols.map(c => g.widths[c.name] || defaultWidth(c));
+  const widths = cols.map(c => widthOf(g, c));
   const total = 44 + 48 + widths.reduce((a, b) => a + b, 0);
   const pageIds = g.rows.map(rid).filter(x => x != null);
   const selOnPage = pageIds.filter(x => g.selected.has(x)).length;
@@ -3669,19 +4438,22 @@ const Grid = (g, cols, allCols) => {
 const HeadCell = (g, c) => {
   const oi = g.order.findIndex(o => o.col === c.name);
   const o = g.order[oi];
-  return h("th", { key: c.name, "aria-sort": o ? (o.dir === "asc" ? "ascending" : "descending") : "none", title: \`\${c.name} \xB7 \${TYPE_LABEL[c.type]} \u2014 click to sort, Shift-click to add\` },
+  return h("th", { key: c.name, class: g.dropOn === c.name && g.dragCol !== c.name ? "drop-on" : null, "aria-sort": o ? (o.dir === "asc" ? "ascending" : "descending") : "none", title: \`\${c.name} \xB7 \${TYPE_LABEL[c.type]}: click to sort, Shift-click to add, drag to move\`,
+    oncontextmenu: e => { if (e.shiftKey) return; e.preventDefault(); openMenu(e, headMenu(g, c), { point: { x: e.clientX, y: e.clientY } }); },
+    ondragover: e => { if (!g.dragCol) return; e.preventDefault(); if (g.dropOn !== c.name) { g.dropOn = c.name; render(); } },
+    ondrop: e => { if (!g.dragCol) return; e.preventDefault(); e.stopPropagation(); if (g.dragCol !== c.name) placeCol(g, g.dragCol, c.name); g.dragCol = g.dropOn = null; render(); } },
     h("div", { class: "th-inner" },
-      h("button", { type: "button", class: "th-btn", onclick: e => toggleSort(g, c.name, e.shiftKey) },
+      h("button", { type: "button", class: "th-btn", draggable: "true", ondragstart: e => { g.dragCol = c.name; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", c.name); }, ondragend: () => { g.dragCol = g.dropOn = null; render(); }, onclick: e => toggleSort(g, c.name, e.shiftKey) },
         icon(TYPE_ICON[c.type], "sm"), h("span", { class: "truncate" }, c.name),
         o ? icon(o.dir === "asc" ? "arrow-up" : "arrow-down", "sm sort") : null,
         o && g.order.length > 1 ? h("span", { class: "ord" }, oi + 1) : null),
       h("button", { type: "button", class: "btn ghost xs sq th-menu", "aria-label": \`\${c.name} column options\`, onclick: e => openMenu(e, headMenu(g, c), { align: "end" }) }, icon("chevron-down"))),
-    h("div", { class: "resizer", title: "Drag to resize, double-click to reset", onpointerdown: e => startResize(e, g, c), ondblclick: () => { delete g.widths[c.name]; LS.set("widths." + g.name, g.widths); render(); } }));
+    h("div", { class: "resizer", title: "Drag to resize, double-click to fit", onpointerdown: e => startResize(e, g, c), ondblclick: () => { g.widths[c.name] = fitWidth(g, c, 640); LS.set("widths." + g.name, g.widths); render(); } }));
 };
 const startResize = (e, g, c) => {
   e.preventDefault();
   e.stopPropagation();
-  const el = e.currentTarget, startX = e.clientX, start = g.widths[c.name] || defaultWidth(c);
+  const el = e.currentTarget, startX = e.clientX, start = widthOf(g, c);
   el.classList.add("active");
   el.setPointerCapture?.(e.pointerId);
   const move = ev => { g.widths[c.name] = Math.max(72, Math.round(start + ev.clientX - startX)); render(); };
@@ -3709,12 +4481,16 @@ const Cell = (g, row, c, ri, ci) => {
     }));
   }
   const focused = g.focus && g.focus.r === ri && g.focus.c === ci;
+  const rel = v != null && typeof v !== "object" ? relatedTable(c.name) : null;
   return h("td", {
+    oncontextmenu: e => { if (e.shiftKey) return; e.preventDefault(); g.focus = { r: ri, c: ci }; openMenu(e, cellMenu(g, row, c), { point: { x: e.clientX, y: e.clientY } }); },
     key: c.name, class: clsx(isNum(c) && "num", focused && "cell-focus"), title: titleFor(v),
     onclick: () => { g.focus = { r: ri, c: ci }; render(); g.el?.focus({ preventScroll: true }); },
     ondblclick: () => startEdit(g, row, c),
     ref: focused && g.focusMoved ? el => { if (!el.isConnected) return; g.focusMoved = false; scrollInto(el, g.el, { top: g.el?.querySelector("thead")?.offsetHeight || 40, left: 44, right: 48 }); } : null,
-  }, c.name === "id" && v != null ? h("button", { type: "button", class: "link-cell", title: "Open row", onclick: e => { e.stopPropagation(); openRowSheet(g, row); } }, String(v)) : valueView(v));
+  }, c.name === "id" && v != null ? h("button", { type: "button", class: "link-cell", title: "Open row", onclick: e => { e.stopPropagation(); openRowSheet(g, row); } }, String(v))
+    : rel ? h("span", { class: "cell-rel" }, h("span", { class: "truncate" }, valueView(v)), h("a", { class: "cell-go", href: filteredHash(rel, "id", v), tabindex: "-1", title: \`Open in \${rel}\`, "aria-label": \`Open \${v} in \${rel}\`, onclick: e => e.stopPropagation() }, icon("arrow-right", "sm")))
+    : valueView(v));
 };
 const Pager = g => {
   const n = pages(g);
@@ -3737,13 +4513,19 @@ const ColumnsView = (g, cols) => {
   return h("div", { class: "content", key: "cols", style: "padding:0;overflow:auto" },
     h("div", { class: "table-wrap", key: "ct" },
       h("table", { class: "tbl" },
-        h("thead", null, h("tr", null, h("th", null, "Column"), h("th", null, "Type"), h("th", { class: "hide-sm" }, "Example value"), h("th", { style: "width:7rem" }, "In grid"))),
+        h("thead", null, h("tr", null, h("th", null, "Column"), h("th", null, "Type"), h("th", { class: "hide-sm" }, "Example value"), h("th", { style: "width:6rem", title: "An index makes filtering and sorting by this column fast, and writes slightly slower" }, "Indexed"), h("th", { style: "width:6rem" }, "In grid"), h("th", { class: "w-act" }, h("span", { class: "sr-only" }, "Actions")))),
         h("tbody", null, cols.map(c => h("tr", { key: c.name },
           h("td", null, h("div", { class: "row" }, icon(TYPE_ICON[c.type], "sm muted"), h("span", { class: "mono" }, c.name), c.name === "id" ? Badge("secondary", "primary key") : null)),
           h("td", null, Badge("outline", TYPE_LABEL[c.type])),
           h("td", { class: "hide-sm", title: titleFor(sample(c.name)) }, valueView(sample(c.name))),
-          h("td", null, h("input", { type: "checkbox", class: "switch", checked: !g.hidden.has(c.name), "aria-label": \`Show \${c.name} in grid\`, onchange: () => { g.hidden.has(c.name) ? g.hidden.delete(c.name) : g.hidden.add(c.name); LS.set("hidden." + g.name, [...g.hidden]); render(); } }))))),
-        !cols.length ? h("tbody", null, h("tr", { class: "empty-row" }, h("td", { colspan: 4 }, Empty({ icon: "columns", title: "No columns yet", desc: "Columns are created from the first row you insert, or add them below." })))) : null)),
+          h("td", null, h("input", { type: "checkbox", class: "switch", checked: !!c.indexed, disabled: !studioOk() || !tableInfo(g.name) || c.name === "id" || c.type === "JSON", "aria-label": \`Index \${c.name}\`, onchange: e => setIndexed(g, c, e.target.checked) })),
+          h("td", null, h("input", { type: "checkbox", class: "switch", checked: !g.hidden.has(c.name), "aria-label": \`Show \${c.name} in grid\`, onchange: () => setHidden(g, c.name, !g.hidden.has(c.name)) })),
+          h("td", { class: "w-act" }, c.name === "id" || !studioOk() || !tableInfo(g.name) ? null : Btn({ v: "ghost", size: "xs", sq: true, label: \`\${c.name} actions\`, onclick: e => openMenu(e, () => [
+            { label: "Rename\u2026", icon: "pencil", run: () => renameColumn(g, c) },
+            { label: "Copy name", icon: "copy", run: () => copy(c.name) },
+            { sep: true },
+            { label: "Delete\u2026", icon: "trash", danger: true, run: () => deleteColumn(g, c) }], { align: "end" }) }, icon("more")))))),
+        !cols.length ? h("tbody", null, h("tr", { class: "empty-row" }, h("td", { colspan: 6 }, Empty({ icon: "columns", title: "No columns yet", desc: "Columns are created from the first row you insert, or add them below." })))) : null)),
     studioOk() ? Card({
       key: "add", class: "tight", title: "Add a column", desc: "Existing rows get NULL. A column's type decides how values are stored and filtered.",
       body: h("form", { class: "row wrap", onsubmit: e => { e.preventDefault(); addColumn(g, d); } },
@@ -3802,7 +4584,7 @@ const UsersPage = () => {
       h("div", { class: "row" },
         Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "session", tab: "email" }) }, icon("log-in"), S.session ? "Switch user" : "Sign in as\u2026"),
         Btn({ size: "sm", onclick: () => openDialog({ kind: "addUser", email: "", password: "", meta: "" }) }, icon("plus"), "Add user"))),
-    h("div", { class: "cards" },
+    h("div", { class: "cards slim" },
       Stat({ key: "u1", label: "Total users", value: num(all.length), badge: trend(week, "No new"), title: \`\${plural(week, "sign-up")} this week\`, icon: week ? "trending-up" : null, desc: "Email and anonymous" }),
       Stat({ key: "u2", label: "Email accounts", value: num(email), badge: Badge("outline", all.length ? \`\${Math.round((email / all.length) * 100)}%\` : "0%"), title: "Password sign-in", desc: "Signed up with an email address" }),
       Stat({ key: "u3", label: "Anonymous", value: num(all.length - email), badge: Badge("outline", icon("key"), "keypair"), title: "Ed25519 keypairs", desc: "No email; the key is the identity" }),
@@ -3830,11 +4612,33 @@ const UsersPage = () => {
 };
 const userRowMenu = u => () => [
   { label: "View details", icon: "panel-right", run: () => openUserSheet(u) },
+  { label: "Edit\u2026", icon: "pencil", run: () => openEditUser(u) },
+  u.email ? { label: "Set password\u2026", icon: "lock", run: () => openSetPassword(u) } : null,
+  { label: "Sign out everywhere", icon: "log-out", run: () => signOutUser(u) },
+  { sep: true },
   { label: "Copy id", icon: "copy", run: () => copy(u.id, "User id copied") },
   u.email ? { label: "Copy email", icon: "copy", run: () => copy(u.email, "Email copied") } : null,
   { sep: true },
   { label: "Delete user\u2026", icon: "trash", danger: true, run: () => confirmDeleteUser(u) },
 ];
+const patchUser = async (u, body) => {
+  const r = await api(\`/studio/api/users/\${enc(u.id)}\`, { method: "PATCH", body });
+  if (r.error) return r.error.message;
+  if (S.sheet?.kind === "user" && S.sheet.user.id === u.id) S.sheet.user = r.data;
+  await loadUsers();
+};
+const openEditUser = u => openDialog({ kind: "editUser", user: u, email: u.email || "", role: u.role || "authenticated", meta: pretty((typeof u.meta === "string" ? tryJSON(u.meta).value : u.meta) ?? {}) });
+const openSetPassword = u => openDialog({
+  kind: "prompt", secret: true, title: "Set a new password", desc: \`For \${u.email}. Everywhere they are signed in is signed out.\`, label: "New password", value: "", confirm: "Set password",
+  validate: v => v.length < 6 ? "At least 6 characters" : null,
+  run: async v => { const bad = await patchUser(u, { password: v }); if (bad) return bad; toast.ok("Password changed", { desc: u.email }); },
+});
+const signOutUser = async u => {
+  const r = await api(\`/studio/api/users/\${enc(u.id)}/signout\`, { method: "POST" });
+  if (r.error) { toast.error("Couldn't sign the user out", r.error.message); return; }
+  toast.ok(r.data.sessions ? \`Ended \${plural(r.data.sessions, "session")}\` : "No open sessions", { desc: u.email || shortId(u.id) });
+  if (S.session?.user?.id === u.id) setSession(null);
+};
 const confirmDeleteUser = u => openDialog({
   kind: "confirm", danger: true, title: "Delete this user?",
   desc: \`\${u.email || "This anonymous user"} is removed and every session they have is revoked. Rows they own in your tables are kept.\`,
@@ -3964,6 +4768,7 @@ const curlOf = a => {
 const fetchOf = a => \`const res = await fetch(\${JSON.stringify(ORIGIN + a.path)}, {\\n  method: \${JSON.stringify(a.method)},\\n  headers: \${JSON.stringify({ apikey: "local", ...(a.body.trim() ? { "Content-Type": "application/json" } : {}), ...Object.fromEntries(a.headers.filter(x => x.k.trim()).map(x => [x.k.trim(), x.v])) }, null, 2).replace(/\\n/g, "\\n  ")},\${a.body.trim() && !["GET", "HEAD"].includes(a.method) ? \`\\n  body: JSON.stringify(\${a.body.trim().replace(/\\n/g, "\\n  ")}),\` : ""}\\n});\\nconst json = await res.json();\`;
 const ApiPage = () => {
   const a = S.api;
+  if (a.path === "/rest/v1/" && tableList().length && !a.touched) a.path = \`/rest/v1/\${tableList()[0]}?limit=10\`;
   const bodyCheck = a.body.trim() ? tryJSON(a.body) : null;
   const res = a.res;
   const hdrCount = a.headers.filter(x => x.k.trim()).length;
@@ -3977,9 +4782,9 @@ const ApiPage = () => {
         key: "req", class: "tight", title: "Request",
         action: h("div", { class: "row" }, Btn({ v: "ghost", size: "xs", onclick: () => copy(curlOf(a), "cURL command copied") }, icon("copy"), "cURL"), Btn({ v: "ghost", size: "xs", onclick: () => copy(fetchOf(a), "fetch() snippet copied") }, icon("copy"), "fetch")),
         body: h("div", { style: "display:grid;gap:.75rem" },
-          h("form", { class: "row", onsubmit: e => { e.preventDefault(); sendApi(); } },
+          h("form", { class: "api-form", onsubmit: e => { e.preventDefault(); sendApi(); } },
             Select(a.method, ["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD"], v => { a.method = v; render(); }, { label: "Method", style: "width:6.5rem;flex-shrink:0", class: "mono" }),
-            h("input", { class: "input mono grow", list: "api-paths", value: a.path, placeholder: "/rest/v1/todos?limit=10", "aria-label": "Path", spellcheck: "false", oninput: e => { a.path = e.target.value; } }),
+            h("input", { class: "input mono grow", list: "api-paths", value: a.path, placeholder: "/rest/v1/todos?limit=10", "aria-label": "Path", spellcheck: "false", oninput: e => { a.path = e.target.value; a.touched = true; } }),
             h("datalist", { id: "api-paths" }, paths.map(p => h("option", { key: p, value: p }))),
             Btn({ submit: true, disabled: a.busy, onclick: sendApi, title: \`Send  \${MOD} \u21B5\` }, a.busy ? icon("loader", "spin") : icon("send"), "Send")),
           Tabs([{ id: "body", label: "Body" }, { id: "headers", label: "Headers", count: hdrCount || null }], a.tab, t => { a.tab = t; render(); }, "Request parts"),
@@ -4018,6 +4823,216 @@ const ApiPage = () => {
         h("span", { class: clsx("mono", statusClass(x.s)), style: "font-size:.75rem" }, x.s || "ERR"),
         h("span", { class: "muted hide-sm", style: "font-size:.75rem;width:5rem;text-align:right" }, ago(x.at))))),
     }) : null);
+};
+
+const sqlSelection = () => {
+  const el = document.querySelector("#sql-input");
+  const part = el && el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : "";
+  return part.trim() ? part : S.sql.text;
+};
+const runSql = async (text = sqlSelection(), write = S.sql.write) => {
+  const q = S.sql;
+  if (q.busy || !text.trim()) return;
+  q.busy = true; q.error = null; render();
+  const r = await api("/studio/api/sql", { method: "POST", body: { sql: text, write } });
+  q.busy = false;
+  q.last = text;
+  q.error = r.error ? { message: r.error.message, readonly: !write && /read-only/i.test(r.error.message) } : null;
+  q.res = r.error ? null : r.data;
+  if (!r.error && !/^explain query plan /.test(text)) {
+    q.history = [{ q: text.trim(), at: Date.now() }, ...q.history.filter(x => x.q !== text.trim())].slice(0, 30);
+    LS.set("sqlHistory", q.history);
+    if (write) loadSchema();
+  }
+  render();
+};
+const setSql = text => { S.sql.text = text; LS.set("sqlText", text); render(); setTimeout(() => document.querySelector("#sql-input")?.focus(), 60); };
+const sqlName = t => /^[A-Za-z_]\\w*$/.test(t) ? t : \`"\${t.replace(/"/g, '""')}"\`;
+const sqlCsv = r => [r.columns, ...r.rows].map(row => row.map(csvCell).join(",")).join("\\n");
+const sqlJson = r => pretty(r.rows.map(row => Object.fromEntries(r.columns.map((c, i) => [c, row[i]]))));
+const sqlMarkdown = r => [r.columns, r.columns.map(() => "---"), ...r.rows].map(row => \`| \${row.map(v => (v === null ? "" : cellText(v)).replace(/\\|/g, "\\\\|").replace(/\\r?\\n/g, " ")).join(" | ")} |\`).join("\\n");
+const SQL_WORDS = "select from where and or not in is null like between exists distinct as on join left inner cross group by having order limit offset asc desc union all except intersect with recursive case when then else end insert into values update set delete returning create table index unique view drop alter add column rename to primary key references default if replace conflict do nothing explain query plan pragma cast count sum avg min max coalesce ifnull round length lower upper substr replace strftime date datetime json_extract json_each group_concat vector_distance_cos vector32 text integer real boolean json".split(" ");
+const SQL_KEYS = new Set(SQL_WORDS.slice(0, SQL_WORDS.indexOf("count")));
+const SQL_TOKEN = /(--[^\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$))|('(?:''|[^'])*'?)|("(?:""|[^"])*"?)|\\b(\\d+(?:\\.\\d+)?)\\b|([A-Za-z_]\\w*)/g;
+const hlSql = text => {
+  if (text.length > 50000) return [text];
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(SQL_TOKEN)) {
+    const cls = m[1] ? "sq-c" : m[2] ? "j-s" : m[4] ? "j-n" : m[5] && text[m.index - 1] !== "." && SQL_KEYS.has(m[5].toLowerCase()) ? "sq-k" : null;
+    if (!cls) continue;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(h("span", { class: cls }, m[0]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+};
+const sqlSuggest = (text, pos) => {
+  for (const m of text.matchAll(SQL_TOKEN)) if ((m[1] || m[2]) && m.index < pos && pos <= m.index + m[0].length) return null;
+  const before = text.slice(0, pos);
+  const [, owner, word = ""] = /(?:([A-Za-z_]\\w*)\\.)?([A-Za-z_]\\w*)?$/.exec(before);
+  if (!owner && !word) return null;
+  const table = n => S.schema.find(t => t.name.toLowerCase() === n.toLowerCase());
+  const used = [...text.matchAll(/\\b(?:from|join|update|into)\\s+"?([A-Za-z_]\\w*)"?(?:\\s+(?:as\\s+)?([A-Za-z_]\\w*))?/gi)].map(m => ({ t: table(m[1]), alias: m[2]?.toLowerCase() })).filter(u => u.t);
+  const colsOf = t => t.columns.map(c => ({ label: c.name, kind: t.name }));
+  const tables = S.schema.map(t => ({ label: t.name, kind: "table" }));
+  let list;
+  if (owner) { const t = table(owner) || used.find(u => u.alias === owner.toLowerCase())?.t; list = t ? colsOf(t) : []; }
+  else if (/\\b(?:from|join|into|update|table)\\s+$/i.test(before.slice(0, before.length - word.length))) list = tables;
+  else list = [...used.flatMap(u => colsOf(u.t)), ...tables, ...SQL_WORDS.map(w => ({ label: w, kind: "" })), ...(used.length ? [] : S.schema.flatMap(colsOf))];
+  const w = word.toLowerCase(), seen = new Set();
+  const items = list.filter(x => { const l = x.label.toLowerCase(); if (!l.startsWith(w) || seen.has(l)) return false; seen.add(l); return true; }).slice(0, 8);
+  if (!items.length || items.some(x => x.label.toLowerCase() === w)) return null;
+  return { items, i: 0, from: pos - word.length, to: pos, moved: false };
+};
+const caretRect = (pre, pos) => {
+  const walk = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(), at = 0; n; at += n.length, n = walk.nextNode()) {
+    if (pos > at + n.length) continue;
+    const range = document.createRange();
+    range.setStart(n, Math.max(0, pos - at)); range.collapse(true);
+    return range.getClientRects()[0] || range.getBoundingClientRect();
+  }
+  return null;
+};
+const suggestSql = el => {
+  S.sql.sug = null;
+  const sug = el.selectionStart === el.selectionEnd ? sqlSuggest(el.value, el.selectionStart) : null;
+  render();
+  if (!sug) return;
+  requestAnimationFrame(() => {
+    const wrap = el.closest(".sql-wrap"), r = wrap && caretRect(wrap.querySelector("pre"), sug.from);
+    if (!r || document.activeElement !== el) return;
+    const b = wrap.getBoundingClientRect();
+    sug.x = Math.max(0, Math.min(r.left - b.left - 8, b.width - 210));
+    sug.y = r.bottom - b.top + 4;
+    S.sql.sug = sug;
+    render();
+  });
+};
+const acceptSug = item => {
+  const el = document.querySelector("#sql-input"), sug = S.sql.sug;
+  S.sql.sug = null;
+  el.focus();
+  el.setSelectionRange(sug.from, sug.to);
+  document.execCommand("insertText", false, SQL_WORDS.includes(item.label) ? item.label : sqlName(item.label));
+  S.sql.sug = null;
+  render();
+};
+const toggleComment = el => {
+  const from = el.value.lastIndexOf("\\n", el.selectionStart - 1) + 1;
+  const nl = el.value.indexOf("\\n", el.selectionEnd), to = nl < 0 ? el.value.length : nl;
+  const lines = el.value.slice(from, to).split("\\n"), off = lines.every(l => /^\\s*--/.test(l) || !l.trim());
+  const next = lines.map(l => off ? l.replace(/^(\\s*)-- ?/, "$1") : l.trim() ? "-- " + l : l).join("\\n");
+  el.setSelectionRange(from, to);
+  document.execCommand("insertText", false, next);
+  el.setSelectionRange(from, from + next.length);
+};
+const sqlKey = e => {
+  const q = S.sql, sug = q.sug, mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key === "/") { e.preventDefault(); toggleComment(e.target); return; }
+  if (mod && e.key === " ") { e.preventDefault(); suggestSql(e.target); return; }
+  if (!sug || mod) { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) q.sug = null; return; }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); sug.i = (sug.i + (e.key === "ArrowDown" ? 1 : -1) + sug.items.length) % sug.items.length; sug.moved = true; render(); }
+  else if (e.key === "Tab" && !e.shiftKey || e.key === "Enter" && sug.moved) { e.preventDefault(); e.stopPropagation(); acceptSug(sug.items[sug.i]); }
+  else if (e.key === "Escape") { e.stopPropagation(); q.sug = null; render(); }
+  else if (["ArrowLeft", "ArrowRight", "Home", "End", "Enter"].includes(e.key)) { q.sug = null; render(); }
+};
+const SqlInput = (q, placeholder) => h("div", { class: "sql-wrap", key: "ed" },
+  h("div", { class: "sql-ed" },
+    h("pre", { "aria-hidden": "true" }, hlSql(q.text), "\\n"),
+    h("textarea", { id: "sql-input", spellcheck: "false", autocapitalize: "off", autocomplete: "off", placeholder, value: q.text, "aria-label": "SQL", "aria-autocomplete": "list", "aria-controls": q.sug ? "sql-sug" : null, "aria-activedescendant": q.sug ? "sql-sug-" + q.sug.i : null,
+      oninput: e => { q.text = e.target.value; LS.set("sqlText", q.text); suggestSql(e.target); }, onkeydown: sqlKey, onblur: () => { q.sug = null; render(); }, onmousedown: () => { q.sug = null; } })),
+  q.sug ? h("div", { class: "sug", id: "sql-sug", role: "listbox", "aria-label": "Suggestions", style: \`left:\${q.sug.x}px;top:\${q.sug.y}px\` },
+    q.sug.items.map((x, i) => h("button", { type: "button", key: x.label, id: "sql-sug-" + i, role: "option", tabindex: "-1", "aria-selected": String(i === q.sug.i), onmousedown: e => { e.preventDefault(); acceptSug(x); } }, h("span", { class: "truncate" }, x.label), h("span", null, i === q.sug.i ? "Tab" : x.kind)))) : null);
+const sqlExamples = () => {
+  const t = S.schema.slice().sort((a, b) => b.count - a.count)[0];
+  if (!t) return [["SQLite version", "select sqlite_version() as version"]];
+  const n = sqlName(t.name), group = t.columns.find(c => c.name !== "id" && /status|plan|type|kind|category|role|country|city/i.test(c.name)) || t.columns.find(c => normType(c.type) === "BOOLEAN");
+  const date = t.columns.find(c => /_at$|date/i.test(c.name));
+  return [
+    ["Newest rows", \`select *\\nfrom \${n}\\norder by \${date ? sqlName(date.name) : "rowid"} desc\\nlimit 20\`],
+    group ? [\`Count by \${group.name}\`, \`select \${sqlName(group.name)}, count(*) as rows\\nfrom \${n}\\ngroup by \${sqlName(group.name)}\\norder by rows desc\`] : null,
+    date ? ["Rows per day", \`select date(\${sqlName(date.name)}) as day, count(*) as rows\\nfrom \${n}\\ngroup by day\\norder by day desc\\nlimit 30\`] : null,
+    ["Sign-ups per day", "select date(created) as day, count(*) as users\\nfrom _users\\ngroup by day\\norder by day desc\\nlimit 30"],
+  ].filter(Boolean);
+};
+const saveQuery = () => {
+  const q = S.sql, text = q.text.trim();
+  openDialog({ kind: "prompt", title: "Save this query", desc: "Kept in this browser.", label: "Name", value: "", confirm: "Save query", validate: v => q.saved.some(x => x.name === v) ? "A query with this name exists." : null,
+    run: v => { q.saved = [...q.saved, { name: v, q: text }]; LS.set("sqlSaved", q.saved); toast.ok(\`Query \u201C\${v}\u201D saved\`); } });
+};
+const savedMenu = () => {
+  const q = S.sql, active = q.saved.find(x => x.q === q.text.trim());
+  return [
+    { heading: true, label: q.saved.length ? "Saved queries" : "No saved queries yet" },
+    ...q.saved.map(x => ({ label: x.name, checked: x === active, run: () => setSql(x.q) })),
+    { sep: true },
+    active ? { label: \`Delete \u201C\${active.name}\u201D\`, icon: "trash", danger: true, run: () => { const old = q.saved; q.saved = q.saved.filter(x => x !== active); LS.set("sqlSaved", q.saved); toast.ok(\`Query \u201C\${active.name}\u201D deleted\`, { action: { label: "Undo", run: () => { q.saved = old; LS.set("sqlSaved", old); render(); } } }); } }
+      : { label: "Save current query\u2026", icon: "plus", disabled: !q.text.trim(), run: saveQuery },
+  ];
+};
+const SqlPage = () => {
+  const q = S.sql, r = q.res;
+  const locked = S.schemaState === "locked";
+  const tables = tableList();
+  return h("div", { class: "content", key: "p-sql" },
+    h("div", { class: "page-head" },
+      h("div", null, h("h1", null, "SQL Editor"), h("p", null, "Runs directly on the database as admin. Hooks and realtime do not see these changes.")),
+      h("div", { class: "row" }, Btn({ v: "outline", size: "sm", disabled: locked, onclick: e => openMenu(e, savedMenu, { align: "end" }) }, icon("bookmark"), "Saved", icon("chevron-down", "sm")),
+      Btn({ v: "outline", size: "sm", disabled: !tables.length, onclick: e => openMenu(e, () => [{ heading: true, label: "Start from a table" }, ...tables.map(t => ({ label: t, icon: "table", run: () => setSql(\`select * from \${sqlName(t)} limit 100\`) }))], { align: "end" }) }, icon("table"), "Tables", icon("chevron-down", "sm")))),
+    locked ? LockedCard("Running SQL") : Card({
+      key: "sql-in", class: "tight",
+      body: h("div", { style: "display:grid;gap:.75rem" },
+        SqlInput(q, \`select * from \${tables[0] ? sqlName(tables[0]) : "todos"} limit 100\`),
+        !q.text.trim() ? h("div", { class: "row wrap", key: "ex", style: "gap:.375rem" }, h("span", { class: "hint" }, "Try:"), sqlExamples().map(([label, sql]) => Btn({ key: label, v: "outline", size: "xs", onclick: () => setSql(sql) }, label))) : null,
+        h("div", { class: "row wrap" },
+          h("label", { class: "row grow", style: "font-size:.875rem;cursor:pointer" },
+            h("input", { type: "checkbox", class: "checkbox", checked: q.write, onchange: e => { q.write = e.target.checked; render(); } }), "Allow writes",
+            h("span", { class: "hint hide-sm" }, q.write ? "Statements can change and delete data" : "Read-only. Select part of the text to run just that part")),
+          Btn({ v: "outline", disabled: q.busy || !q.text.trim(), onclick: () => runSql(\`explain query plan \${sqlSelection()}\`, false), title: "Show how SQLite would run this, for example whether it uses an index" }, "Explain"),
+          Btn({ submit: true, disabled: q.busy || !q.text.trim(), onclick: () => runSql(), title: \`Run  \${MOD} \u21B5\` }, q.busy ? icon("loader", "spin") : icon("play"), "Run"))),
+    }),
+    q.error ? Alert("error", q.error.readonly ? "This statement changes data" : "The query failed", q.error.message,
+      q.error.readonly ? Btn({ v: "outline", size: "sm", title: "Allows writes for this run only", onclick: () => runSql(q.last, true) }, "Allow writes and run") : null) : null,
+    r ? Card({
+      key: "sql-out", class: "tight", title: r.columns.length ? plural(r.rowCount, "row") : "Done",
+      desc: [r.rowsAffected ? \`\${plural(r.rowsAffected, "row")} changed\` : null, r.truncated ? \`showing the first \${num(r.rows.length)}\` : null, \`\${r.ms} ms\`].filter(Boolean).join(" \xB7 "),
+      action: r.rows.length ? h("div", { class: "row" },
+        Btn({ v: "ghost", size: "xs", onclick: e => openMenu(e, () => [["CSV", sqlCsv], ["JSON", sqlJson], ["Markdown table", sqlMarkdown]].map(([n, f]) => ({ label: \`Copy as \${n}\`, icon: "copy", run: () => copy(f(r), \`Result copied as \${n}\`) })), { align: "end" }) }, icon("copy"), "Copy", icon("chevron-down", "sm")),
+        Btn({ v: "ghost", size: "xs", onclick: e => openMenu(e, () => [["CSV", "csv", "text/csv", sqlCsv], ["JSON", "json", "application/json", sqlJson]].map(([n, ext, type, f]) => ({ label: \`Download \${n}\`, icon: "download", run: () => download(\`busybase-query-\${stampName()}.\${ext}\`, f(r), type) })), { align: "end" }) }, icon("download"), "Download", icon("chevron-down", "sm"))) : null,
+      body: r.rows.length ? h("div", { class: "table-wrap", style: "max-height:32rem", tabindex: "0", "aria-label": "Query result" },
+        h("table", { class: "tbl" },
+          h("thead", null, h("tr", null, r.columns.map((c, i) => h("th", { key: i, scope: "col", class: typeof r.rows.find(row => row[i] !== null)?.[i] === "number" ? "num" : null }, c)))),
+          h("tbody", null, r.rows.map((row, i) => h("tr", { key: i }, row.map((v, j) => h("td", { key: j, class: clsx("mono", typeof v === "number" && "num"), title: v === null ? null : cellText(v).slice(0, 500) }, v === null ? h("span", { class: "muted" }, "NULL") : cellText(v).slice(0, 300)))))))) 
+        : h("p", { class: "muted" }, r.columns.length ? "The query returned no rows." : \`\${plural(r.statements, "statement")} ran.\`),
+    }) : null,
+    q.history.length && !locked ? Card({
+      key: "sql-hist", class: "tight", title: "History", desc: "Queries that ran, kept in this browser.",
+      action: Btn({ v: "ghost", size: "sm", onclick: () => { q.history = []; LS.set("sqlHistory", []); render(); } }, "Clear"),
+      body: h("div", { class: "table-wrap", style: "max-height:16rem" }, q.history.map((x, i) => h("div", { key: "sh" + i, class: "list-row clickable", role: "button", tabindex: "0", onclick: () => setSql(x.q), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); setSql(x.q); } } },
+        h("span", { class: "mono truncate grow", style: "font-size:.8125rem" }, x.q.replace(/\\s+/g, " ")),
+        h("span", { class: "muted hide-sm", style: "font-size:.75rem" }, ago(x.at))))),
+    }) : null);
+};
+const fetchTypes = async () => {
+  try {
+    const r = await fetch(withStudio("/studio/api/types"));
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || \`HTTP \${r.status}\`);
+    return await r.text();
+  } catch (e) { toast.error("Could not generate types", e.message); return null; }
+};
+const copyTypes = async () => { const t = await fetchTypes(); if (t) copy(t, "TypeScript types copied"); };
+const downloadBackup = () => {
+  if (S.schemaState === "locked") { toast.error("Studio API is locked", "Add your studio token in Settings first."); return; }
+  const a = document.createElement("a");
+  a.href = withStudio("/studio/api/backup");
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast.ok("Backup started", { desc: "The file holds password hashes, so keep it private." });
 };
 
 const LogsPage = () => {
@@ -4096,6 +5111,12 @@ const SettingsPage = () => {
         action: Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "shortcuts" }) }, icon("keyboard"), "Show shortcuts"),
       }),
       Card({
+        key: "data", title: "Database", desc: "Generate TypeScript types from your tables, or save a consistent copy of the whole database while it runs.",
+        action: h("div", { class: "row wrap" },
+          Btn({ v: "outline", size: "sm", onclick: copyTypes }, icon("braces"), "Copy types"),
+          Btn({ v: "outline", size: "sm", onclick: downloadBackup }, icon("download"), "Backup")),
+      }),
+      Card({
         key: "reset", title: "Reset", desc: "Clears theme, column widths, hidden columns, history and other GUI preferences in this browser. Your session and keypair are kept.",
         action: Btn({ v: "outline", size: "sm", onclick: () => openDialog({ kind: "confirm", danger: true, title: "Reset GUI preferences?", desc: "The page reloads with default settings.", confirm: "Reset", run: () => { Object.keys(localStorage).filter(k => k.startsWith("bb.")).forEach(k => localStorage.removeItem(k)); location.reload(); } }) }, "Reset preferences"),
       })));
@@ -4110,7 +5131,7 @@ const saveToken = () => {
 
 const place = (el, o) => {
   if (!el || !el.isConnected) return;
-  const a = o.anchor?.isConnected ? o.anchor.getBoundingClientRect() : null;
+  const a = o.point ? { left: o.point.x, right: o.point.x, top: o.point.y - 4, bottom: o.point.y - 4 } : o.anchor?.isConnected ? o.anchor.getBoundingClientRect() : null;
   const r = a || { left: innerWidth / 2 - el.offsetWidth / 2, right: innerWidth / 2 + el.offsetWidth / 2, top: innerHeight * 0.2, bottom: innerHeight * 0.2 };
   const w = el.offsetWidth, ht = el.offsetHeight, m = 8;
   let left = o.align === "end" ? r.right - w : r.left;
@@ -4133,9 +5154,9 @@ const refocus = el => requestAnimationFrame(() => {
 const openMenu = (e, items, o = {}) => {
   e?.stopPropagation?.();
   const anchor = e?.currentTarget instanceof Element ? e.currentTarget : null;
-  if (S.menu && anchor && S.menu.anchor === anchor) { closeMenu(); return; }
+  if (S.menu && anchor && S.menu.anchor === anchor && !o.point) { closeMenu(); return; }
   S.menuAnchor = anchor;
-  S.menu = { items, anchor, align: o.align || "start", side: o.side || "bottom" };
+  S.menu = { items, anchor, align: o.align || "start", side: o.side || "bottom", point: o.point, at: performance.now() };
   S.popover = null;
   render();
 };
@@ -4232,7 +5253,8 @@ const PopoverView = () => {
           Select(f.op, ops.map(o => ({ value: o, label: opInfo(o).label })), v => { f.op = v; if (v === "is" && !["null", "true", "false"].includes(f.val)) f.val = "null"; render(); }, { size: "sm", label: "Operator", style: "width:9.5rem;flex-shrink:0" }),
           f.op === "is" ? Select(f.val || "null", ["null", "true", "false"], v => { f.val = v; render(); }, { size: "sm", label: "Value", class: "grow" })
             : t === "BOOLEAN" ? Select(f.val || "true", ["true", "false"], v => { f.val = v; render(); }, { size: "sm", label: "Value", class: "grow" })
-            : h("input", { class: "input sm grow mono", style: "min-width:6rem", value: f.val, placeholder: f.op === "in" ? "a, b, c" : f.op === "like" ? "a*b" : "value", "aria-label": "Value", inputmode: isNum({ type: t }) && f.op !== "in" ? "decimal" : null, oninput: e => { f.val = e.target.value; }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); applyFilters(p); } } }),
+            : h("input", { class: "input sm grow mono", style: "min-width:6rem", list: "fv" + i, value: f.val, placeholder: f.op === "in" ? "a, b, c" : f.op === "like" ? "a*b" : "value", "aria-label": "Value", inputmode: isNum({ type: t }) && f.op !== "in" ? "decimal" : null, oninput: e => { f.val = e.target.value; }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); applyFilters(p); } } }),
+          f.op === "is" || t === "BOOLEAN" || t === "JSON" ? null : h("datalist", { id: "fv" + i }, [...new Set(g.rows.map(r => r[f.col]).filter(v => v != null && String(v).length < 60).map(String))].slice(0, 30).map(v => h("option", { key: v, value: v }))),
           Btn({ v: "ghost", size: "sm", sq: true, label: "Remove filter", onclick: () => { p.draft.splice(i, 1); render(); } }, icon("x")));
       }),
       h("div", { class: "row", style: "justify-content:space-between;padding-top:.25rem" },
@@ -4243,6 +5265,7 @@ const PopoverView = () => {
 };
 
 const openDialog = d => {
+  if (d.mustChange && d.initial === undefined) d.initial = d.value;
   if (!S.dialog) S.dialogReturn = document.activeElement;
   S.dialog = d;
   S.menu = null;
@@ -4255,6 +5278,61 @@ const closeDialog = () => {
   S.dialog = null;
   render();
   refocus(S.dialogReturn);
+};
+const dialogHasInput = d => d.kind === "createTable" ? !!d.name.trim() || d.cols.some(c => c.name.trim())
+  : d.kind === "addUser" ? !!(d.email.trim() || d.password || d.meta.trim())
+  : d.kind === "editUser" ? d.touched
+  : d.kind === "import" ? !!d.rows : false;
+const leaveDialog = () => {
+  const d = S.dialog;
+  if (!d || d.busy) return;
+  closeDialog();
+  if (dialogHasInput(d)) toast("Closed without saving", { action: { label: "Reopen", run: () => openDialog(d) } });
+};
+const generatePassword = () => [...crypto.getRandomValues(new Uint8Array(18))].map(b => "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_.!~+=@"[b % 64]).join("");
+const PasswordInput = (d, key) => h("div", { class: "row", style: "gap:.375rem" },
+  h("div", { class: "input-wrap grow" }, icon("lock"), h("input", { class: "input has-end", type: d.show ? "text" : "password", autocomplete: "new-password", "aria-label": "Password", value: d[key], oninput: e => { d[key] = e.target.value; render(); } }),
+    h("button", { type: "button", class: "btn ghost xs sq input-end", "aria-label": d.show ? "Hide password" : "Show password", onclick: () => { d.show = !d.show; render(); } }, icon(d.show ? "eye-off" : "eye"))),
+  Btn({ v: "outline", title: "Fill in a random password and copy it", onclick: () => { d[key] = generatePassword(); d.show = true; copy(d[key], "Password copied"); } }, "Generate"));
+const PromptDialog = d => {
+  const read = () => {
+    const v = d.secret ? d.value : d.value.trim(), err = v && v !== d.initial ? d.validate?.(v) : null;
+    return { v, err, can: v && v !== d.initial && !err && !d.busy };
+  };
+  const { err, can } = read();
+  const submit = () => { const now = read(); if (now.can) busyRun(d, async () => { const bad = await d.run(now.v, d.check?.value); if (bad) { d.error = bad; return; } if (S.dialog === d) closeDialog(); }); };
+  return dialogShell(d, { title: d.title, desc: d.desc },
+    h("form", { style: "display:grid;gap:1rem", onsubmit: e => { e.preventDefault(); submit(); } },
+      h("div", { class: "field" }, h("label", { class: "label", for: "prompt-in" }, d.label),
+        d.secret ? PasswordInput(d, "value") : h("input", { id: "prompt-in", class: clsx("input", d.mono && "mono"), value: d.value, autocomplete: "off", spellcheck: "false", "aria-invalid": err ? "true" : null, onmount: el => el.select(), oninput: e => { d.value = e.target.value; render(); } }),
+        err ? h("span", { class: "field-error" }, err) : null),
+      d.check ? h("label", { class: "row", style: "font-size:.875rem" }, h("input", { type: "checkbox", class: "checkbox", checked: d.check.value, onchange: e => { d.check.value = e.target.checked; render(); } }), d.check.label) : null,
+      d.error ? Alert("error", "That didn't work", d.error) : null,
+      h("div", { class: "dialog-footer" },
+        h("button", { type: "button", class: "btn outline", onclick: closeDialog }, "Cancel"),
+        Btn({ submit: true, disabled: !can, onclick: submit }, d.busy ? icon("loader", "spin") : null, d.confirm))));
+};
+const EditUserDialog = d => {
+  const meta = tryJSON(d.meta.trim() || "{}");
+  const metaErr = !meta.ok ? "Invalid JSON" : !meta.value || typeof meta.value !== "object" || Array.isArray(meta.value) ? "Must be a JSON object" : null;
+  const roleErr = /^[\\w-]{1,64}$/.test(d.role) ? null : "Letters, digits, _ and - only";
+  const email = d.email.trim(), can = d.touched && !metaErr && !roleErr && (!d.user.email || /\\S+@\\S+/.test(email)) && !d.busy;
+  const set = k => e => { d[k] = e.target.value; d.touched = true; render(); };
+  const submit = () => busyRun(d, async () => {
+    const bad = await patchUser(d.user, { ...(d.user.email && email !== d.user.email ? { email } : {}), role: d.role, data: meta.value });
+    if (bad) { d.error = bad; return; }
+    toast.ok("User saved", { desc: email || shortId(d.user.id) });
+    closeDialog();
+  });
+  return dialogShell(d, { title: "Edit user", desc: "Changes apply to their next request. They stay signed in." },
+    h("form", { style: "display:grid;gap:1rem", onsubmit: e => { e.preventDefault(); if (can) submit(); } },
+      d.user.email ? h("label", { class: "field" }, h("span", { class: "label" }, "Email"), h("input", { class: "input", type: "email", autocomplete: "off", value: d.email, oninput: set("email") })) : null,
+      h("label", { class: "field" }, h("span", { class: "label" }, "Role"), h("input", { class: "input mono", autocomplete: "off", spellcheck: "false", value: d.role, "aria-invalid": roleErr ? "true" : null, oninput: set("role") }), h("span", { class: roleErr ? "field-error" : "hint" }, roleErr || "Your hooks can read it as user.role")),
+      h("label", { class: "field" }, h("span", { class: "label" }, "User metadata"), h("textarea", { class: "textarea mono", rows: 6, spellcheck: "false", value: d.meta, "aria-invalid": metaErr ? "true" : null, oninput: set("meta") }), metaErr ? h("span", { class: "field-error" }, metaErr) : null),
+      d.error ? Alert("error", "Couldn't save the user", d.error) : null,
+      h("div", { class: "dialog-footer" },
+        h("button", { type: "button", class: "btn outline", onclick: closeDialog }, "Cancel"),
+        Btn({ submit: true, disabled: !can, onclick: submit }, d.busy ? icon("loader", "spin") : null, "Save"))));
 };
 const dialogShell = (d, o, ...kids) => h("div", {
   class: clsx("dialog", o.wide && "wide"), key: "dialog:" + d.kind, role: o.alert ? "alertdialog" : "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title",
@@ -4362,37 +5440,49 @@ const AddColumnDialog = d => {
 };
 
 const openImport = (g, file) => {
-  const d = { kind: "import", g, mode: "insert", rows: null, cols: [], error: "", busy: false, done: 0 };
+  const d = { kind: "import", g, name: "", mode: "insert", rows: null, cols: [], error: "", busy: false, done: 0 };
   openDialog(d);
   if (file) readImport(d, file);
 };
+const openImportNew = () => openImport(null);
 const readImport = async (d, file) => {
-  d.fileName = file.name;
-  d.error = "";
-  d.rows = null;
-  render();
   let text;
   try { text = await file.text(); } catch (e) { d.error = "Couldn't read the file: " + e.message; render(); return; }
-  const types = Object.fromEntries(columnsOf(d.g.name).map(c => [c.name, c.type]));
+  if (!d.g && !d.name.trim()) { const n = columnNames([file.name.replace(/\\.\\w+$/, "")])[0]; d.name = userTable(n) ? n : "imported"; }
+  d.pasting = false;
+  parseImport(d, text, file.name);
+};
+const parseImport = (d, text, fileName) => {
+  d.fileName = fileName;
+  d.error = "";
+  d.rows = null;
+  d.done = 0;
+  d.renamed = [];
+  render();
+  const types = d.g ? Object.fromEntries(columnsOf(d.g.name).map(c => [c.name, c.type])) : {};
   let rows;
   const t = text.trim();
-  if (/\\.json$/i.test(file.name) || t.startsWith("[") || t.startsWith("{")) {
-    const j = tryJSON(t);
-    if (!j.ok) { d.error = "Invalid JSON \u2014 " + j.error; render(); return; }
+  if (!t) { if (fileName) d.error = "The file is empty."; render(); return; }
+  if (/\\.(json|ndjson|jsonl)$/i.test(fileName || "") || t.startsWith("[") || t.startsWith("{")) {
+    let j = tryJSON(t);
+    if (!j.ok && t.startsWith("{") && t.includes("\\n")) {
+      const lines = t.split(/\\r?\\n/).filter(l => l.trim()).map(tryJSON), at = lines.findIndex(l => !l.ok);
+      j = at < 0 ? { ok: true, value: lines.map(l => l.value) } : { ok: false, error: \`line \${at + 1}: \${lines[at].error}\` };
+    }
+    if (!j.ok) { d.error = "Invalid JSON: " + j.error; render(); return; }
     const v = Array.isArray(j.value) ? j.value : Array.isArray(j.value?.data) ? j.value.data : [j.value];
     if (!v.every(x => x && typeof x === "object" && !Array.isArray(x))) { d.error = "Expected an array of objects."; render(); return; }
-    rows = v.map(r => Object.fromEntries(Object.entries(r).map(([k, x]) => [k, typeof x === "string" && types[k] && types[k] !== "TEXT" ? coerceImported(x, types[k]) : x])));
+    const keys = [...new Set(v.flatMap(r => Object.keys(r)))];
+    const names = Object.fromEntries(alignNames(columnNames(keys), types).map((n, i) => [keys[i], n]));
+    d.renamed = Object.entries(names).filter(([a, b]) => a !== b);
+    rows = v.map(r => Object.fromEntries(Object.entries(r).map(([k, x]) => [names[k], typeof x === "string" && types[names[k]] && types[names[k]] !== "TEXT" ? coerceImported(x, types[names[k]]) : x])));
   } else {
-    const p = parseCSV(text);
-    if (!p.cols.length) { d.error = "The file is empty."; render(); return; }
-    const bad = p.cols.find(c => !isIdent(c));
-    if (bad !== undefined) { d.error = \`Column \u201C\${bad}\u201D isn't a valid name. Use letters, digits and underscores.\`; render(); return; }
-    rows = p.rows.map(r => Object.fromEntries(Object.entries(r).map(([k, x]) => [k, coerceImported(x, types[k])])));
+    const p = parseCSV(text, types);
+    rows = p.rows;
+    d.renamed = p.renamed;
   }
-  if (!rows.length) { d.error = "No rows found in the file."; render(); return; }
+  if (!rows.length) { d.error = "No rows found. A CSV needs a header row and at least one row below it."; render(); return; }
   const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
-  const badCol = cols.find(c => !isIdent(c));
-  if (badCol !== undefined) { d.error = \`Field \u201C\${badCol}\u201D isn't a valid column name.\`; render(); return; }
   d.rows = rows;
   d.cols = cols;
   d.newCols = cols.filter(c => !types[c]);
@@ -4401,7 +5491,7 @@ const readImport = async (d, file) => {
   render();
 };
 const runImport = d => busyRun(d, async () => {
-  const g = d.g;
+  const g = d.g || grid(d.name.trim());
   d.done = 0;
   const prefer = d.mode === "upsert" ? "return=minimal,resolution=merge-duplicates" : "return=minimal";
   for (let i = 0; i < d.rows.length; i += 500) {
@@ -4411,12 +5501,14 @@ const runImport = d => busyRun(d, async () => {
     d.done += chunk.length;
     render();
   }
-  toast.ok(\`Imported \${plural(d.done, "row")} into \${g.name}\`, { desc: d.fileName });
+  toast.ok(\`Imported \${plural(d.done, "row")} into \${g.name}\`, { desc: d.fileName || "Pasted text" });
   closeDialog();
+  if (!d.g) { await loadSchema(); go(tableHash(g.name)); return; }
   await loadGrid(g, { silent: true });
   await loadSchema();
 });
 const ImportDialog = d => {
+  const nameErr = d.g ? null : tableNameError(d.name.trim());
   const pick = e => { const f = e.target.files?.[0]; if (f) readImport(d, f); };
   const drop = h("label", {
     class: clsx("drop", d.over && "over"), key: "drop",
@@ -4425,29 +5517,32 @@ const ImportDialog = d => {
     ondrop: e => { e.preventDefault(); d.over = false; const f = e.dataTransfer?.files?.[0]; if (f) readImport(d, f); },
   },
     icon("upload", "lg"),
-    h("b", { style: "color:var(--foreground);font-weight:500" }, d.fileName ? d.fileName : "Drop a CSV or JSON file, or click to browse"),
-    h("span", null, d.fileName ? "Click to choose a different file" : "CSV needs a header row. JSON should be an array of objects."),
-    h("input", { type: "file", accept: ".csv,.json,text/csv,application/json", class: "sr-only", onchange: pick }));
+    h("b", { style: "color:var(--foreground);font-weight:500" }, d.fileName ? d.fileName : "Drop a CSV, JSON or NDJSON file, or click to browse"),
+    h("span", null, d.fileName ? "Click to choose a different file" : "CSV needs a header row; commas, semicolons, tabs and | all work."),
+    h("input", { type: "file", accept: ".csv,.tsv,.txt,.json,.ndjson,.jsonl,text/csv,application/json", class: "sr-only", onchange: pick }));
   const preview = d.rows ? d.rows.slice(0, 5) : [];
   const pc = d.cols.slice(0, 8);
-  return dialogShell(d, { title: \`Import into \${d.g.name}\`, desc: "Rows are inserted in batches of 500. New fields become new columns.", wide: true },
-    drop,
+  return dialogShell(d, { title: d.g ? \`Import into \${d.g.name}\` : "Import as a new table", desc: d.g ? "Rows are inserted in batches of 500. New fields become new columns." : "Column types come from the values. Numbers with leading zeros, such as postcodes, stay text.", wide: true },
+    d.g ? null : h("label", { class: "field", key: "tn" }, h("span", { class: "label" }, "Table name"), h("input", { class: "input mono", value: d.name, placeholder: "customers", autocomplete: "off", spellcheck: "false", "aria-invalid": nameErr ? "true" : null, oninput: e => { d.name = e.target.value; render(); } }), nameErr ? h("span", { class: "field-error" }, nameErr) : null),
+    d.pasting ? h("textarea", { class: "textarea mono", key: "paste", rows: 7, spellcheck: "false", "aria-label": "Rows to import", placeholder: "Paste cells from a spreadsheet, CSV or JSON", value: d.text || "", onmount: el => el.focus(), oninput: e => { d.text = e.target.value; parseImport(d, d.text, ""); } }) : drop,
+    h("div", { key: "pt" }, Btn({ v: "link", size: "xs", onclick: () => { d.pasting = !d.pasting; d.rows = null; d.error = ""; d.fileName = ""; render(); } }, d.pasting ? "Choose a file instead" : "Paste text instead")),
     d.rows ? h("div", { style: "display:grid;gap:.75rem", key: "pv" },
       h("div", { class: "row wrap", style: "justify-content:space-between" },
         h("span", { class: "label" }, plural(d.rows.length, "row"), " \xB7 ", plural(d.cols.length, "column")),
-        d.newCols.length ? Badge("info", \`\${d.newCols.length} new column\${d.newCols.length === 1 ? "" : "s"}\`) : null),
+        d.g && d.newCols.length ? Badge("info", \`\${d.newCols.length} new column\${d.newCols.length === 1 ? "" : "s"}\`) : null),
+      d.renamed.length ? h("p", { class: "hint" }, "Renamed to valid column names: ", d.renamed.slice(0, 6).map(([a, b], i) => [i ? ", " : "", \`\${a || "(blank)"} \u2192 \`, h("span", { class: "mono" }, b)]), d.renamed.length > 6 ? \` and \${d.renamed.length - 6} more\` : "") : null,
       h("div", { class: "table-wrap", style: "max-height:14rem" },
         h("table", { class: "tbl" },
-          h("thead", null, h("tr", null, pc.map(c => h("th", { key: c }, h("span", { class: "row", style: "gap:.25rem" }, c, d.newCols.includes(c) ? Badge("info", "new") : null))), d.cols.length > 8 ? h("th", null, \`+\${d.cols.length - 8}\`) : null)),
+          h("thead", null, h("tr", null, pc.map(c => h("th", { key: c }, h("span", { class: "row", style: "gap:.25rem" }, c, d.g && d.newCols.includes(c) ? Badge("info", "new") : null))), d.cols.length > 8 ? h("th", null, \`+\${d.cols.length - 8}\`) : null)),
           h("tbody", null, preview.map((r, i) => h("tr", { key: i }, pc.map(c => h("td", { key: c, title: titleFor(r[c]) }, valueView(r[c]))), d.cols.length > 8 ? h("td", null) : null))))),
       h("div", { class: "row wrap", style: "justify-content:space-between" },
-        Toggle([{ id: "insert", label: "Insert new rows" }, { id: "upsert", label: "Upsert by id", title: d.hasId ? "Rows whose id exists are updated" : "Needs an id column" }], d.mode, m => { if (m === "upsert" && !d.hasId) return; d.mode = m; render(); }, { size: "sm", label: "Import mode" }),
-        h("span", { class: "hint" }, d.mode === "upsert" ? "Existing ids are updated, others inserted." : d.hasId ? "Rows with an existing id will fail." : "Each row gets a new UUID.")),
+        !d.g ? null : Toggle([{ id: "insert", label: "Insert new rows" }, { id: "upsert", label: "Upsert by id", title: d.hasId ? "Rows whose id exists are updated" : "Needs an id column" }], d.mode, m => { if (m === "upsert" && !d.hasId) return; d.mode = m; render(); }, { size: "sm", label: "Import mode" }),
+        h("span", { class: "hint" }, d.mode === "upsert" ? "Existing ids are updated, others inserted." : d.hasId && !d.g ? "Ids come from the file." : d.hasId ? "Rows with an existing id will fail." : "Each row gets a new UUID.")),
       d.busy || d.done ? h("div", { style: "display:grid;gap:.375rem" }, h("div", { class: "progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(d.rows.length), "aria-valuenow": String(d.done) }, h("i", { style: \`width:\${(d.done / d.rows.length) * 100}%\` })), h("span", { class: "hint" }, \`\${num(d.done)} of \${num(d.rows.length)}\`)) : null) : null,
     d.error ? Alert("error", "Import problem", d.error) : null,
     h("div", { class: "dialog-footer" },
       h("button", { type: "button", class: "btn outline", onclick: closeDialog }, "Cancel"),
-      Btn({ submit: true, disabled: !d.rows || d.busy, onclick: () => runImport(d) }, d.busy ? icon("loader", "spin") : icon("upload"), d.rows ? \`Import \${plural(d.rows.length, "row")}\` : "Import")));
+      Btn({ submit: true, disabled: !d.rows || d.busy || (!d.g && (!d.name.trim() || !!nameErr)), onclick: () => runImport(d) }, d.busy ? icon("loader", "spin") : icon("upload"), d.rows ? \`Import \${plural(d.rows.length, "row")}\` : "Import")));
 };
 
 const AddUserDialog = d => {
@@ -4466,9 +5561,8 @@ const AddUserDialog = d => {
   return dialogShell(d, { title: "Add user", desc: "Creates an email account, exactly as a sign-up would. Your own session is unchanged." },
     h("form", { style: "display:grid;gap:1rem", onsubmit: e => { e.preventDefault(); if (can) submit(); } },
       h("label", { class: "field" }, h("span", { class: "label" }, "Email"), h("input", { class: "input", type: "email", autocomplete: "off", value: d.email, placeholder: "user@example.com", oninput: e => { d.email = e.target.value; render(); } })),
-      h("label", { class: "field" }, h("span", { class: "label" }, "Password"),
-        h("div", { class: "input-wrap" }, icon("lock"), h("input", { class: "input has-end", type: d.show ? "text" : "password", autocomplete: "new-password", value: d.password, oninput: e => { d.password = e.target.value; render(); } }),
-          h("button", { type: "button", class: "btn ghost xs sq input-end", "aria-label": d.show ? "Hide password" : "Show password", onclick: () => { d.show = !d.show; render(); } }, icon(d.show ? "eye-off" : "eye"))),
+      h("div", { class: "field" }, h("span", { class: "label" }, "Password"),
+        PasswordInput(d, "password"),
         d.password && d.password.length < 6 ? h("span", { class: "field-error" }, "At least 6 characters") : null),
       h("label", { class: "field" }, h("span", { class: "label" }, "User metadata ", h("span", { class: "muted", style: "font-weight:400" }, "optional")),
         h("textarea", { class: "textarea mono", rows: 3, value: d.meta, placeholder: '{ "name": "Ada" }', "aria-invalid": metaErr ? "true" : null, oninput: e => { d.meta = e.target.value; render(); } }),
@@ -4537,9 +5631,10 @@ const SessionDialog = d => {
 };
 
 const SHORTCUTS = [
-  ["General", [[[MOD, "K"], "Search tables, pages and actions"], [[MOD, "B"], "Toggle sidebar"], [["?"], "Show shortcuts"], [["/"], "Focus search"], [["Esc"], "Close the topmost panel"], [[MOD, "\u21B5"], "Submit the open form, or send in API Explorer"]]],
-  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
-  ["Table editor", [[["N"], "Add row"], [["R"], "Refresh"], [["F"], "Filters"], [["["], "Previous page"], [["]"], "Next page"], [["\u2191", "\u2193", "\u2190", "\u2192"], "Move between cells"], [["\u21B5"], "Edit cell (or type to start)"], [["\u21E7", "\u21B5"], "Open the row"], [["Space"], "Select row (\u21E7 for a range)"], [["Del"], "Delete row"], [[MOD, "C"], "Copy cell"]]],
+  ["General", [[[MOD, "K"], "Search tables, pages and actions"], [[MOD, "B"], "Toggle sidebar"], [["?"], "Show shortcuts"], [["/"], "Focus search"], [["Esc"], "Close the topmost panel"], [[MOD, "Z"], "Undo the last edit"], [[MOD, "\u21B5"], "Submit the open form, or send in API Explorer"]]],
+  ["Go to", [[["G", "O"], "Overview"], [["G", "U"], "Users"], [["G", "R"], "Realtime"], [["G", "Q"], "SQL Editor"], [["G", "A"], "API Explorer"], [["G", "L"], "Request log"], [["G", "S"], "Settings"]]],
+  ["Table editor", [[["N"], "Add row"], [["R"], "Refresh"], [["F"], "Filters"], [["["], "Previous page"], [["]"], "Next page"], [["\u2191", "\u2193", "\u2190", "\u2192"], "Move between cells"], [["\u21B5"], "Edit cell (or type to start)"], [["\u21E7", "\u21B5"], "Open the row"], [["Space"], "Select row (\u21E7 for a range)"], [[MOD, "A"], "Select the page"], [["Del"], "Set cell to NULL, or delete selected rows"], [[MOD, "Del"], "Delete row"], [[MOD, "C"], "Copy cell"], [[MOD, "V"], "Paste cells from a spreadsheet"]]],
+  ["SQL Editor", [[["Tab"], "Take the suggestion"], [[MOD, "Space"], "Show suggestions"], [[MOD, "/"], "Comment or uncomment"], [[MOD, "\u21B5"], "Run"]]],
   ["While editing a cell", [[["\u21B5"], "Save and move down"], [["Tab"], "Save and move right"], [["Esc"], "Cancel"]]],
 ];
 const ShortcutsDialog = d => dialogShell(d, { title: "Keyboard shortcuts", wide: true },
@@ -4550,6 +5645,8 @@ const DialogView = () => {
   const d = S.dialog;
   switch (d.kind) {
     case "confirm": return ConfirmDialog(d);
+    case "prompt": return PromptDialog(d);
+    case "editUser": return EditUserDialog(d);
     case "createTable": return CreateTableDialog(d);
     case "addColumn": return AddColumnDialog(d);
     case "import": return ImportDialog(d);
@@ -4582,6 +5679,22 @@ const closeSheet = () => {
   S.sheet = null;
   render();
   refocus(S.sheetReturn);
+};
+const sheetDirty = s => {
+  if (!s || s.kind !== "row" || s.busy) return false;
+  if (s.mode === "insert") return s.draft.some(f => f.touched && (f.isNull || f.text.trim()));
+  const { out, errors } = sheetChanges(s);
+  return Object.keys(out).length + Object.keys(errors).length > 0;
+};
+const leaveSheet = () => {
+  if (!sheetDirty(S.sheet)) { closeSheet(); return; }
+  openDialog({ kind: "confirm", danger: true, title: "Discard your changes?", desc: S.sheet.mode === "insert" ? "This row hasn't been added yet." : "Your edits to this row haven't been saved.", confirm: "Discard", run: closeSheet });
+};
+const stepRow = (s, dir) => {
+  const next = s.g.rows[s.g.rows.indexOf(s.row) + dir];
+  if (!next || sheetDirty(s)) return;
+  s.row = next; s.draft = draftOf(s.g, next);
+  render();
 };
 const fieldValue = f => {
   if (f.isNull) return { ok: true, value: null };
@@ -4657,6 +5770,7 @@ const FieldFor = (s, f) => {
       h("label", { class: "label", for: id }, icon(TYPE_ICON[f.type], "sm muted"), h("span", { class: "mono truncate" }, f.name), Badge("outline", TYPE_LABEL[f.type]), f.isNew ? Badge("info", "new") : null),
       h("div", { class: "row", style: "gap:.25rem" },
         f.type === "JSON" && !f.isNull && v.ok && v.value != null ? Btn({ v: "ghost", size: "xs", onclick: () => set(pretty(v.value)) }, "Format") : null,
+        f.type === "TEXT" && !readOnly && /(_at|_on|date|time)$/i.test(f.name) ? Btn({ v: "ghost", size: "xs", title: "Fill in the current time", onclick: () => { f.isNull = false; set(new Date().toISOString()); } }, "Now") : null,
         f.type === "TEXT" && !readOnly && !f.isNull ? Btn({ v: "ghost", size: "xs", sq: true, label: f.multi ? "Single line" : "Multi-line", title: f.multi ? "Single line" : "Multi-line", onclick: () => { f.multi = !f.multi; render(); } }, icon(f.multi ? "chevron-up" : "chevron-down")) : null,
         s.mode === "edit" && !readOnly ? Btn({ v: "ghost", size: "xs", pressed: f.isNull, title: "Set this field to NULL", onclick: () => { f.isNull = !f.isNull; f.touched = true; render(); } }, "NULL") : null)),
     input,
@@ -4685,12 +5799,15 @@ const RowSheet = s => {
     h("div", { class: "sheet-head" },
       h("h2", { class: "dialog-title", id: "sheet-title" }, edit ? "Edit row" : \`Add row to \${g.name}\`),
       h("p", { class: "dialog-desc" }, edit ? ["In ", h("span", { class: "mono" }, g.name), " \xB7 ", h("span", { class: "mono" }, shortId(s.row.id))] : "Empty fields are left out; the server fills in id and defaults."),
-      edit ? h("div", { style: "margin-top:.5rem" }, Tabs([{ id: "fields", label: "Fields" }, { id: "json", label: "JSON" }], s.view, v => { s.view = v; render(); }, "Row view")) : null,
-      Btn({ v: "ghost", size: "sm", sq: true, class: "x-close", label: "Close", onclick: closeSheet }, icon("x"))),
+      edit ? h("div", { class: "row", style: "margin-top:.5rem;justify-content:space-between" }, Tabs([{ id: "fields", label: "Fields" }, { id: "json", label: "JSON" }], s.view, v => { s.view = v; render(); }, "Row view"),
+        h("div", { class: "row", style: "gap:.25rem" }, [[-1, "chevron-up", "Previous row"], [1, "chevron-down", "Next row"]].map(([dir, ic, label]) => Btn({ key: label, v: "outline", size: "sm", sq: true, label, title: changed ? "Save or undo your changes first" : label, disabled: changed > 0 || !g.rows.includes(s.row) || !g.rows[g.rows.indexOf(s.row) + dir], onclick: () => stepRow(s, dir) }, icon(ic))))) : null,
+      Btn({ v: "ghost", size: "sm", sq: true, class: "x-close", label: "Close", onclick: leaveSheet }, icon("x"))),
     h("form", { class: "sheet-body", onsubmit: e => { e.preventDefault(); saveSheet(); } },
       s.view === "json" && edit ? Code(pretty(s.row), { json: true, max: "none", key: "json" })
         : [
           s.draft.map(f => FieldFor(s, f)),
+          edit && s.row.id != null && referencing(g.name).length ? h("div", { class: "field", key: "refs" }, h("span", { class: "label" }, "Related rows"),
+            h("div", { class: "row wrap" }, referencing(g.name).map(r => h("a", { key: r.table + r.col, class: "btn outline sm", href: filteredHash(r.table, r.col, s.row.id), onclick: e => { if (changed) { e.preventDefault(); leaveSheet(); } else closeSheet(); } }, icon("table"), r.table, h("span", { class: "muted mono" }, r.col))))) : null,
           h("div", { class: "field", key: "extra", style: "border-top:1px dashed var(--border);padding-top:1rem" },
             h("span", { class: "label" }, "Add a field"),
             h("div", { class: "row" },
@@ -4704,7 +5821,7 @@ const RowSheet = s => {
       edit ? Btn({ v: "outline", size: "sm", sq: true, label: "Copy as JSON", title: "Copy as JSON", onclick: () => copy(pretty(s.row), "Row copied as JSON") }, icon("braces")) : null,
       !edit ? h("label", { class: "row", style: "font-size:.875rem" }, h("input", { type: "checkbox", class: "checkbox", checked: s.another, onchange: e => { s.another = e.target.checked; LS.set("addAnother", s.another); render(); } }), "Add another") : null,
       h("div", { class: "grow" }),
-      h("button", { type: "button", class: "btn outline", onclick: closeSheet }, "Cancel"),
+      h("button", { type: "button", class: "btn outline", onclick: leaveSheet }, "Cancel"),
       Btn({ submit: true, disabled: s.busy || (edit && !changed), title: \`Save  \${MOD} \u21B5\`, onclick: saveSheet }, s.busy ? icon("loader", "spin") : null, edit ? (changed ? \`Save \${plural(changed, "change")}\` : "Save") : "Add row")));
 };
 const UserSheet = s => {
@@ -4725,9 +5842,12 @@ const UserSheet = s => {
       h("div", { class: "field" }, h("span", { class: "label" }, "User metadata"), Code(pretty(meta ?? {}), { json: true })),
       h("div", { class: "field" }, h("span", { class: "label" }, "Raw record"), Code(pretty(u), { json: true, max: "20rem" }))),
     h("div", { class: "sheet-foot" },
-      Btn({ v: "outline", size: "sm", onclick: () => copy(u.id, "User id copied") }, icon("copy"), "Copy id"),
+      Btn({ size: "sm", onclick: () => openEditUser(u) }, icon("pencil"), "Edit"),
+      u.email ? Btn({ v: "outline", size: "sm", onclick: () => openSetPassword(u) }, icon("lock"), "Set password") : null,
+      Btn({ v: "outline", size: "sm", sq: true, label: "Copy id", title: "Copy id", onclick: () => copy(u.id, "User id copied") }, icon("copy")),
+      Btn({ v: "outline", size: "sm", sq: true, label: "Sign out everywhere", title: "Sign out everywhere", onclick: () => signOutUser(u) }, icon("log-out")),
       h("div", { class: "grow" }),
-      Btn({ v: "destructive", size: "sm", onclick: () => confirmDeleteUser(u) }, icon("trash"), "Delete user")));
+      Btn({ v: "destructive", size: "sm", onclick: () => confirmDeleteUser(u) }, icon("trash"), "Delete")));
 };
 const SheetView = () => S.sheet.kind === "user" ? UserSheet(S.sheet) : RowSheet(S.sheet);
 
@@ -4754,9 +5874,12 @@ const paletteItems = q => {
   const g = S.route.page === "table" ? grid(S.route.table) : null;
   const groups = [
     ["Pages", PAGES.map(p => ({ label: p.label, icon: p.icon, run: () => go(p.hash), end: S.route.page === p.id ? "current" : null }))],
-    ["Tables", tableList().map(t => ({ label: t, icon: "table", run: () => go(tableHash(t)), end: tableInfo(t) ? plural(tableInfo(t).count, "row") : null, mono: true }))],
+    ["Tables", [...tableList()].sort((a, b) => (S.recent.indexOf(a) >>> 0) - (S.recent.indexOf(b) >>> 0)).map(t => ({ label: t, icon: "table", run: () => go(tableHash(t)), end: tableInfo(t) ? plural(tableInfo(t).count, "row") : null, mono: true }))],
     ["Actions", [
       { label: "Create a new table", icon: "plus", run: openCreateTable },
+      { label: "Import a file as a new table", icon: "upload", run: openImportNew },
+      studioOk() && !["customers", "orders", "articles"].some(t => tableList().includes(t)) ? { label: "Load sample data", icon: "sparkles", run: loadSample } : null,
+      undoStack.length ? { label: \`Undo: \${undoStack.at(-1).title}\`, icon: "undo", run: undoLast } : null,
       g ? { label: \`Add a row to \${g.name}\`, icon: "plus", run: () => openInsertSheet(g) } : null,
       g ? { label: \`Import into \${g.name}\`, icon: "upload", run: () => openImport(g) } : null,
       g ? { label: \`Export \${g.name} as CSV\`, icon: "download", run: () => exportRows(g, "all", "csv") } : null,
@@ -4767,11 +5890,13 @@ const paletteItems = q => {
       { label: "Use the system theme", icon: "monitor", run: () => setTheme("system") },
       { label: \`\${S.density === "compact" ? "Comfortable" : "Compact"} density\`, icon: "columns", run: () => setDensity(S.density === "compact" ? "comfortable" : "compact") },
       { label: "Toggle sidebar", icon: "panel", run: toggleSidebar },
+      { label: "Copy TypeScript types", icon: "braces", run: copyTypes },
+      { label: "Download a database backup", icon: "download", run: downloadBackup },
       { label: "Copy server URL", icon: "copy", run: () => copy(ORIGIN, "Server URL copied") },
     ].filter(Boolean)],
+    ["Saved queries", S.sql.saved.map(x => ({ label: x.name, icon: "bookmark", run: () => { go("#/sql"); setSql(x.q); } }))],
     ["Help", [
       { label: "Keyboard shortcuts", icon: "keyboard", run: () => openDialog({ kind: "shortcuts" }) },
-      { label: "Open Studio", icon: "layers", run: () => open("/studio/", "_blank", "noopener") },
       { label: "Open the docs", icon: "book", run: () => open("/docs", "_blank", "noopener") },
     ]],
   ];
@@ -4817,11 +5942,11 @@ const PaletteView = () => {
     h("div", { class: "cmdk-foot" }, h("span", null, Kbd("\u2191", "\u2193"), "navigate"), h("span", null, Kbd("\u21B5"), "open"), h("span", { class: "hide-sm" }, Kbd("?"), "all shortcuts")));
 };
 
-const Toaster = () => h("div", { class: "toaster", key: "toaster", role: "region", "aria-label": "Notifications", "aria-live": "polite" },
-  S.toasts.map(t => h("div", { class: "toast " + t.kind, key: "t" + t.id, role: t.kind === "error" ? "alert" : "status" },
+const Toaster = () => h("div", { class: clsx("toaster", S.sheet && "raised"), key: "toaster", role: "region", "aria-label": "Notifications", "aria-live": "polite" },
+  S.toasts.map(t => h("div", { class: "toast " + t.kind, key: "t" + t.id, role: t.kind === "error" ? "alert" : "status", onmouseenter: () => clearTimeout(t.timer), onmouseleave: () => { t.timer = setTimeout(() => dismiss(t.id), 2500); } },
     icon(t.kind === "success" ? "circle-check" : t.kind === "error" ? "circle-x" : "info"),
     h("div", { class: "t-body" }, h("div", { class: "t-title" }, t.title), t.desc ? h("div", { class: "t-desc" }, t.desc) : null),
-    t.action ? Btn({ v: "outline", size: "xs", onclick: () => { dismiss(t.id); t.action.run(); } }, t.action.label === "Undo" ? icon("undo") : null, t.action.label) : null,
+    t.action ? Btn({ v: "outline", size: "xs", onclick: () => runToastAction(t) }, t.action.label === "Undo" ? icon("undo") : null, t.action.label) : null,
     Btn({ v: "ghost", size: "xs", sq: true, class: "t-x", label: "Dismiss", onclick: () => dismiss(t.id) }, icon("x")))));
 
 const Page = () => {
@@ -4829,6 +5954,7 @@ const Page = () => {
     case "table": return TablePage();
     case "users": return UsersPage();
     case "realtime": return RealtimePage();
+    case "sql": return SqlPage();
     case "api": return ApiPage();
     case "logs": return LogsPage();
     case "settings": return SettingsPage();
@@ -4854,9 +5980,9 @@ const App = () => h("div", { class: clsx("app", !S.sidebar && "collapsed", S.mob
     S.health === "down" ? h("div", { class: "banner", key: "banner", role: "alert" }, icon("alert"), h("span", { class: "grow" }, "Can't reach the server at ", h("b", { class: "mono" }, location.host), ". Retrying every 15 seconds."), Btn({ v: "outline", size: "xs", onclick: checkHealth }, "Retry now")) : null,
     Page()),
   S.popover ? PopoverView() : null,
-  S.sheet ? h("div", { class: "overlay soft", key: "sheet-ov", onclick: closeSheet }) : null,
+  S.sheet ? h("div", { class: "overlay soft", key: "sheet-ov", onclick: leaveSheet }) : null,
   S.sheet ? SheetView() : null,
-  S.dialog ? h("div", { class: "overlay", key: "dialog-ov", onclick: () => { if (!S.dialog.busy) closeDialog(); } }) : null,
+  S.dialog ? h("div", { class: "overlay", key: "dialog-ov", onclick: leaveDialog }) : null,
   S.dialog ? DialogView() : null,
   S.palette ? h("div", { class: "overlay soft", key: "pal-ov", onclick: closePalette }) : null,
   S.palette ? PaletteView() : null,
@@ -4869,8 +5995,8 @@ const closeTop = () => {
   if (S.menu) { closeMenu(); return true; }
   if (S.palette) { closePalette(); return true; }
   if (S.popover) { const a = S.popover.anchor; S.popover = null; render(); refocus(a); return true; }
-  if (S.dialog) { if (!S.dialog.busy) closeDialog(); return true; }
-  if (S.sheet) { closeSheet(); return true; }
+  if (S.dialog) { leaveDialog(); return true; }
+  if (S.sheet) { leaveSheet(); return true; }
   if (S.mobileNav) { S.mobileNav = false; render(); return true; }
   const g = S.route.page === "table" ? S.grids[S.route.table] : null;
   if (g?.selected.size) { g.selected.clear(); render(); return true; }
@@ -4885,7 +6011,7 @@ const trapFocus = (e, el) => {
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 };
 let gAt = 0;
-const GO = { o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
+const GO = { q: "#/sql", o: "#/", u: "#/users", r: "#/realtime", a: "#/api", l: "#/logs", s: "#/settings" };
 document.addEventListener("keydown", e => {
   const k = e.key;
   const mod = e.metaKey || e.ctrlKey;
@@ -4897,7 +6023,9 @@ document.addEventListener("keydown", e => {
     const btn = top?.querySelector("[data-submit]:not(:disabled)");
     if (btn) { e.preventDefault(); btn.click(); return; }
     if (!open && !S.menu && S.route.page === "api") { e.preventDefault(); sendApi(); return; }
+    if (!open && !S.menu && S.route.page === "sql") { e.preventDefault(); runSql(); return; }
   }
+  if (mod && !e.shiftKey && !e.altKey && k.toLowerCase() === "z" && !typing(e.target) && !S.dialog && !S.sheet) { e.preventDefault(); undoLast(); return; }
   if (k === "Escape") { if (closeTop()) e.preventDefault(); return; }
   if (k === "Tab") { const top = topLayer(); if (top && !top.classList.contains("menu")) trapFocus(e, top); return; }
   if (mod || e.altKey || e.defaultPrevented || typing(e.target) || S.menu || S.palette || S.popover || S.dialog || S.sheet) return;
@@ -4913,14 +6041,21 @@ document.addEventListener("keydown", e => {
   else if (k === "[") { e.preventDefault(); setPage(g, g.page - 1); }
   else if (k === "]") { e.preventDefault(); setPage(g, g.page + 1); }
 });
+document.addEventListener("paste", e => {
+  const g = S.route.page === "table" ? S.grids[S.route.table] : null;
+  if (!g?.focus || g.edit || document.activeElement !== g.el) return;
+  const t = e.clipboardData?.getData("text/plain");
+  if (t) { e.preventDefault(); pasteCells(g, t); }
+});
 document.addEventListener("pointerdown", e => {
   const t = e.target;
   if (S.menu && !t.closest?.(".menu") && !S.menu.anchor?.contains(t)) { S.menu = null; render(); }
   if (S.popover && !t.closest?.(".popover,.menu") && !S.popover.anchor?.contains(t)) { S.popover = null; render(); }
 });
-document.addEventListener("scroll", e => { if (S.menu && !(e.target instanceof Element && e.target.closest(".menu"))) { S.menu = null; render(); } else if (S.popover) render(); }, true);
+document.addEventListener("scroll", e => { if (S.menu && performance.now() - S.menu.at < 200) return; if (S.menu && !(e.target instanceof Element && e.target.closest(".menu"))) { S.menu = null; render(); } else if (S.popover) render(); }, true);
 addEventListener("resize", () => { if (S.mobileNav && innerWidth >= 768) S.mobileNav = false; render(); });
 addEventListener("hashchange", applyRoute);
+addEventListener("beforeunload", e => { if (sheetDirty(S.sheet)) e.preventDefault(); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => { if (S.theme === "system") { applyTheme(); render(); } });
 document.addEventListener("visibilitychange", () => { if (document.hidden) return; checkHealth(); if (RT.ws?.readyState !== 1 && RT.ws?.readyState !== 0) { RT.retry = 0; rtConnect(); } });
 setInterval(() => { if (!document.hidden) checkHealth(); }, 15000);
@@ -5036,6 +6171,20 @@ var docs_default = `<!DOCTYPE html>
     color: var(--muted);
     flex: 1;
   }
+  .doc-search { position: relative; margin-left: auto; width: min(320px, 40vw); }
+  .doc-search + .topbar-actions { margin-left: 12px; }
+  .doc-search input { width: 100%; height: 34px; padding: 0 34px 0 12px; font: 400 14px var(--font-sans); color: var(--text); background: var(--bg3); border: 1px solid var(--border); border-radius: var(--radius-sm); outline: none; }
+  .doc-search input:focus { border-color: var(--accent); }
+  .doc-search input::-webkit-search-cancel-button { display: none; }
+  .doc-search kbd { position: absolute; right: 8px; top: 7px; font: 12px var(--font-mono); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 6px; pointer-events: none; }
+  .doc-results { position: absolute; top: 40px; right: 0; width: min(460px, calc(100vw - 24px)); max-height: 60vh; overflow: auto; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+  .doc-results a { display: block; padding: 8px 10px; border-radius: var(--radius-sm); color: var(--text); text-decoration: none; line-height: 1.4; }
+  .doc-results a[aria-selected="true"] { background: var(--bg4); }
+  .doc-results small { display: block; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .doc-results mark { background: none; color: var(--accent2); font-weight: 600; }
+  .doc-results p { padding: 10px; margin: 0; color: var(--muted); }
+  [data-theme="light"] .doc-results mark { color: var(--accent); }
+  @media (max-width: 640px) { .doc-search kbd, .topbar-title, .topbar-sep, .topbar .topbar-link { display: none; } }
   .topbar-actions {
     display: flex;
     align-items: center;
@@ -5524,6 +6673,11 @@ var docs_default = `<!DOCTYPE html>
   <a href="index.html" class="topbar-logo">Busy<span>Base</span></a>
   <div class="topbar-sep"></div>
   <span class="topbar-title">Documentation</span>
+  <div class="doc-search" role="search">
+    <input id="docSearch" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="docResults">
+    <kbd>/</kbd>
+    <div id="docResults" class="doc-results" role="listbox" hidden></div>
+  </div>
   <div class="topbar-actions">
     <a href="index.html" class="topbar-link">Home</a>
     <a href="https://github.com/AnEntrypoint/busybase" class="topbar-link" target="_blank" rel="noopener">GitHub</a>
@@ -6313,10 +7467,11 @@ db.removeAllChannels();</code></pre>
         <table>
           <thead><tr><th>Page</th><th>Description</th></tr></thead>
           <tbody>
-            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets</td></tr>
-            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
-            <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
+            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets. An empty database offers to create a table, import a file or load sample data</td></tr>
+            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, saved views, typed inline edits with undo (<code>Ctrl/\u2318 Z</code>), paste from spreadsheets, movable and fitted columns, right-click menus, links to related rows (<code>customer_id</code> opens <code>customers</code>), similar rows by vector, bulk delete, CSV/JSON/NDJSON import and export, live updates, code export. The Columns tab renames, deletes and indexes columns</td></tr>
+            <tr><td><strong>Users</strong></td><td>Search, create, edit and delete users, set passwords, sign someone out everywhere</td></tr>
             <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
+            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; highlighting, completion of tables and columns, saved queries, query plans, history, CSV/JSON/Markdown results</td></tr>
             <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
             <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
             <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
@@ -6331,8 +7486,18 @@ db.removeAllChannels();</code></pre>
           <tbody>
             <tr><td><code>GET /studio</code></td><td>301 redirects to <code>/studio/</code> (query string kept)</td></tr>
             <tr><td><code>GET /studio/</code></td><td>Serves the admin dashboard</td></tr>
+            <tr><td><code>POST /studio/api/sql</code></td><td><code>{ sql, write? }</code> \u2192 <code>{ columns, rows, rowCount, truncated, rowsAffected, statements, ms }</code>. Read-only unless <code>write</code> is true; one transaction; at most 1000 rows returned</td></tr>
+            <tr><td><code>GET /studio/api/types</code></td><td>TypeScript types for every table</td></tr>
+            <tr><td><code>GET /studio/api/backup</code></td><td>A consistent copy of the database file</td></tr>
             <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
             <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
+            <tr><td><code>PATCH /studio/api/tables/:name</code></td><td><code>{ name }</code> renames the table</td></tr>
+            <tr><td><code>POST /studio/api/tables/:name/duplicate</code></td><td><code>{ name, rows? }</code> copies the table; <code>rows: false</code> copies only its columns</td></tr>
+            <tr><td><code>POST /studio/api/tables/:name/truncate</code></td><td>Deletes every row and keeps the table</td></tr>
+            <tr><td><code>PATCH</code>/<code>DELETE /studio/api/tables/:name/columns/:column</code></td><td><code>{ name }</code> renames, <code>{ indexed }</code> adds or removes an index; <code>DELETE</code> removes the column. <code>id</code> is protected</td></tr>
+            <tr><td><code>PATCH /studio/api/users/:id</code></td><td><code>{ email?, password?, role?, data? }</code>. A new password ends the user's sessions; <code>data</code> replaces their metadata</td></tr>
+            <tr><td><code>POST /studio/api/users/:id/signout</code></td><td>Ends every session of the user</td></tr>
+            <tr><td><code>POST /studio/api/sample</code></td><td>Adds the sample tables; 409 if one of the names is taken</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
             <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
             <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>
@@ -6342,7 +7507,7 @@ db.removeAllChannels();</code></pre>
 
       <div class="callout warning">
         <div class="callout-title">Security note</div>
-        Studio is reachable from localhost without a token for zero-config local use. Remote requests are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
+        Studio is reachable from localhost without a token for zero-config local use. Requests from other websites, other origins, proxies and remote machines are rejected unless <code>BUSYBASE_STUDIO_TOKEN</code> is set and supplied, so set it (plus a reverse proxy or firewall) before exposing Studio beyond localhost.
       </div>
     </div>
 
@@ -6943,6 +8108,9 @@ await db.from("todos").insert([{ title: "A" }, { title: "B" }]);</code></pre>
             <tr><td><code>.count("exact")</code></td><td>Include <code>count</code> in response and <code>Content-Range</code> header</td></tr>
             <tr><td><code>.single()</code></td><td>Expect exactly one row \u2014 returns object (not array). Error if 0 or multiple rows.</td></tr>
             <tr><td><code>.maybeSingle()</code></td><td>Return first row as object, or <code>null</code> if no rows. No error on empty.</td></tr>
+            <tr><td><code>.csv()</code></td><td>Return the rows as one CSV string. Over HTTP, send <code>Accept: text/csv</code>.</td></tr>
+            <tr><td><code>.throwOnError()</code></td><td>Throw instead of returning <code>error</code></td></tr>
+            <tr><td><code>.abortSignal(signal)</code></td><td>Cancel the request with an <code>AbortController</code></td></tr>
             <tr><td><code>.select(cols)</code></td><td>Override column selection on a query chain</td></tr>
             <tr><td><code>.vec(embedding, limit)</code></td><td>Vector similarity search \u2014 returns rows sorted by <code>_distance</code> ascending</td></tr>
           </tbody>
@@ -6965,49 +8133,56 @@ const { data, count } = await db.from("posts")
     <!-- \u2500\u2500 CLI Reference \u2500\u2500 -->
     <div class="doc-section" id="cli">
       <h2>CLI Reference</h2>
-      <p>The BusyBase CLI uses the same SDK client for all operations \u2014 making it a first-class test runner and operational tool.</p>
+      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. In a terminal, results print as a table; piped, they are JSON. Choose with <code>--json</code>, <code>--table</code> or <code>--csv</code>.</p>
 
-      <h3>busybase serve</h3>
-      <p>Start the HTTP server. Reads <code>BUSYBASE_PORT</code>, <code>BUSYBASE_DIR</code>, <code>BUSYBASE_HOOKS</code>.</p>
-<pre><code class="language-bash">busybase serve
-BUSYBASE_PORT=8080 BUSYBASE_DIR=./data BUSYBASE_HOOKS=./hooks.ts busybase serve</code></pre>
+      <h3>Server</h3>
+<pre><code class="language-bash">busybase serve --port 8080 --dir ./data --log
+busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks file changes
+busybase init                    # starter .env, hooks file and .gitignore entries
+busybase status
+busybase open                    # open the dashboard
+busybase test                    # SDK self-test against a running server
+busybase completion zsh          # Tab completion; also bash and fish</code></pre>
 
-      <h3>busybase test</h3>
-      <p>Run the full SDK end-to-end test suite against a live server. Tests all auth flows, CRUD, filters, modifiers, vector search, and HTTP compatibility headers.</p>
-<pre><code class="language-bash">busybase test
-BUSYBASE_URL=http://localhost:54321 busybase test</code></pre>
+      <h3>Tables</h3>
+<pre><code class="language-bash">busybase seed                    # sample customers, orders and articles
+busybase create todos title done:boolean priority:integer
+busybase tables
+busybase schema todos
+busybase rename todos tasks
+busybase drop tasks              # asks first; --force skips the question</code></pre>
 
-      <h3>busybase signup &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signup user@example.com mypassword
-# \u2192 { data: { user: {...}, session: null }, error: null }</code></pre>
+      <h3>Data</h3>
+<pre><code class="language-bash">busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
+busybase insert todos '{"title":"Buy milk"}'     # or @rows.json, or - for stdin
+busybase update todos '{"done":true}' id=42
+busybase delete todos done=true
+busybase vec articles '[0.9,0.1,0.0,0.0]' 5
+busybase watch todos             # print changes as they happen
+busybase sql 'select count(*) from todos'        # read-only unless --write
+busybase sql                     # SQL shell with history and Tab completion</code></pre>
+      <p>Filters: <code>col=v</code>, <code>col!=v</code>, <code>col&gt;v</code>, <code>col&gt;=v</code>, <code>col&lt;v</code>, <code>col&lt;=v</code>, <code>col~text</code> (contains), <code>col:null</code>, <code>col:!null</code>.</p>
 
-      <h3>busybase signin &lt;email&gt; &lt;password&gt;</h3>
-<pre><code class="language-bash">busybase signin user@example.com mypassword
-# \u2192 { data: { user: {...}, session: { access_token: "..." } }, error: null }</code></pre>
+      <h3>Import, export, backup</h3>
+<p>CSV files may use commas, semicolons, tabs or <code>|</code>. Headers such as <code>First Name</code> become <code>first_name</code>, and values with leading zeros stay text.</p>
+<pre><code class="language-bash">busybase import contacts contacts.csv --upsert   # CSV, JSON or NDJSON
+busybase export todos --out todos.csv
+busybase backup nightly.sqlite                   # consistent copy while the server runs
+busybase restore nightly.sqlite --dir ./data     # stop the server first</code></pre>
 
-      <h3>busybase user</h3>
-<pre><code class="language-bash">busybase user
-# \u2192 { data: { user: {...} }, error: null }</code></pre>
+      <h3>Types and auth</h3>
+<pre><code class="language-bash">busybase types --out src/database.types.ts       # use with createClient&lt;Database&gt;()
+busybase signup user@example.com                 # asks for the password
+busybase signin user@example.com                 # later commands run as this user
+busybase user
+busybase signout
 
-      <h3>busybase insert &lt;table&gt; &lt;json&gt;</h3>
-<pre><code class="language-bash">busybase insert todos '{"title":"Buy milk","done":false}'
-busybase insert todos '[{"title":"A"},{"title":"B"}]'</code></pre>
-
-      <h3>busybase query &lt;table&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase query todos
-busybase query todos done=false
-busybase query todos done=false status=active</code></pre>
-
-      <h3>busybase update &lt;table&gt; &lt;json&gt; [col=val ...]</h3>
-<pre><code class="language-bash">busybase update todos '{"done":true}' title=Buy\\ milk</code></pre>
-
-      <h3>busybase delete &lt;table&gt; &lt;col=val&gt; ...</h3>
-<pre><code class="language-bash">busybase delete todos done=true
-busybase delete todos title=Buy\\ milk</code></pre>
-
-      <h3>busybase vec &lt;table&gt; &lt;json-vec&gt; [limit]</h3>
-<pre><code class="language-bash">busybase vec articles '[0.9,0.1,0.0,0.0]' 5
-# \u2192 sorted by _distance, top 5 results</code></pre>
+busybase users                                   # list everyone
+busybase users add ada@example.com --role admin
+busybase users update ada@example.com --password 'new secret'
+busybase users signout ada@example.com           # end every session
+busybase users delete ada@example.com</code></pre>
+      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>create</code>, <code>rename</code>, <code>drop</code>, <code>seed</code>, <code>users</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
     </div>
 
     <!-- \u2500\u2500 Self-hosting \u2500\u2500 -->
@@ -7211,7 +8386,7 @@ export const onRequest = async (req) => {
 // \u2500\u2500 Highlight.js init \u2500\u2500
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('pre code').forEach(el => {
-    hljs.highlightElement(el);
+    window.hljs?.highlightElement(el);
 
     // Add copy button to each pre
     const pre = el.closest('pre');
@@ -7230,6 +8405,69 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 });
+
+// \u2500\u2500 Search \u2500\u2500
+const searchIndex = [];
+document.querySelectorAll('.doc-section').forEach(section => {
+  let entry = null;
+  const page = section.querySelector('h1,h2')?.textContent.trim() || section.id;
+  section.querySelectorAll('h1,h2,h3,p,li,tr,pre').forEach(el => {
+    if (/^H[123]$/.test(el.tagName)) {
+      if (el.tagName === 'H3' && !el.id) el.id = section.id + '-' + el.textContent.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      entry = { page, title: el.textContent.trim(), id: el.tagName === 'H3' ? el.id : section.id, text: '' };
+      searchIndex.push(entry);
+    } else if (entry && !(el.tagName === 'P' && el.closest('li'))) entry.text += ' ' + el.textContent.replace(/\\s+/g, ' ').trim();
+  });
+});
+const searchBox = document.getElementById('docSearch'), searchList = document.getElementById('docResults');
+let searchAt = 0;
+const escapeHtml = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const markWords = (s, words) => {
+  const re = new RegExp('(' + words.map(w => w.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&')).join('|') + ')', 'gi');
+  return s.split(re).map((part, i) => i % 2 ? '<mark>' + escapeHtml(part) + '</mark>' : escapeHtml(part)).join('');
+};
+const closeSearch = () => { searchList.hidden = true; searchBox.setAttribute('aria-expanded', 'false'); };
+const pickResult = i => {
+  const links = searchList.querySelectorAll('a');
+  if (!links.length) return;
+  searchAt = (i + links.length) % links.length;
+  links.forEach((l, n) => l.setAttribute('aria-selected', n === searchAt));
+  links[searchAt].scrollIntoView({ block: 'nearest' });
+};
+const runSearch = () => {
+  const words = searchBox.value.toLowerCase().split(/\\s+/).filter(Boolean);
+  if (!words.length) return closeSearch();
+  const hits = searchIndex.map(e => {
+    const title = e.title.toLowerCase(), text = e.text.toLowerCase();
+    let score = 0;
+    for (const w of words) {
+      const s = (title.startsWith(w) ? 12 : title.includes(w) ? 8 : 0) + (e.page.toLowerCase().includes(w) ? 2 : 0) + (text.includes(w) ? 1 : 0);
+      if (!s) return null;
+      score += s;
+    }
+    return { e, score };
+  }).filter(Boolean).sort((a, b) => b.score - a.score).slice(0, 12);
+  searchList.innerHTML = hits.length ? hits.map(({ e }) => {
+    const at = Math.max(0, Math.min(...words.map(w => e.text.toLowerCase().indexOf(w)).filter(n => n >= 0), e.text.length) - 30);
+    return '<a role="option" href="#' + e.id + '">' + (e.page !== e.title ? escapeHtml(e.page) + ' \u203A ' : '') + markWords(e.title, words) + '<small>' + markWords(e.text.slice(at, at + 110).trim(), words) + '</small></a>';
+  }).join('') : '<p>Nothing found for \u201C' + escapeHtml(searchBox.value) + '\u201D.</p>';
+  searchList.hidden = false;
+  searchBox.setAttribute('aria-expanded', 'true');
+  pickResult(0);
+};
+searchBox.addEventListener('input', runSearch);
+searchBox.addEventListener('focus', runSearch);
+searchBox.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); pickResult(searchAt + (e.key === 'ArrowDown' ? 1 : -1)); }
+  else if (e.key === 'Enter') { e.preventDefault(); searchList.querySelectorAll('a')[searchAt]?.click(); }
+  else if (e.key === 'Escape') { closeSearch(); searchBox.blur(); }
+});
+searchList.addEventListener('click', e => { if (e.target.closest('a')) { closeSearch(); searchBox.blur(); } });
+document.addEventListener('pointerdown', e => { if (!e.target.closest('.doc-search')) closeSearch(); });
+document.addEventListener('keydown', e => {
+  if ((e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) { e.preventDefault(); searchBox.focus(); searchBox.select(); }
+});
+if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
 
 // \u2500\u2500 Theme toggle \u2500\u2500
 const themeBtn = document.querySelector('.theme-btn');
@@ -7532,19 +8770,40 @@ var TRUST_PROXY = /^(1|true|yes)$/i.test(process.env.BUSYBASE_TRUST_PROXY || "")
 var parsedMaxBody = parseInt(process.env.BUSYBASE_MAX_BODY_SIZE || "");
 var MAX_REQUEST_BODY_SIZE = Number.isFinite(parsedMaxBody) && parsedMaxBody > 0 ? parsedMaxBody : 10 * 1024 * 1024;
 if (!process.env.BUSYBASE_CORS_ORIGIN && false) {}
+if (hooksLoadError) {
+  console.error("[BusyBase] Not starting: the hooks file holds access rules, so running without it could expose data. Fix BUSYBASE_HOOKS or unset it.");
+  process.exit(1);
+}
 var db = getDb();
 await initAuthTables(db);
 setInterval(() => sweepExpired(), 5 * 60000).unref();
 setInterval(() => restRateLimiter.sweep(), 5 * 60000).unref();
 var assetText = (v) => v;
 var isLoopback = (ip) => !!ip && (ip === "::1" || ip === "::ffff:127.0.0.1" || ip.startsWith("127."));
-var studioAuthorized = (req, searchParams, ip) => {
+var PROXY_HEADERS = ["Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"];
+var isLocalHostname = (h) => h === "localhost" || h.endsWith(".localhost") || h === "[::1]" || /^127(\.\d{1,3}){3}$/.test(h);
+var hostOf = (origin) => {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return null;
+  }
+};
+var studioDenial = (req, url, ip) => {
   if (STUDIO_TOKEN) {
     const bearer = bearerToken(req);
-    const qtoken = searchParams.get("token");
-    return !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    const qtoken = url.searchParams.get("token");
+    const valid = !!bearer && timingSafeEqual(bearer, STUDIO_TOKEN) || !!qtoken && timingSafeEqual(qtoken, STUDIO_TOKEN);
+    return valid ? null : "Studio access requires a valid token";
   }
-  return !!UNIX_SOCKET || isLoopback(ip);
+  if (UNIX_SOCKET)
+    return null;
+  if (!isLoopback(ip) || !isLocalHostname(url.hostname) || PROXY_HEADERS.some((h) => req.headers.has(h)))
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio only answers on localhost. Set a token to use it remotely or behind a proxy.";
+  const origin = req.headers.get("Origin");
+  if (origin && hostOf(origin) !== url.host)
+    return "Without BUSYBASE_STUDIO_TOKEN, Studio refuses requests from other websites. Set a token to call it from another origin.";
+  return null;
 };
 var clientIp = (req) => {
   if (TRUST_PROXY) {
@@ -7554,141 +8813,181 @@ var clientIp = (req) => {
   }
   return server.requestIP(req)?.address || "unknown";
 };
-var server = Bun.serve({
-  ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
-  maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
-  websocket: wsHandlers,
-  fetch: async (req) => {
-    try {
-      const { pathname, searchParams } = new URL(req.url);
-      if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
-        if (hooks.onRequest) {
-          const response = await hooks.onRequest(req);
-          if (response)
-            return response;
-        }
-        const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
-        const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
-        const vsn = searchParams.get("vsn");
-        const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
-        return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
-      }
-      if (req.method === "OPTIONS")
-        return new Response(null, { status: 204, headers: cors });
-      if (pathname === "/healthz")
-        return Response.json({ status: "ok" }, { headers: cors });
+var LOG_REQUESTS = /^(1|true|yes)$/i.test(process.env.BUSYBASE_LOG || "");
+var handle = async (req) => {
+  try {
+    const url = new URL(req.url);
+    const { pathname, searchParams } = url;
+    if (req.headers.get("upgrade") === "websocket" && pathname === "/realtime/v1/websocket") {
       if (hooks.onRequest) {
-        const r = await hooks.onRequest(req);
-        if (r)
-          return r;
+        const response = await hooks.onRequest(req);
+        if (response)
+          return response;
       }
-      const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
-      let B = {};
-      if (hasBody) {
-        const text = await req.text().catch(() => "");
-        if (text) {
-          try {
-            B = JSON.parse(text);
-          } catch {
-            return err("Invalid JSON body");
-          }
-        }
-      }
-      if (pathname.startsWith("/auth/v1/")) {
-        const action = pathname.split("/")[3];
-        const result = await handleAuthDefault(action, req, B, clientIp(req));
-        if (!result)
-          return err("Not found", 404);
-        return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
-      }
-      if (pathname.startsWith("/rest/v1/")) {
-        let table;
-        try {
-          table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
-        } catch {
-          return err("Invalid table name");
-        }
-        if (!table)
-          return err("Table required");
-        const ip = clientIp(req);
-        const restParams = {};
-        for (const [k, v] of searchParams) {
-          if (k in restParams)
-            return err(`Duplicate query parameter: ${k}`);
-          restParams[k] = v;
-        }
-        const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
-        if (range && restParams.offset === undefined && restParams.limit === undefined) {
-          const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
-          if (to === null)
-            restParams.offset = String(from);
-          else if (to >= from) {
-            restParams.offset = String(from);
-            restParams.limit = String(to - from + 1);
-          }
-        }
-        if (req.method === "HEAD") {
-          const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
-          return new Response(null, { status: res.status, headers: res.headers });
-        }
-        const res = await handleRestDefault(table, req, restParams, B, ip);
-        return wantsPostgrest(req) ? toPostgrest(req, res) : res;
-      }
-      if (pathname === "/studio" || pathname.startsWith("/studio/")) {
-        if (!studioAuthorized(req, searchParams, server.requestIP(req)?.address))
-          return err("Studio access requires a valid token", 401);
-      }
-      if (pathname.startsWith("/studio/api/")) {
-        const handled = await handleStudioApi(db, req, pathname, B);
-        if (handled)
-          return handled;
-      }
-      if (pathname === "/studio/config") {
-        const data = {
-          BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
-          BUSYBASE_PORT: String(PORT),
-          BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
-        };
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/tables") {
-        const data = await tableNames();
-        return Response.json({ data, error: null }, { headers: cors });
-      }
-      if (pathname === "/studio/api/users") {
-        const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
-        return Response.json({ data: clean(rows), error: null }, { headers: cors });
-      }
-      if (pathname === "/studio") {
-        const redirectUrl = new URL(req.url);
-        redirectUrl.pathname = "/studio/";
-        return new Response(null, {
-          status: 301,
-          headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
-        });
-      }
-      if (pathname === "/studio/") {
-        return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
-      }
-      if (pathname.startsWith("/studio/"))
-        return err("Not found", 404);
-      const staticRoutes = {
-        "/": assetText(gui_default),
-        "/gui": assetText(gui_default),
-        "/docs": assetText(docs_default),
-        "/site": assetText(docs_default2)
-      };
-      if (pathname in staticRoutes) {
-        return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
-      }
-      return err("Not found", 404);
-    } catch (e) {
-      console.error("[BusyBase] Unhandled request error:", e);
-      return err("Internal server error", 500);
+      const wsToken = bearerToken(req) || searchParams.get("token") || searchParams.get("access_token");
+      const wsUser = wsToken ? await getUserByTokenIn(db, wsToken).catch(() => null) : null;
+      const vsn = searchParams.get("vsn");
+      const upgraded = server.upgrade(req, { data: { tables: new Set, user: wsUser, token: wsToken || null, vsn: vsn === "1.0.0" || vsn === "2.0.0" ? vsn : null, apikey: searchParams.get("apikey") } });
+      return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 400 });
     }
+    if (req.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: cors });
+    if (pathname === "/healthz")
+      return Response.json({ status: "ok" }, { headers: cors });
+    if (hooks.onRequest) {
+      const r = await hooks.onRequest(req);
+      if (r)
+        return r;
+    }
+    const hasBody = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
+    let B = {};
+    if (hasBody) {
+      const text = await req.text().catch(() => "");
+      if (text) {
+        try {
+          B = JSON.parse(text);
+        } catch {
+          return err("Invalid JSON body");
+        }
+      }
+    }
+    if (pathname.startsWith("/auth/v1/")) {
+      const action = pathname.split("/")[3];
+      const result = await handleAuthDefault(action, req, B, clientIp(req));
+      if (!result)
+        return err("Not found", 404);
+      return wantsGotrue(req) ? toGotrue(action === "user" && req.method !== "GET" ? "update" : action, result) : result;
+    }
+    if (pathname.startsWith("/rest/v1/")) {
+      let table;
+      try {
+        table = pathname.slice(9).split("/").map(decodeURIComponent).filter(Boolean)[0];
+      } catch {
+        return err("Invalid table name");
+      }
+      if (!table)
+        return err("Table required");
+      const ip = clientIp(req);
+      const restParams = {};
+      for (const [k, v] of searchParams) {
+        if (k in restParams)
+          return err(`Duplicate query parameter: ${k}`);
+        restParams[k] = v;
+      }
+      const range = req.headers.get("Range")?.trim().match(/^(?:items=)?(\d+)-(\d*)$/);
+      if (range && restParams.offset === undefined && restParams.limit === undefined) {
+        const from = parseInt(range[1], 10), to = range[2] === "" ? null : parseInt(range[2], 10);
+        if (to === null)
+          restParams.offset = String(from);
+        else if (to >= from) {
+          restParams.offset = String(from);
+          restParams.limit = String(to - from + 1);
+        }
+      }
+      if (req.method === "HEAD") {
+        const res = await handleRestDefault(table, new Request(req.url, { method: "GET", headers: req.headers }), restParams, {}, ip);
+        return new Response(null, { status: res.status, headers: res.headers });
+      }
+      const res = await handleRestDefault(table, req, restParams, B, ip);
+      if (req.method === "GET" && res.ok && /^\s*text\/csv/i.test(req.headers.get("Accept") ?? ""))
+        return toCsvResponse(res);
+      return wantsPostgrest(req) ? toPostgrest(req, res) : res;
+    }
+    if (pathname === "/studio" || pathname.startsWith("/studio/")) {
+      const denial = studioDenial(req, url, server.requestIP(req)?.address);
+      if (denial)
+        return err(denial, 401);
+    }
+    if (pathname.startsWith("/studio/api/")) {
+      const handled = await handleStudioApi(db, req, pathname, B);
+      if (handled)
+        return handled;
+    }
+    if (pathname === "/studio/config") {
+      const data = {
+        version,
+        BUSYBASE_DIR: process.env.BUSYBASE_DIR || "busybase_data",
+        BUSYBASE_PORT: String(PORT),
+        BUSYBASE_CORS_ORIGIN: process.env.BUSYBASE_CORS_ORIGIN || "*"
+      };
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/tables") {
+      const data = await tableNames();
+      return Response.json({ data, error: null }, { headers: cors });
+    }
+    if (pathname === "/studio/api/users") {
+      const rows = await selectRowsIn(db, "_users", "1", [], new Map, { orderSql: "created DESC" });
+      return Response.json({ data: clean(rows), error: null }, { headers: cors });
+    }
+    if (pathname === "/studio") {
+      const redirectUrl = new URL(req.url);
+      redirectUrl.pathname = "/studio/";
+      return new Response(null, {
+        status: 301,
+        headers: { Location: redirectUrl.pathname + redirectUrl.search, ...cors }
+      });
+    }
+    if (pathname === "/studio/") {
+      return new Response(assetText(gui_default), { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    if (pathname.startsWith("/studio/"))
+      return err("Not found", 404);
+    const staticRoutes = {
+      "/": assetText(gui_default),
+      "/gui": assetText(gui_default),
+      "/docs": assetText(docs_default),
+      "/site": assetText(docs_default2)
+    };
+    if (pathname in staticRoutes) {
+      return new Response(staticRoutes[pathname], { headers: { "Content-Type": "text/html", ...cors } });
+    }
+    return err("Not found", 404);
+  } catch (e) {
+    console.error("[BusyBase] Unhandled request error:", e);
+    return err("Internal server error", 500);
   }
-});
-console.log(`BusyBase: http://localhost:${PORT}  |  Studio: http://localhost:${PORT}/studio`);
+};
+var logged = async (req) => {
+  const t0 = performance.now();
+  const res = await handle(req);
+  const { pathname } = new URL(req.url);
+  console.log(`${new Date().toISOString().slice(11, 23)} ${req.method.padEnd(6)} ${res?.status ?? 101} ${pathname} ${(performance.now() - t0).toFixed(1)}ms`);
+  return res;
+};
+var listen = () => {
+  try {
+    return Bun.serve({
+      ...UNIX_SOCKET ? { unix: UNIX_SOCKET } : { hostname: HOST, port: PORT },
+      maxRequestBodySize: MAX_REQUEST_BODY_SIZE,
+      websocket: wsHandlers,
+      fetch: LOG_REQUESTS ? logged : handle
+    });
+  } catch (e) {
+    if (e?.code === "EADDRINUSE")
+      console.error(`[BusyBase] ${UNIX_SOCKET ? `Socket ${UNIX_SOCKET}` : `Port ${PORT}`} is already in use. BusyBase may already be running; otherwise pick another with BUSYBASE_PORT (or "busybase serve --port ${PORT + 1}").`);
+    else if (e?.code === "EACCES")
+      console.error(`[BusyBase] No permission to listen on ${UNIX_SOCKET || `${HOST}:${PORT}`}. Ports below 1024 usually need extra privileges.`);
+    else
+      console.error(`[BusyBase] Could not start on ${UNIX_SOCKET || `${HOST}:${PORT}`}:`, e?.message ?? e);
+    process.exit(1);
+  }
+};
+var server = listen();
+var hookNames = Object.entries(hooks).filter(([, v]) => typeof v === "function").map(([k]) => k);
+var local = `http://localhost:${PORT}`;
+console.log([
+  `BusyBase ${version}`,
+  ...UNIX_SOCKET ? [`  Socket     ${UNIX_SOCKET}`] : [
+    `  Dashboard  ${local}/`,
+    `  REST       ${local}/rest/v1`,
+    ...HOST === "127.0.0.1" || HOST === "localhost" ? [] : [`  Listening  ${HOST}:${PORT}`]
+  ],
+  `  Data       ${process.env.BUSYBASE_DIR || "busybase_data"}/db.sqlite`,
+  ...hookNames.length ? [`  Hooks      ${hookNames.join(", ")}`] : [],
+  `  Admin API  ${STUDIO_TOKEN ? "token required" : UNIX_SOCKET ? "open on the socket" : "this machine only (set BUSYBASE_STUDIO_TOKEN for remote access)"}`
+].join(`
+`));
 var shuttingDown = false;
 var shutdown = async (signal) => {
   if (shuttingDown)

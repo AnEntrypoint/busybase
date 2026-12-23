@@ -30,6 +30,28 @@ export async function usage(): Promise<void> {
   void many; void one; void maybe; void inserted; void upserted; void n; void s; void alias;
 }
 
+type Database = {
+  public: {
+    Tables: {
+      todos: { Row: { id: string; title: string | null }; Insert: { id?: string; title?: string | null }; Update: { id?: string; title?: string | null }; Relationships: [] }
+    }
+    Views: { [_ in never]: never }
+  }
+};
+
+export async function typedUsage(): Promise<void> {
+  const typed = createClient<Database>("http://localhost:54321", "local");
+  const { data } = await typed.from("todos").select().eq("id", "1").single();
+  const title: string | null = data.title;
+  await typed.from("todos").insert({ title: "a" });
+  // @ts-expect-error unknown table
+  typed.from("todoz");
+  // @ts-expect-error unknown column
+  typed.from("todos").insert({ titel: "a" });
+  const embedded = await createEmbedded<Database>();
+  await embedded.from("todos").update({ title }).eq("id", "1");
+}
+
 export const hooks: Hooks = {
   beforeSelect: (params, table, ctx: HookContext) => ctx.user ? { ...params, "eq.owner": ctx.user.id } : params,
   canAccess: ({ user, method }) => !!user || method === "GET",

@@ -18,9 +18,9 @@ export const sweepExpired = async (client: Client = getDb()) => {
 
 export const MIN_PASSWORD_LENGTH = Math.max(1, parseInt(process.env.BUSYBASE_MIN_PASSWORD_LENGTH || "") || 6);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+$/;
-const emailError = (email: unknown): string | null =>
+export const emailError = (email: unknown): string | null =>
   typeof email !== "string" || !EMAIL_RE.test(email.trim()) || email.length > 320 ? "Invalid email address" : null;
-const passwordError = (password: unknown): string | null =>
+export const passwordError = (password: unknown): string | null =>
   typeof password !== "string" ? "Password must be a string"
     : password.length < MIN_PASSWORD_LENGTH ? `Password should be at least ${MIN_PASSWORD_LENGTH} characters`
     : password.length > 1024 ? "Password is too long" : null;

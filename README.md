@@ -228,6 +228,7 @@ const { count } = await db.from("todos").select("*", { count: "exact", head: tru
 | `.count("exact")` | Add `count` + `Content-Range` header |
 | `.single()` | Return object (error if 0 rows) |
 | `.maybeSingle()` | Return object or null (no error) |
+| `.csv()` | Return the rows as a CSV string (over HTTP: `Accept: text/csv`) |
 | `.vec(embedding, limit)` | Vector similarity search |
 | `.throwOnError()` | Reject instead of resolving `{ error }` |
 | `.abortSignal(signal)` | Cancel the HTTP request |
@@ -429,29 +430,77 @@ Filters can be written BusyBase-style (`?eq.title=Buy%20milk`) or PostgREST-styl
 
 Open `http://localhost:54321/` once the server runs (it is also served at `/gui` and, behind the studio token, at `/studio/`; `/studio/?token=…` saves the token in the browser). The dashboard is a single self-contained page (no CDN, works offline) with:
 
-- **Overview** — table and user counts, a sign-ups chart, row counts per table, a live change feed and copy-ready client snippets.
-- **Table editor** — search, a filter builder, multi-column sort, resizable/hideable columns, exact pagination, spreadsheet keyboard navigation (arrows, `Enter` to edit, type to start editing, `Space` to select), typed inline edits with undo, a row panel for JSON and long text, bulk delete with undo, CSV/JSON import (drag a file onto the table; insert or upsert by id) and export, live updates, and an **API** tab that turns the current view into SDK, supabase-js or cURL code. The view (filters, sort, page) lives in the URL, so it can be bookmarked and shared.
-- **Users**, **Realtime** inspector (with before/after diffs), **API Explorer** (history, cURL/fetch export), **Request Log**, and **Settings** (theme, density, page size, studio token).
+- **Overview** — table and user counts, a sign-ups chart, row counts per table, a live change feed and copy-ready client snippets. An empty database offers to create a table, import a file or load sample data.
+- **Table editor** — search, a filter builder, multi-column sort, columns you can move, fit and hide, saved views, exact pagination, spreadsheet keyboard navigation (arrows, `Enter` to edit, type to start editing, `Space` to select, paste cells from a spreadsheet), typed inline edits with undo (`Ctrl/⌘ Z`), right-click menus, links to related rows (`customer_id` opens `customers`), similar rows by vector, a row panel for JSON and long text, bulk delete with undo, CSV/JSON/NDJSON import (drag a file onto the table, paste text, or import as a new table; insert or upsert by id) and export, live updates, and an **API** tab that turns the current view into SDK, supabase-js or cURL code. The view (filters, sort, page) lives in the URL, so it can be bookmarked and shared.
+- **Columns** and tables can be renamed, indexed, duplicated, emptied and deleted.
+- **SQL Editor** — read-only until you allow writes; highlighting, completion of tables and columns, saved queries, query plans, run a selection with `Ctrl/⌘ ↵`, results as CSV, JSON or Markdown, history.
+- **Users** — edit email, role and metadata, set a password, sign someone out everywhere.
+- **Realtime** inspector (with before/after diffs), **API Explorer** (history, cURL/fetch export), **Request Log**, and **Settings** (theme, density, page size, studio token, TypeScript types, database backup).
 - `Ctrl/⌘ K` opens a command palette; `?` lists every shortcut. Sign in as any user from the sidebar to see your hooks and row rules exactly as that user would.
 
-Listing tables and users, creating tables and columns, and deleting users go through the Studio admin API, so they work from the server's own machine, or remotely once `BUSYBASE_STUDIO_TOKEN` is set and entered in Settings.
+Listing tables and users, and changing tables, columns and users, go through the Studio admin API, so they work from the server's own machine, or remotely once `BUSYBASE_STUDIO_TOKEN` is set and entered in Settings.
 
 ---
 
 ## CLI
 
+`busybase help` lists every command; `busybase help <command>` shows its options and examples.
+
 ```sh
-busybase serve                           # Start server
-busybase test                            # Full SDK e2e test suite
-busybase signup user@example.com pass    # Register user
-busybase signin user@example.com pass    # Sign in (prints token)
-busybase user                            # Get current user
-busybase insert todos '{"title":"Buy milk"}'
-busybase query  todos done=false
-busybase update todos '{"done":"true"}' title=Buy\ milk
+# Server
+busybase serve --port 8080 --dir ./data --log   # --log prints every request
+busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks file changes
+busybase init                            # starter .env, hooks file and .gitignore entries
+busybase status                          # version, tables and row counts
+busybase open                            # open the dashboard
+busybase test                            # SDK self-test against a running server
+busybase completion zsh                  # Tab completion; also bash and fish
+
+# Tables
+busybase seed                            # sample customers, orders and articles
+busybase create todos title done:boolean priority:integer
+busybase tables
+busybase schema todos
+busybase rename todos tasks
+busybase drop tasks                      # asks first; --force skips the question
+
+# Data
+busybase query todos done=false 'priority>=2' --order priority.desc --limit 10 --table
+busybase insert todos '{"title":"Buy milk"}'   # or @rows.json, or - for stdin
+busybase update todos '{"done":true}' id=42
 busybase delete todos done=true
-busybase vec embeddings '[1,0,0,0]' 5    # Vector search
+busybase vec embeddings '[1,0,0,0]' 5    # vector search
+busybase watch todos                     # print changes as they happen
+busybase sql 'select count(*) from todos'      # read-only unless --write
+busybase sql                             # SQL shell with history and Tab completion
+
+# Move data
+busybase import contacts contacts.csv    # CSV, JSON or NDJSON; --upsert replaces matching ids
+busybase export todos --out todos.csv
+busybase backup nightly.sqlite           # consistent copy while the server runs
+busybase restore nightly.sqlite --dir ./data   # stop the server first
+
+# Code and auth
+busybase types --out src/database.types.ts     # TypeScript types from your tables
+busybase signup user@example.com         # asks for the password if you leave it out
+busybase signin user@example.com         # later commands run as this user, until signout
+busybase user
+busybase users                           # list; also add, update, signout and delete
 ```
+
+Filters are `col=v`, `col!=v`, `col>v`, `col>=v`, `col<v`, `col<=v`, `col~text` (contains), `col:null` and `col:!null`; quote the ones your shell would interpret. Results print as a table in a terminal and as JSON when piped; choose with `--json`, `--table` or `--csv`. CSV imports accept commas, semicolons, tabs or `|`, turn headers such as `First Name` into `first_name`, and keep leading zeros. Commands talk to `BUSYBASE_URL` (or `--url`). `status`, `tables`, `schema`, `create`, `rename`, `drop`, `seed`, `users`, `sql`, `types` and `backup` use the admin API, so a remote server needs `BUSYBASE_STUDIO_TOKEN` (or `--token`). The signed-in session is stored in `~/.busybase/sessions.json`, readable only by you.
+
+### Typed queries
+
+```ts
+import { createClient } from "busybase";
+import type { Database } from "./database.types";
+
+const db = createClient<Database>("http://localhost:54321", "local");
+const { data } = await db.from("todos").select();   // table names, columns and rows are typed
+```
+
+The generated file has the shape `supabase gen types` produces, so it works with `@supabase/supabase-js` too.
 
 ---
 
@@ -463,8 +512,9 @@ busybase vec embeddings '[1,0,0,0]' 5    # Vector search
 | `BUSYBASE_DIR` | `busybase_data` | Data directory (`db.sqlite` file) |
 | `BUSYBASE_URL` | `http://localhost:54321` | Public URL (used in reset email links) |
 | `BUSYBASE_CORS_ORIGIN` | `*` | CORS origin header |
-| `BUSYBASE_STUDIO_TOKEN` | — | When set, gates all `/studio*` routes behind a token check (`?token=` or `Authorization: Bearer`) |
-| `BUSYBASE_HOOKS` | — | Path to your hooks file |
+| `BUSYBASE_STUDIO_TOKEN` | — | When set, gates all `/studio*` routes behind a token check (`?token=` or `Authorization: Bearer`). Without it, those routes answer only on localhost, and refuse other websites, other origins and proxied requests |
+| `BUSYBASE_HOOKS` | — | Path to your hooks file. The server refuses to start if it cannot be loaded |
+| `BUSYBASE_LOG` | — | Set to `1` to print every request (method, status, path, time) |
 | `BUSYBASE_SMTP_HOST` | — | SMTP hostname |
 | `BUSYBASE_SMTP_PORT` | `587` | SMTP port |
 | `BUSYBASE_SMTP_USER` | — | SMTP username |
@@ -502,6 +552,10 @@ Download from [Releases](https://github.com/AnEntrypoint/busybase/releases).
 - **CLI = SDK = Server** — the CLI uses the real SDK, making `busybase test` a true e2e test runner
 
 ---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): `bun install`, `bun run dev`, `bun run check`.
 
 ## License
 

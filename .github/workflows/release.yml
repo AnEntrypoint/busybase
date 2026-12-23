@@ -35,20 +35,11 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - name: Build standalone
-        run: bun build src/cli.ts --compile --target=${{ matrix.target }} --outfile=${{ matrix.artifact }}
+        run: bun run compile ${{ matrix.target }} ${{ matrix.artifact }}
 
-      - name: Smoke test standalone
+      - name: Smoke test standalone outside the checkout
         shell: bash
-        run: |
-          ./${{ matrix.artifact }} serve &
-          pid=$!
-          ready=0
-          for i in $(seq 1 30); do if curl -sf http://localhost:54321/healthz >/dev/null; then ready=1; break; fi; sleep 1; done
-          studio=0
-          if [ "$ready" = "1" ] && curl -sf http://localhost:54321/studio/ | grep -q adoptUrlToken; then studio=1; fi
-          kill $pid 2>/dev/null || true
-          if [ "$ready" != "1" ]; then echo "standalone binary failed to start"; exit 1; fi
-          if [ "$studio" != "1" ]; then echo "standalone binary does not serve the admin GUI at /studio/"; exit 1; fi
+        run: bash scripts/smoke-standalone.sh ${{ matrix.artifact }}
 
       - uses: actions/upload-artifact@v6
         with:

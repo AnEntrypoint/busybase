@@ -109,13 +109,16 @@ ${dotStuff(html)}\r
 };
 var hooksFile = process.env.BUSYBASE_HOOKS;
 var userHooks = {};
+var hooksLoadError = null;
 if (hooksFile) {
   try {
     const mod = await (hooksFile.startsWith(".") ? import(Bun.resolveSync(hooksFile, process.cwd())) : import(hooksFile));
     userHooks = mod.default ?? mod.hooks ?? mod;
     console.log(`[BusyBase] Hooks loaded: ${hooksFile}`);
   } catch (e) {
-    console.warn(`[BusyBase] Could not load hooks file: ${hooksFile}`, e);
+    hooksLoadError = e;
+    console.error(`[BusyBase] Could not load hooks file: ${hooksFile}
+  ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 var hooks = userHooks;
@@ -1090,6 +1093,17 @@ var handleAuth = async (client, action, req, B, ip = "unknown") => {
   return null;
 };
 
+// src/tabular.ts
+var cellText = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+var csvCell = (v) => {
+  const s = cellText(v);
+  return /[",\r\n]/.test(s) || s !== s.trim() ? `"${s.replace(/"/g, '""')}"` : s;
+};
+var csvLine = (values) => values.map(csvCell).join(",");
+var columnsOf = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r)))];
+var toCsv = (rows, columns = columnsOf(rows)) => [csvLine(columns), ...rows.map((r) => csvLine(columns.map((c) => r[c])))].join(`
+`);
+
 // src/query.ts
 var quoteListValue = (v) => {
   const s = String(v);
@@ -1119,6 +1133,7 @@ class QueryBuilder {
   mode = "many";
   head = false;
   shouldThrow = false;
+  asCsv = false;
   constructor(exec, table, method = "GET", body) {
     this.exec = exec;
     this.state = { table, method, filters: [], order: [], prefer: new Set, body };
@@ -1223,6 +1238,10 @@ class QueryBuilder {
     this.shouldThrow = true;
     return this;
   }
+  csv() {
+    this.asCsv = true;
+    return this;
+  }
   single() {
     this.mode = "single";
     return this;
@@ -1250,6 +1269,8 @@ class QueryBuilder {
     if (this.head)
       return { data: null, error: null, ...base };
     const data = res.data;
+    if (this.asCsv)
+      return { data: toCsv(Array.isArray(data) ? data : data ? [data] : []), error: null, ...base };
     if (this.mode !== "many" && Array.isArray(data)) {
       if (data.length > 1 || this.mode === "single" && data.length === 0)
         return { data: null, error: multipleRows(data.length), ...base, status: 406 };

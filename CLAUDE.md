@@ -6,7 +6,12 @@ BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQ
 
 ### Source Files (src/)
 - `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, `/studio/api/*` to studio-api.ts, static files, WebSocket upgrade.
-- `studio-api.ts` — Studio admin API used by the GUI: schema with row counts and typed columns, create/drop table, add column, delete user.
+- `studio-api.ts` — Studio admin API used by the GUI and CLI: schema with row counts, typed columns and an `indexed` flag; create/rename/duplicate/truncate/drop table; add/rename/index/drop column; edit, sign out and delete users; sample data, SQL, types, backup. Renaming or duplicating a table recreates its `uq_<table>_id` index, which upserts rely on.
+- `sample-data.ts` — `sampleTables()`: the customers, orders and articles used by `busybase seed` and the GUI.
+- `sql-console.ts` — `runSql` (statement splitter, refused statements, one transaction) and `backupResponse` (`VACUUM INTO` a private temp file, streamed; the size is in `X-Backup-Size` because Bun drops `Content-Length` on streams). Each run opens its own connection: libSQL's `"read"` batch mode does not block writes on local files, so read-only runs set `PRAGMA query_only=ON`, which must never touch the shared connection.
+- `typegen.ts` — `generateTypes(schema)`: the `Database` type in the shape of `supabase gen types`, consumed by `BBClient<DB>`.
+- `tabular.ts` — CSV/NDJSON/JSON reading and writing and terminal tables for the CLI, `.csv()` and `Accept: text/csv`. `detectDelimiter` and `columnNames` (header to valid, unique column name) have twins in `gui.html`; change both.
+- `selftest.ts` — the `busybase test` self-test.
 - `db.ts` — libSQL access layer: lazy default client (`getDb()`; importing the module opens nothing), schema helpers (`ensureTableIn`, `getColumnsIn`), column typing (`inferColumnType`, `encodeValue`/`decodeValue`/`decodeRow`), `RETURNING`-based writes (`insertRowsIn`, `updateRowsByIdIn`, `updateWhereIn`, `deleteWhereIn`), paged reads (`selectRowsIn`, `countRowsIn`, `vecSearchIn`), the parameterized filter compiler (`toFilterArgs`) and order compiler (`parseOrder`/`orderSql`), session/user helpers, CORS headers, response helpers (`ok`, `err`).
 - `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin (plus refresh-token grant), user get/update, logout, password recovery, token verify. Keypair nonces and reset tokens are DB-backed (`_nonces`/`_reset_tokens`).
 - `rest.ts` — All `/rest/v1/*` CRUD handlers (GET/POST/PUT/PATCH/DELETE), hook integration (every data hook gets a trailing `ctx = { user, method, req }`).
@@ -17,7 +22,7 @@ BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQ
 - `sdk.ts` — Browser/Node client SDK. Ed25519 keypair auth, email auth (auto-refresh within 24h of expiry, sign-out scopes, `verifyOtp` recovery), table CRUD via `query.ts`, realtime channels with `filter`. `BB(url, key, { auth: { persistSession, autoRefreshToken, storage }, global: { headers, fetch } })`.
 - `types.d.ts` — Hand-written public types (`BBClient`, `QueryBuilder`, `AuthClient`, `RealtimeChannel`, `User`, `Session`, …) re-exported by `sdk.d.ts` and `embedded.d.ts`. `tests/type-conformance.ts` assigns the real implementations to these interfaces, and `tsconfig.dts.json` compiles `tests/dts/consumer.ts` against the published declarations in strict mode; both run in `bun run typecheck`.
 - `embedded.ts` — In-process libSQL mode. Use `createEmbedded({ dir })` for zero-config local usage.
-- `cli.ts` — CLI: `busybase serve`, `busybase test`, plus table/auth commands.
+- `cli.ts` — CLI. Every command is an entry in `COMMANDS` (usage, help text, examples, `run`), and help is generated from it. Sessions are stored per server URL in `~/.busybase/sessions.json` (`BUSYBASE_HOME` overrides the directory; tests set it).
 
 ### Build Step
 Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `package.json` exports and `bin` point to the built `.js` files, which are committed (git-installed consumers resolve them directly), so rebuild before committing a source change. The GitHub Actions publish workflow runs all build steps before `npm publish`. When developing locally with Bun, run `bun run src/cli.ts` directly.
@@ -26,8 +31,9 @@ Run `bun run build` to compile `.ts` sources to `.js` artifacts in `src/`. The `
 - `BUSYBASE_DIR` — Data directory (default: `busybase_data`). SQLite file stored at `<dir>/db.sqlite`.
 - `BUSYBASE_PORT` — Server port (default: `54321`)
 - `BUSYBASE_CORS_ORIGIN` — CORS origin header (default: `*`)
-- `BUSYBASE_HOOKS` — Path to hooks file (optional). This file is dynamically `import()`ed with full process privileges at startup — it must be an operator-controlled path (config/deploy-time), never derived from end-user input.
-- `BUSYBASE_STUDIO_TOKEN` — When set, gates all `/studio*` routes behind a token check (`?token=` query param or `Authorization: Bearer` header). Unset by default, when only loopback (or a Unix socket) may reach Studio; set it before exposing Studio beyond localhost.
+- `BUSYBASE_HOOKS` — Path to hooks file (optional). This file is dynamically `import()`ed with full process privileges at startup — it must be an operator-controlled path (config/deploy-time), never derived from end-user input. If it cannot be loaded the server exits, because the file holds access rules.
+- `BUSYBASE_STUDIO_TOKEN` — When set, gates all `/studio*` routes behind a token check (`?token=` query param or `Authorization: Bearer` header). Unset by default, when `studioDenial` in server.ts only admits loopback (or a Unix socket) with a local `Host`, no proxy headers and no foreign `Origin`; the last two checks stop other websites and DNS rebinding from driving a developer's local server.
+- `BUSYBASE_LOG` — `1` prints every request (path only, never the query string, which may hold tokens)
 - `BUSYBASE_URL` — Used in password-reset emails
 - `BUSYBASE_SMTP_HOST/PORT/USER/PASS/FROM` — SMTP config for built-in email transport
 - `BUSYBASE_MAX_BODY_SIZE` — Max request body size in bytes (default: `10485760`, 10MB)
@@ -77,19 +83,22 @@ Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it
 ### Studio Server Routes (server.ts)
 - `GET /studio` — 301 redirects to `/studio/`, keeping the query string (so `?token=` survives)
 - `GET /studio/` — serves the admin GUI; any other non-API `/studio/*` path is 404
-- `GET /studio/config` — returns `{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
+- `POST /studio/api/sql` (`{ sql, write }`), `GET /studio/api/types`, `GET /studio/api/backup` — see `sql-console.ts` and `typegen.ts`; SQL writes bypass hooks and realtime
+- `GET /studio/config` — returns `{ version, BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
 - `GET /studio/api/tables` — returns `{ data: string[] }` of all table names via `tableNames()` from db.ts
 - `GET /studio/api/users` — returns `{ data }` of all `_users` rows with `pw` and `pubkey` stripped (`clean()`); gated like every `/studio*` route
-- `/studio/api/schema`, `/studio/api/tables` (POST), `/studio/api/tables/:name` (GET/DELETE), `/studio/api/tables/:name/columns` (POST), `/studio/api/users/:id` (DELETE) — the admin API in `src/studio-api.ts` (`handleStudioApi`), dispatched before the legacy routes above. Table names must be identifiers and not reserved; column types are `TEXT`/`INTEGER`/`REAL`/`BOOLEAN`/`JSON` (created through `ensureTableIn` with a typed sample row, `id TEXT` first). Deleting a user also deletes their `_sessions` and `_reset_tokens`.
+- `/studio/api/schema`, `/studio/api/tables` (POST), `/studio/api/tables/:name` (GET/DELETE), `/studio/api/tables/:name/columns` (POST), `/studio/api/users/:id` (DELETE), and the `PATCH`/`duplicate`/`truncate`/`signout`/`sample` routes beside them — the admin API in `src/studio-api.ts` (`handleStudioApi`), dispatched before the legacy routes above. Table names must be identifiers and not reserved; column types are `TEXT`/`INTEGER`/`REAL`/`BOOLEAN`/`JSON` (created through `ensureTableIn` with a typed sample row, `id TEXT` first). Deleting a user, or setting a new password for one, also deletes their `_sessions` and `_reset_tokens`.
 
 ## GUI
 
 `src/gui.html`, served at `/`, `/gui` and `/studio/` (imported as text in server.ts, so restart the server to see edits), is the single-page admin app. It is one self-contained file with no external requests: inline CSS (shadcn neutral oklch tokens, light/dark, `compact` density) and one inline ES module containing a small keyed virtual DOM (`h`, `patch`, `patchKids`; props `key`, `ref`, `onmount`, `html`; `on*` handlers are delegated through `el.__on`), lucide icon paths, and the app. The look follows the shadcn `dashboard-01` block (v0 "Shadcn Dashboard" template): inset sidebar, KPI section cards, interactive area chart, data table.
 
-State lives in one module-level `S` object; `render()` batches a redraw per animation frame. Routing is hash-based: `#/`, `#/users`, `#/realtime`, `#/api`, `#/logs`, `#/settings`, `#/tables/<name>?tab&page&size&order&q&f=col.op.value` (the table view is kept in the URL with `history.replaceState`). Preferences persist in `localStorage` under `bb.*`; the session and keypair keep the old keys `_bb_gui_session`, `_bb_privkey`, `_bb_pubkey`.
+State lives in one module-level `S` object; `render()` batches a redraw per animation frame. Routing is hash-based: `#/`, `#/users`, `#/realtime`, `#/sql`, `#/api`, `#/logs`, `#/settings`, `#/tables/<name>?tab&page&size&order&q&f=col.op.value` (the table view is kept in the URL with `history.replaceState`). Preferences persist in `localStorage` under `bb.*`; the session and keypair keep the old keys `_bb_gui_session`, `_bb_privkey`, `_bb_pubkey`.
 
-- **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events.
-- **Overview, Users, Realtime, API Explorer, Request Log, Settings** pages; command palette (`Ctrl/⌘ K`); shortcuts dialog (`?`).
+- **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events. Column order, widths, hidden columns and saved views persist per table (`bb.order.*`, `bb.widths.*`, `bb.hidden.*`, `bb.views.*`; `forgetGrid` moves or clears them). `relatedTable` links `<name>_id` columns to a table by name.
+- **Unsaved input** — `leaveSheet` asks before discarding row edits and `leaveDialog` offers Reopen; use them, not `closeSheet`/`closeDialog`, for Esc, overlay and close buttons. Undo toasts feed `undoStack` (`Ctrl/⌘ Z`).
+- **SQL editor** — a transparent textarea over a highlighted `<pre>` with identical metrics (`SqlInput`); suggestions come from `sqlSuggest`.
+- **Overview, Users, Realtime, SQL Editor, API Explorer, Request Log, Settings** pages; command palette (`Ctrl/⌘ K`); shortcuts dialog (`?`).
 - Tables, users, schema and table/column creation need the studio admin API (`/studio/api/*`), so they work from localhost or with the studio token saved in Settings (sent as `?token=`). A `?token=` in the page's own URL (e.g. `/studio/?token=…`) is saved the same way and stripped from the address bar (`adoptUrlToken`). Without it the GUI still browses and edits any table opened by name.
 
 Overlay focus: `refocus()` restores focus one frame later and skips when another overlay opened meanwhile; keyboard shortcuts are gated on state (`S.menu`, `S.dialog`, …), not on what is in the DOM, because the DOM updates a frame late.
