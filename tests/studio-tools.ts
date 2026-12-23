@@ -89,6 +89,69 @@ console.log("\n[types and backup]");
   assert((await (await fetch(`${BASE}/studio/config`)).json() as any).data.version === (await Bun.file(ROOT + "package.json").json()).version, "config reports the version");
 }
 
+console.log("\n[manage tables]");
+{
+  const api = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(`${BASE}/studio/api${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, ...await res.json() as any };
+  };
+  const column = async (table: string, name: string) => (await api(`/tables/${table}`)).data.columns.find((c: any) => c.name === name);
+  const seeded = await api("/sample", "POST");
+  assert(seeded.status === 201 && seeded.data.tables.map((t: any) => t.name).join() === "customers,orders,articles", "Sample data is created", seeded);
+  assert((await api("/sample", "POST")).status === 409 && (await api("/tables/customers")).data.count === 12, "Sample data is never added twice");
+  const near = await (await fetch(`${BASE}/rest/v1/articles?vec=${encodeURIComponent("[0.9,0.1,0.05]")}&limit=2`)).json() as any;
+  assert(near.data[0].id === "article-1" && near.data[1].id === "article-2", "Sample articles work with vector search", near);
+
+  assert((await api("/tables/orders/columns/status", "PATCH", { indexed: true })).data.columns.find((c: any) => c.name === "status").indexed === true, "A column can be indexed");
+  assert(/USING INDEX/.test((await sql("explain query plan select * from orders where status = 'paid'")).data.rows.flat().join()), "Queries use the index");
+  const renamed = await api("/tables/orders/columns/status", "PATCH", { name: "state" });
+  assert(renamed.data.columns.some((c: any) => c.name === "state" && c.indexed) && !renamed.data.columns.some((c: any) => c.name === "status"), "Renaming a column keeps its index", renamed);
+  assert((await api("/tables/orders/columns/state", "PATCH", { name: "ITEM" })).status === 409 && (await api("/tables/orders/columns/state", "PATCH", { name: "a b" })).status === 400, "Taken and invalid column names are refused");
+  await api("/tables/orders/columns/state", "PATCH", { indexed: false });
+  assert((await column("orders", "state")).indexed === false, "An index can be removed");
+  await api("/tables/orders/columns/state", "PATCH", { indexed: true });
+  assert((await api("/tables/orders/columns/state", "DELETE")).status === 200 && !(await column("orders", "state")), "An indexed column can be deleted");
+  assert((await api("/tables/orders/columns/id", "DELETE")).status === 400 && (await api("/tables/orders/columns/id", "PATCH", { indexed: false })).status === 409, "The id column and its index are protected");
+  assert((await api("/tables/orders/columns/nope", "DELETE")).status === 404, "An unknown column is 404");
+
+  assert((await api("/tables/orders", "PATCH", { name: "Customers" })).status === 409 && (await api("/tables/orders", "PATCH", { name: "_users" })).status === 400, "Taken and reserved table names are refused");
+  assert((await api("/tables/orders", "PATCH", { name: "sales" })).data.count === 36 && (await api("/tables/orders")).status === 404, "A table can be renamed");
+  assert((await fetch(`${BASE}/rest/v1/sales?on_conflict=id`, { method: "POST", headers: { "Content-Type": "application/json", Prefer: "resolution=merge-duplicates" }, body: '{"id":"order-1001","item":"Changed"}' })).ok && (await api("/tables/sales")).data.count === 36, "Upsert by id still works after a rename");
+  const copy = await api("/tables/sales/duplicate", "POST", { name: "sales_copy" });
+  assert(copy.status === 201 && copy.data.count === 36 && copy.data.columns.find((c: any) => c.name === "paid").type === "BOOLEAN" && copy.data.columns[0].indexed, "A copy has the rows, types and id index", copy);
+  assert((await api("/tables/sales/duplicate", "POST", { name: "sales_empty", rows: false })).data.count === 0, "A copy can leave the rows out");
+  assert((await api("/tables/sales_copy/truncate", "POST")).data.deleted === 36 && (await api("/tables/sales_copy")).data.count === 0 && (await api("/tables/sales")).data.count === 36, "Emptying a table keeps it and leaves the original alone");
+  assert((await api("/tables/_users/truncate", "POST")).status === 400 && (await api("/tables/_users/columns/pw", "DELETE")).status === 400, "Auth tables cannot be changed this way");
+}
+
+console.log("\n[csv]");
+{
+  const { default: BB } = await import("../src/sdk.ts");
+  const res = await fetch(`${BASE}/rest/v1/customers?select=id,name&order=id.asc&limit=1`, { headers: { Accept: "text/csv" } });
+  assert(res.headers.get("Content-Type")?.startsWith("text/csv") === true && await res.text() === "id,name\ncustomer-1,Amara Osei", "Accept: text/csv returns CSV");
+  assert((await fetch(`${BASE}/rest/v1/customers?nope=zz.1`, { headers: { Accept: "text/csv" } })).status === 400, "Errors stay errors with text/csv");
+  const viaSdk = await BB(BASE, "local").from("customers").select("id,plan").order("id").limit(1).csv();
+  assert(viaSdk.data === "id,plan\ncustomer-1,pro", "csv() returns a string", viaSdk);
+}
+
+console.log("\n[manage users]");
+{
+  const post = (path: string, body: unknown, headers = {}) => fetch(`${BASE}${path}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) }).then(async r => ({ status: r.status, ...await r.json() as any }));
+  const patch = (id: string, body: unknown) => fetch(`${BASE}/studio/api/users/${id}`, { method: "PATCH", body: JSON.stringify(body) }).then(async r => ({ status: r.status, ...await r.json() as any }));
+  await post("/auth/v1/signup", { email: "one@example.com", password: "first-pass" });
+  await post("/auth/v1/signup", { email: "two@example.com", password: "first-pass" });
+  const login = (password: string) => post("/auth/v1/token?grant_type=password", { email: "one@example.com", password });
+  const first = await login("first-pass"), id = first.data.user.id, token = first.data.session.access_token;
+  const who = (t: string) => fetch(`${BASE}/auth/v1/user`, { headers: { Authorization: `Bearer ${t}` } }).then(r => r.status);
+  const edited = await patch(id, { role: "admin", data: { plan: "pro" } });
+  assert(edited.data.role === "admin" && JSON.parse(edited.data.meta).plan === "pro" && !("pw" in edited.data), "Role and metadata change, and the password hash is not returned", edited);
+  assert(await who(token) === 200, "Editing a profile keeps the user signed in");
+  assert((await patch(id, { email: "TWO@example.com" })).status === 409 && (await patch(id, { email: "nope" })).status === 400 && (await patch(id, { password: "x" })).status === 400 && (await patch(id, {})).status === 400 && (await patch("missing", { role: "x" })).status === 404, "Bad changes are refused");
+  assert((await patch(id, { password: "second-pass" })).status === 200 && await who(token) === 401 && (await login("first-pass")).error && !(await login("second-pass")).error, "A new password replaces the old one and ends sessions");
+  const out = await post(`/studio/api/users/${id}/signout`, {});
+  assert(out.data.sessions >= 1 && !(await login("second-pass")).error, "Signing out everywhere ends sessions but keeps the account", out);
+}
+
 console.log("\n[startup]");
 {
   const taken = await failStart({});

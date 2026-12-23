@@ -80,6 +80,20 @@
     color: var(--muted);
     flex: 1;
   }
+  .doc-search { position: relative; margin-left: auto; width: min(320px, 40vw); }
+  .doc-search + .topbar-actions { margin-left: 12px; }
+  .doc-search input { width: 100%; height: 34px; padding: 0 34px 0 12px; font: 400 14px var(--font-sans); color: var(--text); background: var(--bg3); border: 1px solid var(--border); border-radius: var(--radius-sm); outline: none; }
+  .doc-search input:focus { border-color: var(--accent); }
+  .doc-search input::-webkit-search-cancel-button { display: none; }
+  .doc-search kbd { position: absolute; right: 8px; top: 7px; font: 12px var(--font-mono); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 6px; pointer-events: none; }
+  .doc-results { position: absolute; top: 40px; right: 0; width: min(460px, calc(100vw - 24px)); max-height: 60vh; overflow: auto; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+  .doc-results a { display: block; padding: 8px 10px; border-radius: var(--radius-sm); color: var(--text); text-decoration: none; line-height: 1.4; }
+  .doc-results a[aria-selected="true"] { background: var(--bg4); }
+  .doc-results small { display: block; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .doc-results mark { background: none; color: var(--accent2); font-weight: 600; }
+  .doc-results p { padding: 10px; margin: 0; color: var(--muted); }
+  [data-theme="light"] .doc-results mark { color: var(--accent); }
+  @media (max-width: 640px) { .doc-search kbd, .topbar-title, .topbar-sep, .topbar .topbar-link { display: none; } }
   .topbar-actions {
     display: flex;
     align-items: center;
@@ -568,6 +582,11 @@
   <a href="index.html" class="topbar-logo">Busy<span>Base</span></a>
   <div class="topbar-sep"></div>
   <span class="topbar-title">Documentation</span>
+  <div class="doc-search" role="search">
+    <input id="docSearch" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="docResults">
+    <kbd>/</kbd>
+    <div id="docResults" class="doc-results" role="listbox" hidden></div>
+  </div>
   <div class="topbar-actions">
     <a href="index.html" class="topbar-link">Home</a>
     <a href="https://github.com/AnEntrypoint/busybase" class="topbar-link" target="_blank" rel="noopener">GitHub</a>
@@ -1357,11 +1376,11 @@ db.removeAllChannels();</code></pre>
         <table>
           <thead><tr><th>Page</th><th>Description</th></tr></thead>
           <tbody>
-            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets</td></tr>
-            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, typed inline edits with undo, bulk delete, CSV/JSON import and export, live updates, code export</td></tr>
-            <tr><td><strong>Users</strong></td><td>Search, create and delete users</td></tr>
+            <tr><td><strong>Overview</strong></td><td>Table and user counts, sign-ups chart, row counts per table, live change feed, client snippets. An empty database offers to create a table, import a file or load sample data</td></tr>
+            <tr><td><strong>Table editor</strong></td><td>Search, filter builder, multi-column sort, pagination with exact counts, saved views, typed inline edits with undo (<code>Ctrl/⌘ Z</code>), paste from spreadsheets, movable and fitted columns, right-click menus, links to related rows (<code>customer_id</code> opens <code>customers</code>), similar rows by vector, bulk delete, CSV/JSON/NDJSON import and export, live updates, code export. The Columns tab renames, deletes and indexes columns</td></tr>
+            <tr><td><strong>Users</strong></td><td>Search, create, edit and delete users, set passwords, sign someone out everywhere</td></tr>
             <tr><td><strong>Realtime</strong></td><td>Live INSERT/UPDATE/DELETE inspector with before/after diffs</td></tr>
-            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; selections, CSV, history</td></tr>
+            <tr><td><strong>SQL Editor</strong></td><td>Run SQL, read-only until you allow writes; highlighting, completion of tables and columns, saved queries, query plans, history, CSV/JSON/Markdown results</td></tr>
             <tr><td><strong>API Explorer</strong></td><td>Send any REST/auth request, history, cURL/fetch export</td></tr>
             <tr><td><strong>Request Log</strong></td><td>Redacted log of the GUI's own requests</td></tr>
             <tr><td><strong>Settings</strong></td><td>Theme, density, page size, studio token, server config (no secrets)</td></tr>
@@ -1381,6 +1400,13 @@ db.removeAllChannels();</code></pre>
             <tr><td><code>GET /studio/api/backup</code></td><td>A consistent copy of the database file</td></tr>
             <tr><td><code>GET /studio/api/schema</code></td><td>Tables with row counts and typed columns</td></tr>
             <tr><td><code>POST /studio/api/tables</code>, <code>GET</code>/<code>DELETE /studio/api/tables/:name</code>, <code>POST /studio/api/tables/:name/columns</code>, <code>DELETE /studio/api/users/:id</code></td><td>Create/inspect/drop tables, add columns, delete users (and their sessions)</td></tr>
+            <tr><td><code>PATCH /studio/api/tables/:name</code></td><td><code>{ name }</code> renames the table</td></tr>
+            <tr><td><code>POST /studio/api/tables/:name/duplicate</code></td><td><code>{ name, rows? }</code> copies the table; <code>rows: false</code> copies only its columns</td></tr>
+            <tr><td><code>POST /studio/api/tables/:name/truncate</code></td><td>Deletes every row and keeps the table</td></tr>
+            <tr><td><code>PATCH</code>/<code>DELETE /studio/api/tables/:name/columns/:column</code></td><td><code>{ name }</code> renames, <code>{ indexed }</code> adds or removes an index; <code>DELETE</code> removes the column. <code>id</code> is protected</td></tr>
+            <tr><td><code>PATCH /studio/api/users/:id</code></td><td><code>{ email?, password?, role?, data? }</code>. A new password ends the user's sessions; <code>data</code> replaces their metadata</td></tr>
+            <tr><td><code>POST /studio/api/users/:id/signout</code></td><td>Ends every session of the user</td></tr>
+            <tr><td><code>POST /studio/api/sample</code></td><td>Adds the sample tables; 409 if one of the names is taken</td></tr>
             <tr><td><code>GET /studio/config</code></td><td>Returns <code>{ BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }</code> (no secrets)</td></tr>
             <tr><td><code>GET /studio/api/tables</code></td><td>Returns <code>{ data: string[] }</code> of all table names</td></tr>
             <tr><td><code>GET /studio/api/users</code></td><td>Returns <code>{ data }</code> of all users with password hashes and public keys stripped</td></tr>
@@ -1991,6 +2017,9 @@ await db.from("todos").insert([{ title: "A" }, { title: "B" }]);</code></pre>
             <tr><td><code>.count("exact")</code></td><td>Include <code>count</code> in response and <code>Content-Range</code> header</td></tr>
             <tr><td><code>.single()</code></td><td>Expect exactly one row — returns object (not array). Error if 0 or multiple rows.</td></tr>
             <tr><td><code>.maybeSingle()</code></td><td>Return first row as object, or <code>null</code> if no rows. No error on empty.</td></tr>
+            <tr><td><code>.csv()</code></td><td>Return the rows as one CSV string. Over HTTP, send <code>Accept: text/csv</code>.</td></tr>
+            <tr><td><code>.throwOnError()</code></td><td>Throw instead of returning <code>error</code></td></tr>
+            <tr><td><code>.abortSignal(signal)</code></td><td>Cancel the request with an <code>AbortController</code></td></tr>
             <tr><td><code>.select(cols)</code></td><td>Override column selection on a query chain</td></tr>
             <tr><td><code>.vec(embedding, limit)</code></td><td>Vector similarity search — returns rows sorted by <code>_distance</code> ascending</td></tr>
           </tbody>
@@ -2013,7 +2042,7 @@ const { data, count } = await db.from("posts")
     <!-- ── CLI Reference ── -->
     <div class="doc-section" id="cli">
       <h2>CLI Reference</h2>
-      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. Output is JSON; add <code>--table</code> or <code>--csv</code> for the other formats.</p>
+      <p>Run <code>busybase help</code> for every command, or <code>busybase help &lt;command&gt;</code> for its options and examples. In a terminal, results print as a table; piped, they are JSON. Choose with <code>--json</code>, <code>--table</code> or <code>--csv</code>.</p>
 
       <h3>Server</h3>
 <pre><code class="language-bash">busybase serve --port 8080 --dir ./data --log
@@ -2021,21 +2050,30 @@ busybase serve --hooks ./busybase.hooks.js --watch   # restart when the hooks fi
 busybase init                    # starter .env, hooks file and .gitignore entries
 busybase status
 busybase open                    # open the dashboard
-busybase test                    # SDK self-test against a running server</code></pre>
+busybase test                    # SDK self-test against a running server
+busybase completion zsh          # Tab completion; also bash and fish</code></pre>
+
+      <h3>Tables</h3>
+<pre><code class="language-bash">busybase seed                    # sample customers, orders and articles
+busybase create todos title done:boolean priority:integer
+busybase tables
+busybase schema todos
+busybase rename todos tasks
+busybase drop tasks              # asks first; --force skips the question</code></pre>
 
       <h3>Data</h3>
-<pre><code class="language-bash">busybase tables
-busybase schema todos
-busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
+<pre><code class="language-bash">busybase query todos done=false 'priority&gt;=2' --order priority.desc --limit 10 --table
 busybase insert todos '{"title":"Buy milk"}'     # or @rows.json, or - for stdin
 busybase update todos '{"done":true}' id=42
 busybase delete todos done=true
 busybase vec articles '[0.9,0.1,0.0,0.0]' 5
 busybase watch todos             # print changes as they happen
-busybase sql 'select count(*) from todos'        # read-only unless --write</code></pre>
+busybase sql 'select count(*) from todos'        # read-only unless --write
+busybase sql                     # SQL shell with history and Tab completion</code></pre>
       <p>Filters: <code>col=v</code>, <code>col!=v</code>, <code>col&gt;v</code>, <code>col&gt;=v</code>, <code>col&lt;v</code>, <code>col&lt;=v</code>, <code>col~text</code> (contains), <code>col:null</code>, <code>col:!null</code>.</p>
 
       <h3>Import, export, backup</h3>
+<p>CSV files may use commas, semicolons, tabs or <code>|</code>. Headers such as <code>First Name</code> become <code>first_name</code>, and values with leading zeros stay text.</p>
 <pre><code class="language-bash">busybase import contacts contacts.csv --upsert   # CSV, JSON or NDJSON
 busybase export todos --out todos.csv
 busybase backup nightly.sqlite                   # consistent copy while the server runs
@@ -2043,11 +2081,17 @@ busybase restore nightly.sqlite --dir ./data     # stop the server first</code><
 
       <h3>Types and auth</h3>
 <pre><code class="language-bash">busybase types --out src/database.types.ts       # use with createClient&lt;Database&gt;()
-busybase signup user@example.com mypassword
-busybase signin user@example.com mypassword      # later commands run as this user
+busybase signup user@example.com                 # asks for the password
+busybase signin user@example.com                 # later commands run as this user
 busybase user
-busybase signout</code></pre>
-      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
+busybase signout
+
+busybase users                                   # list everyone
+busybase users add ada@example.com --role admin
+busybase users update ada@example.com --password 'new secret'
+busybase users signout ada@example.com           # end every session
+busybase users delete ada@example.com</code></pre>
+      <p>A remote server needs <code>--url</code>, and <code>--token</code> (or <code>BUSYBASE_STUDIO_TOKEN</code>) for the commands that use the admin API: <code>status</code>, <code>tables</code>, <code>schema</code>, <code>create</code>, <code>rename</code>, <code>drop</code>, <code>seed</code>, <code>users</code>, <code>sql</code>, <code>types</code> and <code>backup</code>.</p>
     </div>
 
     <!-- ── Self-hosting ── -->
@@ -2251,7 +2295,7 @@ export const onRequest = async (req) => {
 // ── Highlight.js init ──
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('pre code').forEach(el => {
-    hljs.highlightElement(el);
+    window.hljs?.highlightElement(el);
 
     // Add copy button to each pre
     const pre = el.closest('pre');
@@ -2270,6 +2314,69 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 });
+
+// ── Search ──
+const searchIndex = [];
+document.querySelectorAll('.doc-section').forEach(section => {
+  let entry = null;
+  const page = section.querySelector('h1,h2')?.textContent.trim() || section.id;
+  section.querySelectorAll('h1,h2,h3,p,li,tr,pre').forEach(el => {
+    if (/^H[123]$/.test(el.tagName)) {
+      if (el.tagName === 'H3' && !el.id) el.id = section.id + '-' + el.textContent.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      entry = { page, title: el.textContent.trim(), id: el.tagName === 'H3' ? el.id : section.id, text: '' };
+      searchIndex.push(entry);
+    } else if (entry && !(el.tagName === 'P' && el.closest('li'))) entry.text += ' ' + el.textContent.replace(/\s+/g, ' ').trim();
+  });
+});
+const searchBox = document.getElementById('docSearch'), searchList = document.getElementById('docResults');
+let searchAt = 0;
+const escapeHtml = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const markWords = (s, words) => {
+  const re = new RegExp('(' + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+  return s.split(re).map((part, i) => i % 2 ? '<mark>' + escapeHtml(part) + '</mark>' : escapeHtml(part)).join('');
+};
+const closeSearch = () => { searchList.hidden = true; searchBox.setAttribute('aria-expanded', 'false'); };
+const pickResult = i => {
+  const links = searchList.querySelectorAll('a');
+  if (!links.length) return;
+  searchAt = (i + links.length) % links.length;
+  links.forEach((l, n) => l.setAttribute('aria-selected', n === searchAt));
+  links[searchAt].scrollIntoView({ block: 'nearest' });
+};
+const runSearch = () => {
+  const words = searchBox.value.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return closeSearch();
+  const hits = searchIndex.map(e => {
+    const title = e.title.toLowerCase(), text = e.text.toLowerCase();
+    let score = 0;
+    for (const w of words) {
+      const s = (title.startsWith(w) ? 12 : title.includes(w) ? 8 : 0) + (e.page.toLowerCase().includes(w) ? 2 : 0) + (text.includes(w) ? 1 : 0);
+      if (!s) return null;
+      score += s;
+    }
+    return { e, score };
+  }).filter(Boolean).sort((a, b) => b.score - a.score).slice(0, 12);
+  searchList.innerHTML = hits.length ? hits.map(({ e }) => {
+    const at = Math.max(0, Math.min(...words.map(w => e.text.toLowerCase().indexOf(w)).filter(n => n >= 0), e.text.length) - 30);
+    return '<a role="option" href="#' + e.id + '">' + (e.page !== e.title ? escapeHtml(e.page) + ' › ' : '') + markWords(e.title, words) + '<small>' + markWords(e.text.slice(at, at + 110).trim(), words) + '</small></a>';
+  }).join('') : '<p>Nothing found for “' + escapeHtml(searchBox.value) + '”.</p>';
+  searchList.hidden = false;
+  searchBox.setAttribute('aria-expanded', 'true');
+  pickResult(0);
+};
+searchBox.addEventListener('input', runSearch);
+searchBox.addEventListener('focus', runSearch);
+searchBox.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); pickResult(searchAt + (e.key === 'ArrowDown' ? 1 : -1)); }
+  else if (e.key === 'Enter') { e.preventDefault(); searchList.querySelectorAll('a')[searchAt]?.click(); }
+  else if (e.key === 'Escape') { closeSearch(); searchBox.blur(); }
+});
+searchList.addEventListener('click', e => { if (e.target.closest('a')) { closeSearch(); searchBox.blur(); } });
+document.addEventListener('pointerdown', e => { if (!e.target.closest('.doc-search')) closeSearch(); });
+document.addEventListener('keydown', e => {
+  if ((e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) { e.preventDefault(); searchBox.focus(); searchBox.select(); }
+});
+if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
 
 // ── Theme toggle ──
 const themeBtn = document.querySelector('.theme-btn');

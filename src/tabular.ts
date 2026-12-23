@@ -14,7 +14,33 @@ export const columnsOf = (rows: Record<string, unknown>[]): string[] => [...new 
 export const toCsv = (rows: Record<string, unknown>[], columns = columnsOf(rows)): string =>
   [csvLine(columns), ...rows.map(r => csvLine(columns.map(c => r[c])))].join("\n");
 
-export const parseCsv = (text: string): string[][] => {
+export const detectDelimiter = (text: string): string => {
+  const counts: Record<string, number> = { ",": 0, ";": 0, "\t": 0, "|": 0 };
+  let quoted = false;
+  for (const ch of text.replace(/^\uFEFF?\s*/, "")) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === "\n") break;
+    else if (!quoted && ch in counts) counts[ch]++;
+  }
+  return Object.entries(counts).reduce((best, c) => c[1] > best[1] ? c : best)[0];
+};
+
+export const columnNames = (header: string[]): string[] => {
+  const used = new Set<string>();
+  return header.map((raw, i) => {
+    const trimmed = raw.trim();
+    let name = /^[A-Za-z_]\w*$/.test(trimmed) ? (/^id$/i.test(trimmed) ? "id" : trimmed)
+      : trimmed.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/\W+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    if (!name) name = `column_${i + 1}`;
+    if (/^\d/.test(name)) name = `_${name}`;
+    let unique = name;
+    for (let n = 2; used.has(unique.toLowerCase()); n++) unique = `${name}_${n}`;
+    used.add(unique.toLowerCase());
+    return unique;
+  });
+};
+
+export const parseCsv = (text: string, delimiter = detectDelimiter(text)): string[][] => {
   const src = text.replace(/^\uFEFF/, "");
   const rows: string[][] = [];
   let row: string[] = [], cell = "", quoted = false, i = 0;
@@ -28,7 +54,7 @@ export const parseCsv = (text: string): string[][] => {
       else quoted = false;
     }
     else if (ch === '"' && cell === "") quoted = true;
-    else if (ch === ",") endCell();
+    else if (ch === delimiter) endCell();
     else if (ch === "\n") endRow();
     else if (ch !== "\r" || src[i + 1] !== "\n") cell += ch;
     i++;
@@ -54,7 +80,7 @@ const converterFor = (values: string[], declared?: string): ((s: string) => unkn
 export const csvToRows = (text: string, types: Record<string, string> = {}): Record<string, unknown>[] => {
   const [header, ...body] = parseCsv(text);
   if (!header) return [];
-  const columns = header.map(c => c.trim());
+  const columns = columnNames(header);
   const wrong = body.findIndex(r => r.length !== columns.length);
   if (wrong >= 0) throw new Error(`Row ${wrong + 1} has ${body[wrong].length} cells, the header has ${columns.length}`);
   const convert = columns.map((c, i) => c === "id" ? (s: string) => s : converterFor(body.map(r => r[i]), types[c]));
@@ -72,7 +98,7 @@ export const parseRows = (text: string, format: Format, types?: Record<string, s
 };
 
 export const formatOf = (path: string): Format | null =>
-  /\.csv$/i.test(path) ? "csv" : /\.(ndjson|jsonl)$/i.test(path) ? "ndjson" : /\.json$/i.test(path) ? "json" : null;
+  /\.(csv|tsv)$/i.test(path) ? "csv" : /\.(ndjson|jsonl)$/i.test(path) ? "ndjson" : /\.json$/i.test(path) ? "json" : null;
 
 export const toTable = (rows: Record<string, unknown>[], columns = columnsOf(rows), maxWidth = 40): string => {
   if (!columns.length) return "(no rows)";

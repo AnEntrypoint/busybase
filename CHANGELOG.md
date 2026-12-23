@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `gui`: unsaved work is kept. Closing the row panel asks before discarding edits, and closing a half-filled form offers to reopen it. `Ctrl/⌘ Z` undoes the last edit. **`Del` on a cell now sets it to NULL; deleting the row is `Ctrl/⌘ Del`.**
+- `gui`: import accepts spreadsheet headers (`First Name` becomes `first_name`), semicolon, tab and `|` separators, NDJSON and pasted text, and can create a new table from a file. It no longer turns `00123` into `123`: types are chosen per column.
+- `gui`: table editor: columns fit their content and can be dragged; right-click menus filter by a value, set NULL or find similar rows; paste cells from a spreadsheet; saved views; `customer_id` links to `customers`, and a row lists the rows that refer to it; previous/next row in the row panel. Tables and columns can be renamed, and tables duplicated or emptied; columns can be indexed and deleted.
+- `gui`: SQL editor: highlighting, completion of tables, aliases and columns, saved queries, examples, query plans, results as CSV, JSON or Markdown. Users can be edited, given a new password and signed out everywhere. An empty database shows how to start. The layout is tidier at laptop and phone sizes.
+- `studio`: `PATCH /studio/api/tables/:name`, `POST …/duplicate`, `POST …/truncate`, `PATCH`/`DELETE …/columns/:column`, `PATCH /studio/api/users/:id`, `POST …/signout` and `POST /studio/api/sample`.
+- `cli`: new `create`, `rename`, `drop`, `seed`, `users` and `completion`; `sql` without a statement opens a shell with history and Tab completion; `signup` and `signin` ask for a password you leave out. **In a terminal, results now print as a table; pass `--json` for JSON. Piped output is still JSON.**
+- `rest`/`sdk`: `Accept: text/csv` and `.csv()` return rows as CSV.
+- `docs`: search (`/` or `Ctrl/⌘ K`).
 - `security`: without `BUSYBASE_STUDIO_TOKEN`, `/studio*` now refuses requests from another origin, requests whose `Host` is not a local name (DNS rebinding) and requests that came through a proxy. Before this, any website open in a browser on the same machine could read users and drop tables through a local server. **If you reach Studio through a reverse proxy or call it from another origin, set a token.**
 - `server`: a hooks file that cannot be loaded stops the server instead of starting it without its access rules. A port already in use gives one clear line. The start-up banner shows the dashboard, data file, active hooks and who may use the admin API. `BUSYBASE_LOG=1` prints every request.
 - `binaries`: the standalone executables start on machines without the repository. The native SQLite library was never embedded, so every published binary failed with `Cannot find module '@libsql/…'`; CI missed it because it tested them next to `node_modules`. They are now built with `bun run compile` and tested in an empty directory on every push.

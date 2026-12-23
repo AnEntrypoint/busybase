@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { csvToRows, parseCsv, parseRows, toCsv, toTable } from "../src/tabular.ts";
+import { columnNames, csvToRows, detectDelimiter, parseCsv, parseRows, toCsv, toTable } from "../src/tabular.ts";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const PORT = 54560;
@@ -34,6 +34,9 @@ assert(!toTable([{ a: "\x1b[31mred\n" }]).includes("\x1b"), "Tables drop control
 const server = Bun.spawn(["bun", join(ROOT, "src/cli.ts"), "serve", "--port", String(PORT), "--dir", at("data")], { cwd: ROOT, env: { ...process.env, BUSYBASE_HOME: at("home") }, stdout: "ignore", stderr: "inherit" });
 for (let i = 0; i < 60; i++) { try { if ((await fetch(`${BASE}/healthz`)).ok) break; } catch {} await Bun.sleep(100); }
 assert(existsSync(at("data/db.sqlite")), "serve --port --dir are honoured");
+
+assert(columnNames(["ID", "First Name", "Prénom", "2024", "", "first name", "ok_1"]).join() === "id,first_name,prenom,_2024,column_5,first_name_2,ok_1", "CSV headers become valid, unique column names", columnNames(["ID", "First Name", "Prénom", "2024", "", "first name", "ok_1"]));
+assert(detectDelimiter('"a,b";c\n1;2') === ";" && detectDelimiter("a\tb") === "\t" && detectDelimiter("a") === ",", "The delimiter is detected outside quotes");
 
 console.log("\n[help]");
 {
@@ -107,6 +110,17 @@ console.log("\n[session, backup, restore, init]");
   assert((await cli("restore", at("b.sqlite"), "--dir", at("new"))).code === 0, "restore");
   assert((await cli("restore", at("b.sqlite"), "--dir", at("new"))).code === 1, "restore does not overwrite");
   assert((await cli("restore", at("b.sqlite"), "--dir", at("new"), "--force")).out.includes("Kept the previous database"), "restore --force keeps the old database");
+  assert((await cli("seed")).out.includes("Created orders with 36 rows") && (await cli("seed")).code === 1, "seed adds sample tables once");
+  assert((await cli("create", "chores", "title", "done:boolean")).out.includes("done boolean") && (await cli("create", "x", "a:money")).code === 1, "create checks column types");
+  assert((await cli("rename", "chores", "jobs")).code === 0 && (await cli("drop", "jobs")).code === 1 && (await cli("drop", "jobs", "--force")).code === 0, "drop needs --force without a terminal");
+  writeFileSync(at("folks.csv"), "ID;First Name;Zip Code\n1;Ada;00123\n");
+  const people = await cli("import", "folks", at("folks.csv"));
+  assert(people.err.includes('"First Name" to first_name') && JSON.parse((await cli("query", "folks")).out).data[0].zip_code === "00123", "import accepts semicolons and spreadsheet headers", people);
+  assert((await cli("users", "add", "u@example.com", "secret123", "--role", "admin")).code === 0 && (await cli("users", "--csv")).out.includes("u@example.com,admin"), "users add and list");
+  assert((await cli("users", "update", "u@example.com", "--password", "another1")).code === 0 && (await cli("signin", "u@example.com", "another1")).code === 0, "users update sets a password");
+  assert((await cli("users", "signout", "u@example.com")).out.includes("Ended") && (await cli("users", "delete", "u@example.com", "--force")).code === 0, "users signout and delete");
+  assert((await cliIn(ROOT, "select 41 + 1 as n", "sql")).out.includes("42"), "sql reads a pipe without an argument");
+  for (const shell of ["bash", "zsh", "fish"]) { const c = await cli("completion", shell); assert(c.code === 0 && c.out.includes("backup") && c.out.includes("import"), `completion ${shell}`); }
   mkdirSync(at("project"));
   writeFileSync(at("project/.env"), "KEEP=1");
   const i = await cliIn(at("project"), null, "init");

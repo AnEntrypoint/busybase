@@ -6,7 +6,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import BB, { type StorageLike } from "./sdk.ts";
 import { version } from "../package.json";
-import { csvLine, formatOf, parseRows, toCsv, toTable, type Format } from "./tabular.ts";
+import { createInterface } from "node:readline";
+import { columnNames, csvLine, formatOf, parseCsv, parseRows, toCsv, toTable, type Format } from "./tabular.ts";
 
 type Command = { group: string; usage: string; about: string; notes?: string; examples?: string[]; run: (args: string[]) => unknown };
 
@@ -36,9 +37,14 @@ const OPTIONS = {
   upsert: { type: "boolean" },
   write: { type: "boolean" },
   force: { type: "boolean" },
+  email: { type: "string" },
+  password: { type: "string" },
+  role: { type: "string" },
 } as const;
 
-const die = (msg: string): never => { console.error("Error:", msg); process.exit(1); };
+const color = process.stderr.isTTY && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+const errorLine = (msg: string) => `${color ? "\x1b[31mError:\x1b[0m" : "Error:"} ${msg}`;
+const die = (msg: string): never => { console.error(errorLine(msg)); process.exit(1); };
 
 const parsed = (() => {
   try { return parseArgs({ args: process.argv.slice(2), options: OPTIONS, allowPositionals: true, strict: true }); }
@@ -90,23 +96,48 @@ const show = (rows: Record<string, unknown>[], json: unknown, prefer: "json" | "
   else console.log(toTable(rows));
 };
 
+const human = () => process.stdout.isTTY && !opt.json && !opt.csv;
+
 const done = (r: any, hint?: string) => {
-  if (!r?.error) return show(asRows(r?.data), r);
-  console.log(JSON.stringify(r, null, 2));
+  if (!r?.error) return show(asRows(r?.data), r, "table");
+  if (human()) console.error(errorLine(r.error.message)); else console.log(JSON.stringify(r, null, 2));
   if (unreachable(r.error.message ?? "")) console.error(startHint());
   else if (hint) console.error(hint);
   process.exitCode = 1;
 };
 
-const studio = async (path: string, init: RequestInit = {}): Promise<Response> => {
+const studioTry = async (path: string, init: RequestInit = {}): Promise<Response> => {
   const headers: Record<string, string> = { "Content-Type": "application/json", ...(STUDIO_TOKEN ? { Authorization: `Bearer ${STUDIO_TOKEN}` } : {}) };
-  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers }).catch(() => die(startHint()));
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers }).catch(() => { throw new Error(startHint()); });
   if (res.ok) return res;
   const message = await res.json().then((b: any) => b?.error?.message, () => null) ?? `Request failed (${res.status})`;
-  if (res.status === 401) return die(`${message}\nPass the token with --token or BUSYBASE_STUDIO_TOKEN.`);
-  return die(path === "/studio/api/sql" && !opt.write && /read-only/.test(message) ? "This statement changes data. Run it again with --write to allow that." : message);
+  throw new Error(res.status === 401 ? `${message}\nPass the token with --token or BUSYBASE_STUDIO_TOKEN.` : message);
 };
+const studio = (path: string, init?: RequestInit): Promise<Response> => studioTry(path, init).catch(e =>
+  die(path === "/studio/api/sql" && !opt.write && /read-only/.test(e.message) ? "This statement changes data. Run it again with --write to allow that." : e.message));
 const studioData = async (path: string, init?: RequestInit): Promise<any> => (await (await studio(path, init)).json() as any).data;
+const post = (body: unknown, method = "POST"): RequestInit => ({ method, body: JSON.stringify(body) });
+const tablePath = (table: string) => `/studio/api/tables/${encodeURIComponent(table)}`;
+const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+
+const ask = (question: string, hidden = false): Promise<string> => {
+  if (!process.stdin.isTTY) return Promise.resolve("");
+  return new Promise(resolve => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+    if (hidden) (rl as any)._writeToOutput = (s: string) => { if (s.includes(question)) process.stderr.write(question); };
+    rl.on("SIGINT", () => { process.stderr.write("\n"); process.exit(130); });
+    rl.question(question, answer => { rl.close(); if (hidden) process.stderr.write("\n"); resolve(answer); });
+  });
+};
+
+const passwordFor = async (given: string | undefined, command: string): Promise<string> =>
+  given ?? opt.password ?? ((await ask("Password: ", true)) || usageError(command));
+
+const confirm = async (what: string) => {
+  if (opt.force) return;
+  if (!process.stdin.isTTY) die(`${what} cannot be undone. Pass --force to go ahead.`);
+  if (!/^y(es)?$/i.test((await ask(`${what} cannot be undone. Continue? [y/N] `)).trim())) die("Cancelled");
+};
 
 const usageError = (name: string): never => die(`Usage: busybase ${COMMANDS[name].usage}`);
 
@@ -219,6 +250,11 @@ const importRows = async (table: string, source: string) => {
     const schema: any = res.ok ? await res.json() : null;
     types = Object.fromEntries((schema?.data?.columns ?? []).map((c: any) => [c.name, c.type]));
   }
+  if (format === "csv") {
+    const header = (() => { try { return parseCsv(text)[0] ?? []; } catch { return []; } })();
+    const renamed = columnNames(header).map((n, i) => [header[i].trim(), n]).filter(([from, to]) => from !== to);
+    if (renamed.length) console.error(`Renamed columns: ${renamed.map(([from, to]) => `"${from}" to ${to}`).join(", ")}`);
+  }
   let rows: Record<string, unknown>[];
   try { rows = parseRows(text, format, types); } catch (e) { return die(`Could not read ${source === "-" ? "stdin" : source} as ${format}: ${e instanceof Error ? e.message : String(e)}`); }
   const BATCH = 500;
@@ -299,6 +335,131 @@ const init = () => {
   console.log(`\nNext: busybase serve --watch --log --open`);
 };
 
+const COLUMN_TYPES = ["text", "integer", "real", "boolean", "json"];
+
+const createTable = async (name: string, specs: string[]) => {
+  const columns = specs.map(s => {
+    const [column, type = "text"] = s.split(":");
+    if (!COLUMN_TYPES.includes(type.toLowerCase())) die(`Unknown type "${type}" for ${column} (use ${COLUMN_TYPES.join(", ")})`);
+    return { name: column, type };
+  });
+  const t = await studioData("/studio/api/tables", post({ name, columns }));
+  console.log(`Created ${t.name} (${t.columns.map((c: any) => `${c.name} ${c.type.toLowerCase()}`).join(", ")})`);
+};
+
+const findUser = async (who: string) => {
+  const all: any[] = await studioData("/studio/api/users");
+  return all.find(u => u.id === who || (u.email && u.email === who.trim().toLowerCase())) ?? die(`No user has the email or id ${who}`);
+};
+
+const users = async ([action = "list", who, secret]: string[]) => {
+  if (action === "list") {
+    const list = (await studioData("/studio/api/users")).map((u: any) => ({ id: u.id, email: u.email || null, role: u.role, created: u.created, last_sign_in: u.last_sign_in || null }));
+    return show(list, list, "table");
+  }
+  if (!who || !["add", "update", "signout", "delete"].includes(action)) return usageError("users");
+  if (action === "add") {
+    const password = await passwordFor(secret, "users");
+    const res = await fetch(`${BASE_URL}/auth/v1/signup`, { ...post({ email: who, password }), headers: { apikey: KEY, "Content-Type": "application/json" } }).catch(() => die(startHint()));
+    const body: any = await res.json().catch(() => null);
+    if (!res.ok || body?.error) die(body?.error?.message ?? `Request failed (${res.status})`);
+    if (opt.role) await studioData(`/studio/api/users/${encodeURIComponent((await findUser(who)).id)}`, post({ role: opt.role }, "PATCH"));
+    return console.log(`Added ${who}`);
+  }
+  const user = await findUser(who), path = `/studio/api/users/${encodeURIComponent(user.id)}`, name = user.email || user.id;
+  if (action === "delete") { await confirm(`Deleting user ${name}`); await studioData(path, { method: "DELETE" }); return console.log(`Deleted ${name}`); }
+  if (action === "signout") return console.log(`Ended ${plural((await studioData(`${path}/signout`, { method: "POST" })).sessions, "session")} of ${name}`);
+  const change = { ...(opt.email !== undefined ? { email: opt.email } : {}), ...(opt.password !== undefined ? { password: opt.password } : {}), ...(opt.role !== undefined ? { role: opt.role } : {}) };
+  if (!Object.keys(change).length) die("Nothing to update: pass --email, --password or --role");
+  await studioData(path, post(change, "PATCH"));
+  console.log(`Updated ${name}${opt.password !== undefined ? "; their existing sessions were ended" : ""}`);
+};
+
+const printSql = (r: any) => {
+  if (!r.columns.length) return console.log(`OK, ${plural(r.rowsAffected, "row")} changed`);
+  const rows = r.rows.map((v: unknown[]) => Object.fromEntries(r.columns.map((c: string, i: number) => [c, v[i]])));
+  show(rows, rows, "table");
+  if (r.truncated) console.error(`Showing the first ${r.rows.length} of ${r.rowCount} rows`);
+};
+
+const SHELL_HELP = `End a statement with ; to run it.
+  .tables          List tables
+  .schema <table>  Show columns
+  .write on|off    Allow statements that change data
+  .exit            Leave (or Ctrl+D)`;
+
+const sqlShell = async () => {
+  const { splitSql } = await import("./sql-console.ts");
+  const tables: any[] = await studioData("/studio/api/schema");
+  const words = [...tables.map(t => t.name), ...new Set(tables.flatMap(t => t.columns.map((c: any) => c.name))), "select", "from", "where", "order by", "group by", "limit", "count(*)", "insert into", "update", "delete from", ".tables", ".schema", ".write", ".help", ".exit"];
+  const historyFile = join(HOME, "sql_history");
+  const history = existsSync(historyFile) ? readFileSync(historyFile, "utf8").split("\n").filter(Boolean) : [];
+  let write = !!opt.write, buffer = "", closed = false;
+  const rl = createInterface({
+    input: process.stdin, output: process.stdout, history: history.slice(0, 500), historySize: 500, removeHistoryDuplicates: true,
+    completer: (line: string) => { const word = /[\w.*(]*$/.exec(line)![0]; return [word ? words.filter(w => w.toLowerCase().startsWith(word.toLowerCase())) : [], word]; },
+  } as any);
+  const prompt = () => { rl.setPrompt(buffer ? "   ...> " : write ? "sql (writes on)> " : "sql> "); rl.prompt(); };
+  const dot = async (line: string) => {
+    const [name, arg] = line.replace(/;$/, "").split(/\s+/);
+    if (name === ".exit" || name === ".quit") return rl.close();
+    if (name === ".tables") return console.log(toTable((await (await studioTry("/studio/api/schema")).json() as any).data.map((t: any) => ({ table: t.name, rows: t.count }))));
+    if (name === ".schema" && arg) return console.log(toTable((await (await studioTry(tablePath(arg))).json() as any).data.columns));
+    if (name === ".write" && (arg === "on" || arg === "off")) { write = arg === "on"; return; }
+    console.log(SHELL_HELP);
+  };
+  console.log(`BusyBase ${version} at ${BASE_URL}. ${write ? "Writes are on." : "Read-only; .write on allows changes."} .help lists commands.`);
+  prompt();
+  rl.on("close", () => { closed = true; });
+  rl.on("SIGINT", () => { if (!buffer && !rl.line) return rl.close(); process.stdout.write("\n"); buffer = ""; (rl as any).line = ""; prompt(); });
+  for await (const line of rl) {
+    try {
+      if (!buffer && line.trim().startsWith(".")) await dot(line.trim());
+      else {
+        buffer += (buffer ? "\n" : "") + line;
+        if (!buffer.trim()) buffer = "";
+        else if (/;\s*$/.test(line) && splitSql(buffer + " select 1").length > splitSql(buffer).length) {
+          const sql = buffer;
+          buffer = "";
+          printSql((await (await studioTry("/studio/api/sql", post({ sql, write }))).json() as any).data);
+        }
+      }
+    } catch (e) { console.error(errorLine(e instanceof Error ? e.message.replace("Allow writes to change data.", "Type .write on to allow changes.") : String(e))); }
+    if (closed) break;
+    prompt();
+  }
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  writeFileSync(historyFile, ((rl as any).history as string[]).slice(0, 500).join("\n") + "\n", { mode: 0o600 });
+  console.log();
+};
+
+const completionScript = (shell: string): string => {
+  const names = [...Object.keys(COMMANDS), "help"];
+  const flags = Object.keys(OPTIONS).map(o => `--${o}`);
+  const withTable = Object.entries(COMMANDS).filter(([, c]) => /^\w+ <table>/.test(c.usage)).map(([n]) => n);
+  const listTables = "busybase tables --csv 2>/dev/null | tail -n +2 | cut -d, -f1";
+  if (shell === "bash" || shell === "zsh") return `${shell === "zsh" ? "autoload -U +X compinit && compinit -u\nautoload -U +X bashcompinit && bashcompinit\n" : ""}_busybase() {
+  local cur="\${COMP_WORDS[COMP_CWORD]}"
+  COMPREPLY=()
+  if [[ "$cur" == -* ]]; then COMPREPLY=($(compgen -W "${flags.join(" ")}" -- "$cur"))
+  elif [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=($(compgen -W "${names.join(" ")}" -- "$cur"))
+  elif [[ $COMP_CWORD -eq 2 ]]; then
+    case "\${COMP_WORDS[1]}" in
+      ${withTable.join("|")}) COMPREPLY=($(compgen -W "$(${listTables})" -- "$cur")) ;;
+      help) COMPREPLY=($(compgen -W "${names.join(" ")}" -- "$cur")) ;;
+      users) COMPREPLY=($(compgen -W "list add update signout delete" -- "$cur")) ;;
+    esac
+  fi
+}
+complete -o default -F _busybase busybase
+`;
+  if (shell === "fish") return [
+    ...Object.entries(COMMANDS).map(([n, c]) => `complete -c busybase -n __fish_use_subcommand -f -a ${n} -d '${c.about.replace(/'/g, "\\'")}'`),
+    `complete -c busybase -n '__fish_seen_subcommand_from ${withTable.join(" ")}' -f -a '(${listTables})'`,
+    ...flags.map(f => `complete -c busybase -l ${f.slice(2)}`), ""].join("\n");
+  return usageError("completion");
+};
+
 const COMMANDS: Record<string, Command> = {
   serve: {
     group: "Server", usage: "serve [--port n] [--dir path] [--hooks file]", about: "Start the server",
@@ -327,12 +488,37 @@ const COMMANDS: Record<string, Command> = {
     },
   },
   tables: {
-    group: "Data", usage: "tables", about: "List tables with row counts",
+    group: "Tables", usage: "tables", about: "List tables with row counts",
     run: async () => { const list = (await studioData("/studio/api/schema")).map((t: any) => ({ table: t.name, rows: t.count, columns: t.columns.length })); show(list, list, "table"); },
   },
   schema: {
-    group: "Data", usage: "schema <table>", about: "Show a table's columns and types",
+    group: "Tables", usage: "schema <table>", about: "Show a table's columns and types",
     run: async ([table]) => { if (!table) usageError("schema"); const s = await studioData(`/studio/api/tables/${encodeURIComponent(table)}`); show(s.columns, s, "table"); },
+  },
+  create: {
+    group: "Tables", usage: "create <table> [column:type ...]", about: "Create a table (inserting into a new name also does this)",
+    notes: `  Types: ${COLUMN_TYPES.join(", ")}. Without a type a column is text. An id column is always added.`,
+    examples: ["create todos title done:boolean priority:integer"],
+    run: ([table, ...columns]) => table ? createTable(table, columns) : usageError("create"),
+  },
+  rename: {
+    group: "Tables", usage: "rename <table> <new-name>", about: "Rename a table",
+    run: async ([table, name]) => { if (!table || !name) usageError("rename"); await studioData(tablePath(table), post({ name }, "PATCH")); console.log(`Renamed ${table} to ${name}`); },
+  },
+  drop: {
+    group: "Tables", usage: "drop <table> [--force]", about: "Delete a table and its rows",
+    notes: "      --force          Do not ask first",
+    run: async ([table]) => {
+      if (!table) usageError("drop");
+      const t = await studioData(tablePath(table));
+      await confirm(`Deleting ${table} and its ${plural(t.count, "row")}`);
+      await studioData(tablePath(table), { method: "DELETE" });
+      console.log(`Deleted ${table}`);
+    },
+  },
+  seed: {
+    group: "Tables", usage: "seed", about: "Add sample tables (customers, orders, articles) to try things on",
+    run: async () => { for (const t of (await studioData("/studio/api/sample", { method: "POST" })).tables) console.log(`Created ${t.name} with ${plural(t.count, "row")}`); },
   },
   query: {
     group: "Data", usage: "query <table> [filter ...]", about: "Read rows",
@@ -384,22 +570,19 @@ const COMMANDS: Record<string, Command> = {
     },
   },
   sql: {
-    group: "Data", usage: "sql <statements | @file | -> [--write]", about: "Run SQL (read-only unless --write)",
-    notes: "      --write          Allow statements that change data. Hooks and realtime do not see these changes.",
+    group: "Data", usage: "sql [statements | @file | -] [--write]", about: "Run SQL, or open a SQL shell (read-only unless --write)",
+    notes: "  With no statement in a terminal, opens a shell with history and Tab completion.\n\n      --write          Allow statements that change data. Hooks and realtime do not see these changes.",
     examples: ["sql 'select count(*) from todos'", "sql 'delete from todos where done' --write"],
-    run: async ([input]) => {
-      if (!input) usageError("sql");
+    run: async ([input = process.stdin.isTTY ? "" : "-"]) => {
+      if (!input) return sqlShell();
       const text = input === "-" || input.startsWith("@") ? await readInput(input === "-" ? input : input.slice(1)) : input;
       const r = await studioData("/studio/api/sql", { method: "POST", body: JSON.stringify({ sql: text, write: !!opt.write }) });
-      if (!r.columns.length) return console.log(`OK, ${r.rowsAffected} ${r.rowsAffected === 1 ? "row" : "rows"} changed`);
-      const rows = r.rows.map((v: unknown[]) => Object.fromEntries(r.columns.map((c: string, i: number) => [c, v[i]])));
-      show(rows, rows, "table");
-      if (r.truncated) console.error(`Showing the first ${r.rows.length} of ${r.rowCount} rows`);
+      printSql(r);
     },
   },
   import: {
     group: "Move data", usage: "import <table> <file | -> [--upsert]", about: "Load a CSV, JSON or NDJSON file",
-    notes: "      --upsert         Replace rows whose id already exists\n  -f, --format <fmt>   json, ndjson or csv (default: from the file name)",
+    notes: "  CSV may use commas, semicolons, tabs or |. Headers such as \"First Name\" become first_name.\n\n      --upsert         Replace rows whose id already exists\n  -f, --format <fmt>   json, ndjson or csv (default: from the file name)",
     examples: ["import contacts contacts.csv", "import todos todos.json --upsert"],
     run: ([table, file]) => table && file ? importRows(table, file) : usageError("import"),
   },
@@ -441,13 +624,29 @@ const COMMANDS: Record<string, Command> = {
       console.error(`Wrote ${opt.out}`);
     },
   },
+  completion: {
+    group: "Code", usage: "completion <bash | zsh | fish>", about: "Print a script that completes commands and table names on Tab",
+    notes: "  bash: echo 'eval \"$(busybase completion bash)\"' >> ~/.bashrc\n  zsh:  echo 'eval \"$(busybase completion zsh)\"' >> ~/.zshrc\n  fish: busybase completion fish > ~/.config/fish/completions/busybase.fish",
+    run: ([shell]) => process.stdout.write(completionScript(shell)),
+  },
+  users: {
+    group: "Auth", usage: "users [list | add <email> [password] | update <email> | signout <email> | delete <email>]", about: "List and manage users",
+    notes: "      --email <email>  New email (update)\n      --password <pw>  New password; ends their sessions (update)\n      --role <role>    Role your hooks can check (add, update)\n      --force          Delete without asking\n  A user can be named by email or id. add asks for the password if you leave it out.",
+    examples: ["users", "users add ada@example.com --role admin", "users update ada@example.com --password 'new secret'"],
+    run: users,
+  },
   signup: {
-    group: "Auth", usage: "signup <email> <password>", about: "Register a user",
-    run: async ([email, password]) => { if (!email || !password) usageError("signup"); done(await db().auth.signUp({ email, password })); },
+    group: "Auth", usage: "signup <email> [password]", about: "Register a user (asks for the password if left out)",
+    run: async ([email, given]) => { if (!email) usageError("signup"); done(await db().auth.signUp({ email, password: await passwordFor(given, "signup") })); },
   },
   signin: {
-    group: "Auth", usage: "signin <email> <password>", about: "Sign in; later commands run as this user",
-    run: async ([email, password]) => { if (!email || !password) usageError("signin"); done(await db().auth.signInWithPassword({ email, password })); },
+    group: "Auth", usage: "signin <email> [password]", about: "Sign in; later commands run as this user",
+    run: async ([email, given]) => {
+      if (!email) usageError("signin");
+      const r: any = await db().auth.signInWithPassword({ email, password: await passwordFor(given, "signin") });
+      if (human() && !r.error) console.log(`Signed in as ${r.data.user.email}. Later commands run as this user, until "busybase signout".`);
+      else done(r);
+    },
   },
   signout: { group: "Auth", usage: "signout", about: "Sign out and forget the saved session", run: async () => done(await db().auth.signOut()) },
   user: { group: "Auth", usage: "user", about: "Show the signed-in user", run: async () => done(await db().auth.getUser(), 'Sign in first: busybase signin <email> <password>') },

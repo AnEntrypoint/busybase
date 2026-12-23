@@ -6,10 +6,11 @@ BusyBase is a Supabase-compatible REST/WebSocket database server backed by libSQ
 
 ### Source Files (src/)
 - `server.ts` — Thin orchestrator: starts Bun.serve, routes `/auth/v1/*` to auth.ts, `/rest/v1/*` to rest.ts, `/studio/api/*` to studio-api.ts, static files, WebSocket upgrade.
-- `studio-api.ts` — Studio admin API used by the GUI and CLI: schema with row counts and typed columns, create/drop table, add column, delete user, SQL, types, backup.
+- `studio-api.ts` — Studio admin API used by the GUI and CLI: schema with row counts, typed columns and an `indexed` flag; create/rename/duplicate/truncate/drop table; add/rename/index/drop column; edit, sign out and delete users; sample data, SQL, types, backup. Renaming or duplicating a table recreates its `uq_<table>_id` index, which upserts rely on.
+- `sample-data.ts` — `sampleTables()`: the customers, orders and articles used by `busybase seed` and the GUI.
 - `sql-console.ts` — `runSql` (statement splitter, refused statements, one transaction) and `backupResponse` (`VACUUM INTO` a private temp file, streamed; the size is in `X-Backup-Size` because Bun drops `Content-Length` on streams). Each run opens its own connection: libSQL's `"read"` batch mode does not block writes on local files, so read-only runs set `PRAGMA query_only=ON`, which must never touch the shared connection.
 - `typegen.ts` — `generateTypes(schema)`: the `Database` type in the shape of `supabase gen types`, consumed by `BBClient<DB>`.
-- `tabular.ts` — CSV/NDJSON/JSON reading and writing and terminal tables for the CLI.
+- `tabular.ts` — CSV/NDJSON/JSON reading and writing and terminal tables for the CLI, `.csv()` and `Accept: text/csv`. `detectDelimiter` and `columnNames` (header to valid, unique column name) have twins in `gui.html`; change both.
 - `selftest.ts` — the `busybase test` self-test.
 - `db.ts` — libSQL access layer: lazy default client (`getDb()`; importing the module opens nothing), schema helpers (`ensureTableIn`, `getColumnsIn`), column typing (`inferColumnType`, `encodeValue`/`decodeValue`/`decodeRow`), `RETURNING`-based writes (`insertRowsIn`, `updateRowsByIdIn`, `updateWhereIn`, `deleteWhereIn`), paged reads (`selectRowsIn`, `countRowsIn`, `vecSearchIn`), the parameterized filter compiler (`toFilterArgs`) and order compiler (`parseOrder`/`orderSql`), session/user helpers, CORS headers, response helpers (`ok`, `err`).
 - `auth.ts` — All `/auth/v1/*` handlers: keypair auth, email signup/signin (plus refresh-token grant), user get/update, logout, password recovery, token verify. Keypair nonces and reset tokens are DB-backed (`_nonces`/`_reset_tokens`).
@@ -86,7 +87,7 @@ Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it
 - `GET /studio/config` — returns `{ version, BUSYBASE_DIR, BUSYBASE_PORT, BUSYBASE_CORS_ORIGIN }` (no secrets)
 - `GET /studio/api/tables` — returns `{ data: string[] }` of all table names via `tableNames()` from db.ts
 - `GET /studio/api/users` — returns `{ data }` of all `_users` rows with `pw` and `pubkey` stripped (`clean()`); gated like every `/studio*` route
-- `/studio/api/schema`, `/studio/api/tables` (POST), `/studio/api/tables/:name` (GET/DELETE), `/studio/api/tables/:name/columns` (POST), `/studio/api/users/:id` (DELETE) — the admin API in `src/studio-api.ts` (`handleStudioApi`), dispatched before the legacy routes above. Table names must be identifiers and not reserved; column types are `TEXT`/`INTEGER`/`REAL`/`BOOLEAN`/`JSON` (created through `ensureTableIn` with a typed sample row, `id TEXT` first). Deleting a user also deletes their `_sessions` and `_reset_tokens`.
+- `/studio/api/schema`, `/studio/api/tables` (POST), `/studio/api/tables/:name` (GET/DELETE), `/studio/api/tables/:name/columns` (POST), `/studio/api/users/:id` (DELETE), and the `PATCH`/`duplicate`/`truncate`/`signout`/`sample` routes beside them — the admin API in `src/studio-api.ts` (`handleStudioApi`), dispatched before the legacy routes above. Table names must be identifiers and not reserved; column types are `TEXT`/`INTEGER`/`REAL`/`BOOLEAN`/`JSON` (created through `ensureTableIn` with a typed sample row, `id TEXT` first). Deleting a user, or setting a new password for one, also deletes their `_sessions` and `_reset_tokens`.
 
 ## GUI
 
@@ -94,7 +95,9 @@ Sessions can be renewed with `auth.refreshSession()` (HTTP SDK and embedded): it
 
 State lives in one module-level `S` object; `render()` batches a redraw per animation frame. Routing is hash-based: `#/`, `#/users`, `#/realtime`, `#/sql`, `#/api`, `#/logs`, `#/settings`, `#/tables/<name>?tab&page&size&order&q&f=col.op.value` (the table view is kept in the URL with `history.replaceState`). Preferences persist in `localStorage` under `bb.*`; the session and keypair keep the old keys `_bb_gui_session`, `_bb_privkey`, `_bb_pubkey`.
 
-- **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events.
+- **Table editor** — grid state per table (`S.grids[name]`): server-side search (`or=` ilike over TEXT columns), filters (`and=`), sort, `limit`/`offset` with `count=exact`; inline edits PATCH by id with undo toasts; JSON and long text open the row sheet; bulk delete uses `Prefer: return=representation` so undo can re-insert; import posts 500-row batches; live mode reloads on realtime events. Column order, widths, hidden columns and saved views persist per table (`bb.order.*`, `bb.widths.*`, `bb.hidden.*`, `bb.views.*`; `forgetGrid` moves or clears them). `relatedTable` links `<name>_id` columns to a table by name.
+- **Unsaved input** — `leaveSheet` asks before discarding row edits and `leaveDialog` offers Reopen; use them, not `closeSheet`/`closeDialog`, for Esc, overlay and close buttons. Undo toasts feed `undoStack` (`Ctrl/⌘ Z`).
+- **SQL editor** — a transparent textarea over a highlighted `<pre>` with identical metrics (`SqlInput`); suggestions come from `sqlSuggest`.
 - **Overview, Users, Realtime, SQL Editor, API Explorer, Request Log, Settings** pages; command palette (`Ctrl/⌘ K`); shortcuts dialog (`?`).
 - Tables, users, schema and table/column creation need the studio admin API (`/studio/api/*`), so they work from localhost or with the studio token saved in Settings (sent as `?token=`). A `?token=` in the page's own URL (e.g. `/studio/?token=…`) is saved the same way and stripped from the address bar (`adoptUrlToken`). Without it the GUI still browses and edits any table opened by name.
 

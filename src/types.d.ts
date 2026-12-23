@@ -41,6 +41,7 @@ export interface QueryBuilder<T = Row, R = T[]> extends PromiseLike<BBResponse<R
   vec(embedding: number[], limit?: number): this;
   abortSignal(signal: AbortSignal): this;
   throwOnError(): this;
+  csv(): QueryBuilder<T, string>;
   single(): QueryBuilder<T, T>;
   maybeSingle(): QueryBuilder<T, T | null>;
   execute(): Promise<BBResponse<R>>;

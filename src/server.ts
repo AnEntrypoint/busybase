@@ -4,7 +4,7 @@ import { wsHandlers } from './realtime.ts';
 import { cors, err, tableNames, selectRowsIn, clean, getDb, getUserByTokenIn, bearerToken, timingSafeEqual } from './db.ts';
 import { initAuthTables, sweepExpired, handleAuthDefault } from './auth.ts';
 import { handleRestDefault, restRateLimiter } from './rest.ts';
-import { wantsPostgrest, wantsGotrue, toPostgrest, toGotrue } from './compat.ts';
+import { wantsPostgrest, wantsGotrue, toPostgrest, toGotrue, toCsvResponse } from './compat.ts';
 import { handleStudioApi } from './studio-api.ts';
 import guiPage from './gui.html' with { type: 'text' };
 import docsPage from '../docs/docs.html' with { type: 'text' };
@@ -135,6 +135,7 @@ const handle = async (req: Request): Promise<Response | undefined> => {
         return new Response(null, { status: res.status, headers: res.headers });
       }
       const res = await handleRestDefault(table, req, restParams, B, ip);
+      if (req.method === 'GET' && res.ok && /^\s*text\/csv/i.test(req.headers.get('Accept') ?? '')) return toCsvResponse(res);
       return wantsPostgrest(req) ? toPostgrest(req, res) : res;
     }
 

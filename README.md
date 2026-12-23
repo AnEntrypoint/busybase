@@ -228,6 +228,7 @@ const { count } = await db.from("todos").select("*", { count: "exact", head: tru
 | `.count("exact")` | Add `count` + `Content-Range` header |
 | `.single()` | Return object (error if 0 rows) |
 | `.maybeSingle()` | Return object or null (no error) |
+| `.csv()` | Return the rows as a CSV string (over HTTP: `Accept: text/csv`) |
 | `.vec(embedding, limit)` | Vector similarity search |
 | `.throwOnError()` | Reject instead of resolving `{ error }` |
 | `.abortSignal(signal)` | Cancel the HTTP request |
@@ -429,13 +430,15 @@ Filters can be written BusyBase-style (`?eq.title=Buy%20milk`) or PostgREST-styl
 
 Open `http://localhost:54321/` once the server runs (it is also served at `/gui` and, behind the studio token, at `/studio/`; `/studio/?token=…` saves the token in the browser). The dashboard is a single self-contained page (no CDN, works offline) with:
 
-- **Overview** — table and user counts, a sign-ups chart, row counts per table, a live change feed and copy-ready client snippets.
-- **Table editor** — search, a filter builder, multi-column sort, resizable/hideable columns, exact pagination, spreadsheet keyboard navigation (arrows, `Enter` to edit, type to start editing, `Space` to select), typed inline edits with undo, a row panel for JSON and long text, bulk delete with undo, CSV/JSON import (drag a file onto the table; insert or upsert by id) and export, live updates, and an **API** tab that turns the current view into SDK, supabase-js or cURL code. The view (filters, sort, page) lives in the URL, so it can be bookmarked and shared.
-- **SQL Editor** — read-only until you allow writes; run a selection with `Ctrl/⌘ ↵`, copy or download results, history.
-- **Users**, **Realtime** inspector (with before/after diffs), **API Explorer** (history, cURL/fetch export), **Request Log**, and **Settings** (theme, density, page size, studio token, TypeScript types, database backup).
+- **Overview** — table and user counts, a sign-ups chart, row counts per table, a live change feed and copy-ready client snippets. An empty database offers to create a table, import a file or load sample data.
+- **Table editor** — search, a filter builder, multi-column sort, columns you can move, fit and hide, saved views, exact pagination, spreadsheet keyboard navigation (arrows, `Enter` to edit, type to start editing, `Space` to select, paste cells from a spreadsheet), typed inline edits with undo (`Ctrl/⌘ Z`), right-click menus, links to related rows (`customer_id` opens `customers`), similar rows by vector, a row panel for JSON and long text, bulk delete with undo, CSV/JSON/NDJSON import (drag a file onto the table, paste text, or import as a new table; insert or upsert by id) and export, live updates, and an **API** tab that turns the current view into SDK, supabase-js or cURL code. The view (filters, sort, page) lives in the URL, so it can be bookmarked and shared.
+- **Columns** and tables can be renamed, indexed, duplicated, emptied and deleted.
+- **SQL Editor** — read-only until you allow writes; highlighting, completion of tables and columns, saved queries, query plans, run a selection with `Ctrl/⌘ ↵`, results as CSV, JSON or Markdown, history.
+- **Users** — edit email, role and metadata, set a password, sign someone out everywhere.
+- **Realtime** inspector (with before/after diffs), **API Explorer** (history, cURL/fetch export), **Request Log**, and **Settings** (theme, density, page size, studio token, TypeScript types, database backup).
 - `Ctrl/⌘ K` opens a command palette; `?` lists every shortcut. Sign in as any user from the sidebar to see your hooks and row rules exactly as that user would.
 
-Listing tables and users, creating tables and columns, and deleting users go through the Studio admin API, so they work from the server's own machine, or remotely once `BUSYBASE_STUDIO_TOKEN` is set and entered in Settings.
+Listing tables and users, and changing tables, columns and users, go through the Studio admin API, so they work from the server's own machine, or remotely once `BUSYBASE_STUDIO_TOKEN` is set and entered in Settings.
 
 ---
 
@@ -451,10 +454,17 @@ busybase init                            # starter .env, hooks file and .gitigno
 busybase status                          # version, tables and row counts
 busybase open                            # open the dashboard
 busybase test                            # SDK self-test against a running server
+busybase completion zsh                  # Tab completion; also bash and fish
 
-# Data
+# Tables
+busybase seed                            # sample customers, orders and articles
+busybase create todos title done:boolean priority:integer
 busybase tables
 busybase schema todos
+busybase rename todos tasks
+busybase drop tasks                      # asks first; --force skips the question
+
+# Data
 busybase query todos done=false 'priority>=2' --order priority.desc --limit 10 --table
 busybase insert todos '{"title":"Buy milk"}'   # or @rows.json, or - for stdin
 busybase update todos '{"done":true}' id=42
@@ -462,6 +472,7 @@ busybase delete todos done=true
 busybase vec embeddings '[1,0,0,0]' 5    # vector search
 busybase watch todos                     # print changes as they happen
 busybase sql 'select count(*) from todos'      # read-only unless --write
+busybase sql                             # SQL shell with history and Tab completion
 
 # Move data
 busybase import contacts contacts.csv    # CSV, JSON or NDJSON; --upsert replaces matching ids
@@ -471,12 +482,13 @@ busybase restore nightly.sqlite --dir ./data   # stop the server first
 
 # Code and auth
 busybase types --out src/database.types.ts     # TypeScript types from your tables
-busybase signup user@example.com pass
-busybase signin user@example.com pass    # later commands run as this user, until signout
+busybase signup user@example.com         # asks for the password if you leave it out
+busybase signin user@example.com         # later commands run as this user, until signout
 busybase user
+busybase users                           # list; also add, update, signout and delete
 ```
 
-Filters are `col=v`, `col!=v`, `col>v`, `col>=v`, `col<v`, `col<=v`, `col~text` (contains), `col:null` and `col:!null`; quote the ones your shell would interpret. Output is JSON; add `--table` or `--csv` for the other formats. Commands talk to `BUSYBASE_URL` (or `--url`). `status`, `tables`, `schema`, `sql`, `types` and `backup` use the admin API, so a remote server needs `BUSYBASE_STUDIO_TOKEN` (or `--token`). The signed-in session is stored in `~/.busybase/sessions.json`, readable only by you.
+Filters are `col=v`, `col!=v`, `col>v`, `col>=v`, `col<v`, `col<=v`, `col~text` (contains), `col:null` and `col:!null`; quote the ones your shell would interpret. Results print as a table in a terminal and as JSON when piped; choose with `--json`, `--table` or `--csv`. CSV imports accept commas, semicolons, tabs or `|`, turn headers such as `First Name` into `first_name`, and keep leading zeros. Commands talk to `BUSYBASE_URL` (or `--url`). `status`, `tables`, `schema`, `create`, `rename`, `drop`, `seed`, `users`, `sql`, `types` and `backup` use the admin API, so a remote server needs `BUSYBASE_STUDIO_TOKEN` (or `--token`). The signed-in session is stored in `~/.busybase/sessions.json`, readable only by you.
 
 ### Typed queries
 
