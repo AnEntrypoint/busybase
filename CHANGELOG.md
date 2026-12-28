@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `binaries`: the Linux and Windows downloads are published as soon as they pass their checks. The macOS one is added to the same release when its build finishes, so a shortage of macOS build machines no longer holds back the other two.
 - `gui`: unsaved work is kept. Closing the row panel asks before discarding edits, and closing a half-filled form offers to reopen it. `Ctrl/⌘ Z` undoes the last edit. **`Del` on a cell now sets it to NULL; deleting the row is `Ctrl/⌘ Del`.**
 - `gui`: import accepts spreadsheet headers (`First Name` becomes `first_name`), semicolon, tab and `|` separators, NDJSON and pasted text, and can create a new table from a file. It no longer turns `00123` into `123`: types are chosen per column.
 - `gui`: table editor: columns fit their content and can be dragged; right-click menus filter by a value, set NULL or find similar rows; paste cells from a spreadsheet; saved views; `customer_id` links to `customers`, and a row lists the rows that refer to it; previous/next row in the row panel. Tables and columns can be renamed, and tables duplicated or emptied; columns can be indexed and deleted.
